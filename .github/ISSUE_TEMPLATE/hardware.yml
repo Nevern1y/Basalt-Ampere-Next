@@ -1,0 +1,43 @@
+name: RTX 30 hardware report
+description: Share a working configuration, benchmark, or memory limit. Failed loads count too.
+title: "[Hardware] RTX ... / ... GB / ..."
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please use a public test prompt. Do not post private prompts, model files, API keys, full local paths, or your state folder. One report per setup is enough.
+  - type: input
+    id: system
+    attributes:
+      label: Hardware
+      description: GPU, VRAM, CPU, RAM. Include laptop or desktop and PCIe link if known.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Release or commit, Windows version, NVIDIA driver
+    validations:
+      required: true
+  - type: input
+    id: pack
+    attributes:
+      label: Model and quantization
+      description: Public pack name or URL, size, and draft type if known. No local paths.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Launch flags and actual placement
+      description: Scenario, context, GPU experts, workers, spec, and other apps using VRAM.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Result
+      description: Paste the output of py -3.12 benchmark.py, or describe the failure. Include any peak RAM and VRAM readings. Specify cold or warm start.
+      render: text
+    validations:
+      required: true
