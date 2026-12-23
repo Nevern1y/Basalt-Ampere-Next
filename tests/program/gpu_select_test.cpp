@@ -11,9 +11,9 @@
 
 using namespace basalt::program;
 
-// Ada fork: this build's capability is 8.9; the cards that run the engine are Ada ones, and a Blackwell
-// card (12.0) is a foreign card the fork refuses - upstream serves it.
-static const std::string kOurs = basalt::core::cuda_cc_name();  // sm_89
+// This fork runs sm_86 (Ampere RTX 30-series) and sm_89 (Ada RTX 40-series) cards, as main card, peer and split
+// card alike; a Blackwell card (12.0) is foreign and refused - upstream serves it.
+static const std::string kOurs = "sm_86 and sm_89";
 
 static int g_fail = 0;
 #define CHECK(c)                                                              \
@@ -192,12 +192,12 @@ int main() {
         CHECK_STR(check_gpu_modes(pick("0,1,2,3,4", v, "split"), "Qwen3.8-Flash-Next", flash), "");
         CHECK_STR(check_gpu_modes(pick("0,1,2,3,4", v, "peer"), "Qwen3.8-Flash-Next", flash),
                   "gpu-mode peer: Qwen3.8-Flash-Next takes at most 4 cards (the main card and 3 peers); gpu names 5");
-        // an sm_89 peer, which only a -DPEER_ADA=ON build lists: a model whose peer kernels that build does not compile refuses it
+        // an sm_89 peer beside an sm_89 main card: every model of this fork takes it
         const std::vector<GpuCard> ada = {card(0, "RTX 4090", 8, 9, 1008, 24), card(1, "RTX 4060 Ti", 8, 9, 288, 16)};
         GpuChoice two;
         two.cards = {0, 1};
         two.mode = GpuMode::Peer;
-        CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ada), "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Hy4-flash runs peer on " + kOurs + " cards");
+        CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ada), "");
         CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, ada), "");
     }
     // The same cards with the slower one first.
@@ -207,29 +207,44 @@ int main() {
         CHECK_STR(cards(pick("1,0", v, "split")), "1,0");
         CHECK_STR(cards(pick("", v)), "0");
     }
-    // Four mixed cards, one of them not Ada: all takes them all and refuses the one that cannot run.
+    // Four mixed cards, Ampere and Ada: all takes them all, in any mode, and every card may be the main card.
     {
         const std::vector<GpuCard> v = {card(0, "RTX 4070 Ti", 8, 9, 504, 12), card(1, "RTX 3090", 8, 6, 936, 24),
                                         card(2, "RTX 4090", 8, 9, 1008, 24), card(3, "RTX 4060 Ti", 8, 9, 288, 8)};
-        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; peer runs on " + kOurs + " cards");
+        CHECK_STR(pick("all", v, "peer").error, "");
+        CHECK_STR(cards(pick("all", v, "peer")), "0,1,2,3");
         CHECK_STR(pick("0,2,3", v, "peer").error, "");
         CHECK_STR(cards(pick("3,2,0", v, "split")), "3,2,0");
-        CHECK_STR(pick("0,1", v, "split").error, "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards");
-        CHECK_STR(pick("0,1", v, "tensor").error, "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards");
+        CHECK_STR(pick("0,1", v, "split").error, "");
+        CHECK_STR(pick("0,1", v, "tensor").error, "");
+        CHECK_STR(cards(pick("1", v)), "1");
+        CHECK_STR(cards(pick("1,0", v, "peer")), "1,0");
         GpuChoice c = pick("", v);
         CHECK_STR(cards(c), "0");
-        CHECK_STR(c.warning, "GPU 2 (RTX 4090), GPU 3 (RTX 4060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
-        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 3090) is sm_86; this fork builds for sm_89 (Ada); Blackwell cards are served by upstream");
-        CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 3090) is sm_86; this fork builds for sm_89 (Ada); Blackwell cards are served by upstream");
+        CHECK_STR(c.warning, "GPU 1 (RTX 3090), GPU 2 (RTX 4090), GPU 3 (RTX 4060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
     }
-    // A Blackwell (sm_120) card is foreign to this fork: refused as main card and as a peer, Ada accepted
+    // Two Ampere cards of different sizes (an RTX 3080 12 GB and an RTX 3060 12 GB, both sm_86): every mode runs.
+    {
+        const std::vector<GpuCard> v = {card(0, "RTX 3080", 8, 6, 912, 12), card(1, "RTX 3060", 8, 6, 360, 12)};
+        const GpuModes flash{4, 8, 0};
+        for (const char* mode : {"peer", "split"}) {
+            GpuChoice c = pick("0,1", v, mode);
+            CHECK_STR(c.error, "");
+            CHECK_STR(cards(c), "0,1");
+            CHECK_STR(check_gpu_modes(c, "Qwen3.8-Flash-Next", flash, v), "");
+        }
+        CHECK_STR(cards(pick("1,0", v, "peer")), "1,0");   // the 3060 as main card
+        CHECK_STR(pick("all", v, "peer").error, "");
+        CHECK(pick("0,1", v, "peer", "3,1").error.empty());
+    }
+    // A Blackwell (sm_120) card is foreign to this fork: refused as main card and as a peer, Ampere and Ada accepted
     {
         const std::vector<GpuCard> v = {card(0, "RTX 5080", 12, 0, 960, 16), card(1, "RTX 4060 Ti", 8, 9, 288, 16)};
         CHECK_STR(pick("1,0", v, "peer").error, "gpu-mode peer: GPU 0 (RTX 5080) is sm_120; peer runs on " + kOurs + " cards");
         CHECK_STR(pick("1,0", v, "split").error, "gpu-mode split: GPU 0 (RTX 5080) is sm_120; split and tensor run on " + kOurs + " cards");
         CHECK_STR(cards(pick("1", v)), "1");
-        CHECK_STR(pick("0,1", v, "split").error, "gpu 0,1: GPU 0 (RTX 5080) is sm_120; this fork builds for sm_89 (Ada); Blackwell cards are served by upstream");
-        CHECK_STR(pick("all", v, "tensor").error, "gpu all: GPU 0 (RTX 5080) is sm_120; this fork builds for sm_89 (Ada); Blackwell cards are served by upstream");
+        CHECK_STR(pick("0,1", v, "split").error, "gpu 0,1: GPU 0 (RTX 5080) is sm_120; this build supports sm_86 (Ampere) and sm_89 (Ada)");
+        CHECK_STR(pick("all", v, "tensor").error, "gpu all: GPU 0 (RTX 5080) is sm_120; this build supports sm_86 (Ampere) and sm_89 (Ada)");
     }
     // A laptop's own card beside a desktop card in an enclosure: the order is the user's, and unset is GPU 0 alone.
     {
@@ -244,7 +259,7 @@ int main() {
         CHECK_STR(cards(pick("", v)), "0");
         CHECK(pick("", v).warning.empty());   // the foreign Blackwell card is not listed as an unused one to set up
         CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 5090) is sm_120; peer runs on " + kOurs + " cards");
-        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 5090) is sm_120; this fork builds for sm_89 (Ada); Blackwell cards are served by upstream");
+        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 5090) is sm_120; this build supports sm_86 (Ampere) and sm_89 (Ada)");
     }
     // No card list (no management library, no CUDA_VISIBLE_DEVICES): numbers pass, all cannot run.
     {

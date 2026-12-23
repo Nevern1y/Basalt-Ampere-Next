@@ -256,19 +256,15 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         for (double v : shares) sum += v;
         for (double v : shares) c.shares.push_back(v / sum);
     }
-    // the cards after the main one: a peer takes this build's capability, or sm_89 in a -DPEER_ADA=ON build; split and tensor this capability only
+    // the cards after the main one: sm_86 (Ampere) and sm_89 (Ada) cards all run peer, split and tensor
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
-        const bool ada = g.cc_major == 8 && g.cc_minor == 9;
         if (mode == GpuMode::Peer) {
             if (!gpu_peer_supported(g))
-                return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
-                              (ada ? std::string("; peer takes sm_89 in a -DPEER_ADA=ON build")
-                                   : "; peer runs on " + core::cuda_cc_name() + " cards"));
+                return refuse("gpu-mode peer: " + who + " is " + arch_name(g) + "; peer runs on sm_86 and sm_89 cards");
         } else if (!gpu_main_supported(g)) {
-            return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
-                          (ada ? " (peer takes sm_89 in a -DPEER_ADA=ON build)" : ""));
+            return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on sm_86 and sm_89 cards");
         }
     }
     return c;
