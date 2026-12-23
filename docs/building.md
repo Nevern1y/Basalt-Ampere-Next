@@ -1,6 +1,6 @@
 # Building and testing
 
-The build commands are in the [README](../README.md). Windows: [platforms](platforms.md).
+The build commands are in the [README](../README.md#build-from-source) (Windows and Linux). Platforms: [platforms](platforms.md).
 
 ## What is in the repository
 
@@ -14,6 +14,10 @@ The build fetches nothing. The ggml and llama.cpp parts Basalt uses (quantizatio
 `include/basalt/ggml/`, under the MIT licence in `THIRD_PARTY_LICENSES`.
 
 `-DWERROR=ON` makes project warnings errors (CI sets it on Linux).
+
+The CUDA files are the cost: the largest (`src/models/qwen4exp/kernels/dec_moe*.cu`) take several minutes each and about 6 GiB of RAM in
+`ptxas`, so build with `-j1` or `-j2` on a small machine and give the build at least 6 GiB. Memory-limited builds (a cgroup, a container)
+throttle `ptxas` to a crawl rather than failing.
 
 ## Building only some models
 
@@ -48,7 +52,11 @@ model).
 
 ## Tests
 
-Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
+Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build` (`-L cpu` for the tests that need no GPU). The GPU tests open every
+CUDA device they can see: on a host with a card the build has no code for, set `CUDA_VISIBLE_DEVICES` to the supported cards. A GPU test
+that needs a newer architecture (thread-block clusters, FP4 tensor cores) reports itself skipped on `sm_86`/`sm_89`; on the RTX 3080 + RTX
+3060 host 7 of 283 tests skip this way and one more (`generate_prompt_test`) skips for want of a pack (`ctest` lists them under "did not
+run"); the rest pass.
 
 - Kernel parity tests need the GPU. `expert_parity` and `pool_test` use a synthetic fixture; `--file experts.bin` checks real blobs.
 - Server tests: `python -m unittest discover -s serve/tests -t .` after `pip install -r requirements-test.txt`.

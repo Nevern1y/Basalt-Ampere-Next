@@ -1,20 +1,19 @@
 # Platforms
 
-Linux x64, Windows x64 and Arm64, each with an NVIDIA Ada (sm_89) card: this fork's only supported capability.
-Linux x64 is where the engine is tested and
-benchmarked. CI builds all but Windows on Arm and runs the CPU tests on each. The GPU tests and the quality suite need a card.
+Linux x64 and Windows x64 with NVIDIA Ampere (`sm_86`, RTX 30-series) and Ada (`sm_89`, RTX 40-series) cards: this fork's supported
+capabilities. The Windows release is the tested one; Linux x64 builds from source ([README](../README.md#linux)) and was
+verified on an RTX 3080 12 GB plus an RTX 3060 12 GB ([two cards](configuration/gpus.md#two-rtx-30-cards)). CI builds all but Windows on
+Arm and runs the CPU tests on each. The GPU tests and the quality suite need a card.
 
-This fork is an Ada-only build line: every path runs on sm_89 (RTX 40-series, L4/L40/L40S, RTX 6000 Ada) as the
-only card, the main card or a second card, and every other architecture is refused at start and at configure
-([GPUs](configuration/gpus.md), [Ada port notes](../notes/ADA_PORT_NOTES.md)). Blackwell cards (sm_120, sm_121)
-are served by upstream, which covers them better; the Arm64 CPU stays (NEON kernels, a discrete Ada card), only
-its integrated Blackwell GPU is out.
+This fork's build line is Ampere and Ada: every path runs on `sm_86` or `sm_89` as the only card, the main card or a second card, and
+every other architecture is refused at start and at configure ([GPUs](configuration/gpus.md)). Blackwell cards (sm_120, sm_121)
+are served by upstream, which covers them better. The Arm64 CPU build stays (NEON kernels, a discrete Ampere or Ada card).
 
 | | Linux | Windows | Linux Arm64 |
 | --- | --- | --- | --- |
-| OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, a discrete sm_89 GPU |
+| OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, a discrete sm_86 or sm_89 GPU |
 | Compiler, build | GCC 13+, CMake 3.24+ | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+ |
-| CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ |
+| CUDA, Python | 12.8+ (13.0 tested), 3.12+ | 13, 3.12+ | 13, 3.12+ |
 
 ## Release archives
 
