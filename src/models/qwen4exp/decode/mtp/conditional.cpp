@@ -66,7 +66,7 @@ bool MtpDrafter::capture_cond(int T, int steps) {
         np.conditional.type = cudaGraphCondTypeIf;
         np.conditional.size = 1;
         cudaGraphNode_t node = nullptr;
-#if defined(CUDA_VERSION) && CUDA_VERSION >= 13000
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
         ok = cudaGraphAddNode(&node, top, &prev, nullptr, 1, &np) == cudaSuccess;
 #else
         ok = cudaGraphAddNode(&node, top, &prev, 1, &np) == cudaSuccess;
