@@ -5,6 +5,7 @@
 //      (fused_gr_read with apply), which is what keeps a loaded-but-off vector identical to the stock engine.
 //   4. a layer without a direction is untouched.
 
+#include "basalt/build_archs.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 
@@ -227,6 +228,13 @@ int main() {
         std::printf("  one device, skipped\n");
     } else {
         for (int d = 1; d < devices; ++d) {
+            int cc_major = 0, cc_minor = 0;
+            ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, d), "compute capability");
+            ck(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, d), "compute capability");
+            if (!basalt::build_has_arch(cc_major, cc_minor)) {   // a card the engine refuses at start has no kernel image
+                std::printf("  device %d is sm_%d%d, not in this build (%s): skipped\n", d, cc_major, cc_minor, basalt::build_archs());
+                continue;
+            }
             ck(cudaSetDevice(d), "set the stage's device");
             if (!k::cvec_replicate(err)) {
                 std::fprintf(stderr, "cvec_replicate: %s\n", err.c_str());
