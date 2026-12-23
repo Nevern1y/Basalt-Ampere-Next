@@ -139,6 +139,15 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
 Result QfnEngine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
+    // A lone slot bypasses the batch commit hook. Hash only the rows the target actually kept.
+    if (logit_hash) {
+        for (int row = 0; row < keep; ++row) {
+            const auto hash = row_hash(row);
+            if (!hash) return {Status::Error, "qwen4exp: could not read logits for the diagnostic"};
+            basalt::log::raw("LH %d %lld %016llx\n", std::max(0, solo_b_), (long long) (solo_pos_ + row),
+                             (unsigned long long) hash);
+        }
+    }
     if (solo_T_ > 1 && solo_own_) {
         solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
         if (df_on) dflash2.observe(std::max(0, solo_b_), solo_T_ - 1, keep - 1);

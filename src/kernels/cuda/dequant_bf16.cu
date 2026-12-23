@@ -80,6 +80,10 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, (float) ((b[8 + j] & 15) | xh0) * d + m);
             put(out, j + 16, (float) ((b[8 + j] >> 4) | xh1) * d + m);
         }
+    } else if constexpr (TYPE == 218) {                            // I8_F32
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 36;
+        const float d = *reinterpret_cast<const float*>(b);
+        for (int j = 0; j < 32; ++j) put(out, j, (float) (int8_t) b[4 + j] * d);
     } else if constexpr (TYPE == 8) {                              // Q8_0
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 34;
         const float d = h2f(b);
@@ -194,6 +198,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 6: block_elems = 32; block_bytes = 22; return true;
     case 7: block_elems = 32; block_bytes = 24; return true;
     case 8: block_elems = 32; block_bytes = 34; return true;
+    case 218: block_elems = 32; block_bytes = 36; return true;
     case 20: block_elems = 32; block_bytes = 18; return true;
     case 11: block_elems = 256; block_bytes = 110; return true;
     case 12: block_elems = 256; block_bytes = 144; return true;
@@ -227,6 +232,7 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     case 6: DEQUANT_CASE(6);
     case 7: DEQUANT_CASE(7);
     case 8: DEQUANT_CASE(8);
+    case 218: DEQUANT_CASE(218);
     case 11: DEQUANT_CASE(11);
     case 12: DEQUANT_CASE(12);
     case 13: DEQUANT_CASE(13);

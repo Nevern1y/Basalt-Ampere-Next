@@ -1,6 +1,11 @@
 # Building and testing
 
-The build commands are in the [README](../README.md). Windows: [platforms](platforms.md).
+See the [README](../README.md) for installation and [platforms](platforms.md) for Windows build options.
+
+The Linux runtime fix, Ampere regression cases, two-card observations and GPU documentation come from
+[Clayton (@sacgsxr), PR #1](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1), head `1e9ac43`.
+The reported 283 tests (8 skipped, 0 failed) used only `qwen4exp` on Ubuntu 24.04, GCC 13.3, nvcc 13.0.88,
+RTX 3080 + RTX 3060. This was not an Ada, Windows, all-model or warnings-as-errors run.
 
 ## What is in the repository
 
@@ -14,6 +19,10 @@ The build fetches nothing. The ggml and llama.cpp parts Basalt uses (quantizatio
 `include/basalt/ggml/`, under the MIT licence in `THIRD_PARTY_LICENSES`.
 
 `-DWERROR=ON` makes project warnings errors (CI sets it on Linux).
+
+The CUDA files are the cost: the largest (`src/models/qwen4exp/kernels/dec_moe*.cu`) take several minutes each and about 6 GiB of RAM in
+`ptxas`, so build with `-j1` or `-j2` on a small machine and give the build at least 6 GiB. Memory-limited builds (a cgroup, a container)
+throttle `ptxas` to a crawl rather than failing.
 
 ## Building only some models
 
@@ -29,6 +38,7 @@ all: its C++ and CUDA sources, its kernels and its tests are skipped, which is m
 | Hy4-flash | `hy4flash` |
 | Inkling 2 Mini | `inkling2` |
 | ERNIE-5.5-Flash | `ernie55` |
+| Gemma 4 | `gemma4` |
 | GLM-5.3-Flash | `glm5next` |
 
 ```sh
@@ -48,7 +58,42 @@ model).
 
 ## Tests
 
-Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
+Use a separate build and bin directory per toolkit and architecture. A build of only the `basalt` target does not create the tests.
+For example, from a Linux checkout with GCC 13, a Python 3.12 test environment and the CUDA toolkit on PATH:
+
+```sh
+set -e
+export CUDACXX=/usr/local/cuda-13.0/bin/nvcc
+export PATH="$(dirname "$CUDACXX"):$PATH"
+b="$PWD/build-13.0-dual"
+cmake -S . -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DWERROR=ON \
+  -DBASALT_MODELS=all '-DCMAKE_CUDA_ARCHITECTURES=86;89' "-DBASALT_BIN_DIR=$b/stage/bin"
+cmake --build "$b" -j2 --target basalt basalt-vision basalt-validation
+ctest --test-dir "$b" -L cpu --output-on-failure
+for devices in 0,1 1,0; do
+  CUDA_VISIBLE_DEVICES="$devices" ctest --test-dir "$b" -V -j1 \
+    -R '^(peer_share_parity|gdn_head_split_parity|cvec_parity|gqa_attn_parity)$'
+done
+cuobjdump --list-elf "$b/stage/bin/basalt" | grep -E 'sm_(86|89)' | sort -u
+```
+
+Repeat in fresh directories with `86` or `89` and matching cards, and CUDA 12.8 or 12.9 to exercise the earlier CUDA graph API.
+`basalt-validation` builds the CPU executables and the applicable GPU smoke programs. Use an unqualified build to prepare
+all other GPU tests. For CUDA 13 hosts where ptxas runs out of memory even at `-j1`, `-DBASALT_LOW_MEMORY_BUILD=ON`
+uses `--Ofast-compile=max` on large decode MoE translation units only. This changes optimization; do not mix those results
+with normal release performance. It does not increase the memory available for inference.
+
+The plain CMake default is `86`. Single-architecture builds reject a main or peer card not compiled in. Check the generated
+nvcc commands for each target, not just the executable's list of images. For a smaller build use `-DBASALT_MODELS=qwen4exp`.
+Set `CUDA_VISIBLE_DEVICES` to the intended cards before other GPU tests, since some inspect every visible device.
+With one compatible card the parity programs still check single-device arithmetic. A `SKIP: two-GPU` line in verbose output
+means no second-device result, even if the executable passed. Report the selected device ordinals, compiler and driver versions,
+max errors, hashes, failures and skips, not local paths, weights or prompts.
+
+`gqa_attn_parity` checks the frozen FP16 and int8 caches against a separate double-precision CPU softmax on ordinary,
+device-position and segmented launches. The absolute limit for these doubled-scale queries is 0.005 (about five FP16
+steps at magnitude one, including rounding queries, probabilities and cache cells); normal-scale decode keeps 0.001.
+The bitwise checks are separate: a numerical pass is not permission to replace a mismatched sm_86 or sm_89 hash.
 
 - Kernel parity tests need the GPU. `expert_parity` and `pool_test` use a synthetic fixture; `--file experts.bin` checks real blobs.
 - Server tests: `python -m unittest discover -s serve/tests -t .` after `pip install -r requirements-test.txt`.

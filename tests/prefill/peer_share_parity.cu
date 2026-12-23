@@ -3,6 +3,7 @@
 // large MoE (4096 x 2048, six experts a token). Half the experts sit in the second card's memory, half in pinned host
 // memory. Checks every row, the rows' independence from how the share cuts its launches, and prints the products' rates
 // on each card. With one GPU the share's card is the main card itself (its kernels and bookkeeping, no second link).
+#include "../cuda/test_devices.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
@@ -204,13 +205,10 @@ Err compare(const std::vector<float>& a, const std::vector<float>& b, const Rout
 }  // namespace
 
 int main() {
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
-        std::printf("peer_share_parity: no CUDA device, skipped\n");
-        return 77;
-    }
-    const int peer_dev = n_dev > 1 ? 1 : 0;
-    std::printf("peer_share_parity: the share on card %d (%d cards)\n", peer_dev, n_dev);
+    const auto devices = basalt::test::devices();
+    const int main_dev = devices.front(), peer_dev = devices.size() > 1 ? devices[1] : main_dev;
+    if (main_dev == peer_dev) std::printf("SKIP: two-GPU transport; running share on the single supported card\n");
+    std::printf("peer_share_parity: main card %d, share on card %d\n", main_dev, peer_dev);
     try {
         std::mt19937 rng(7);
         const Geo g;
@@ -222,7 +220,6 @@ int main() {
         for (float& v : x) v = nd(rng);
         const Routed rt = route(rng);
 
-        ck(cudaSetDevice(0), "device 0");
         float* dx = nullptr;
         ck(cudaMalloc(&dx, x.size() * 4), "x");
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
@@ -327,7 +324,7 @@ int main() {
             d.launch_rows = c.rows;
             basalt::prefill::PeerShare share;
             std::string err;
-            if (!share.open(0, peer_dev, d, err)) throw std::runtime_error(err);
+            if (!share.open(main_dev, peer_dev, d, err)) throw std::runtime_error(err);
             cudaEvent_t a, b;
             cudaEventCreate(&a);
             cudaEventCreate(&b);
@@ -395,13 +392,15 @@ int main() {
 
         // the products' rates: main card products alone; the second card's whole share (copies in and out included)
         const double macs = (double) R * 3.0 * N * FF;
-        const basalt::core::DeviceRates r0 = basalt::core::device_rates(0), r1 = basalt::core::device_rates(1);
+        const auto r0 = basalt::core::device_rates(main_dev);
+        const auto r1 = main_dev == peer_dev ? r0 : basalt::core::device_rates(peer_dev);
         std::printf("main card products: %.0f us for %lld rows, %.1f TFLOP/s, %.0f MACs per SM-cycle\n", main_ms * 1e3,
                     (long long) R, 2 * macs / (main_ms * 1e-3) / 1e12, r0.sm_hz > 0 ? macs / (main_ms * 1e-3) / r0.sm_hz : 0.0);
-        std::printf("second card share: %.0f us for %lld rows, %.1f TFLOP/s, %.0f MACs per SM-cycle (transport included)\n",
+        std::printf("share: %.0f us for %lld rows, %.1f TFLOP/s, %.0f MACs per SM-cycle\n",
                     peer_ms * 1e3, (long long) R, 2 * macs / (peer_ms * 1e-3) / 1e12,
                     r1.sm_hz > 0 ? macs / (peer_ms * 1e-3) / r1.sm_hz : 0.0);
-        std::printf("links: main %.1f GB/s, second %.1f GB/s (driver facts)\n", r0.link_bytes / 1e9, r1.link_bytes / 1e9);
+        if (main_dev != peer_dev)
+            std::printf("links: main %.1f GB/s, second %.1f GB/s (driver facts)\n", r0.link_bytes / 1e9, r1.link_bytes / 1e9);
         if (fail) {
             std::printf("peer_share_parity: FAIL\n");
             return 1;

@@ -82,6 +82,11 @@ int main(int argc, char** argv) {
     check(identify("gemma4", "gemma4", 48, 3840, 128).model == "Unknown", "Gemma 4 12B with experts is Unknown");
     check(identify("glm5-next", "glm5-next", 46, 4096, 288).model == "GLM-5.3-Flash" && identify("glm5next", "glm5-next", 46, 4096, 288).known,
           "GLM-5.3-Flash under both architecture names");
+    check(identify("hy_v4_flash", "hy_v4_flash", 42, 3072, 512).model == "Hy4-flash", "Hy4 GGUF alias retains the correct model label");
+    auto fractional = parse(meta_text("gemma4", "gemma4", 48, 3840, -1));
+    fractional.members["gguf_kv"].members["gemma4.block_count"] = parse("48.5");
+    check(!identify_pack_meta(fractional, "").known, "a fractional layer count is not a shape match");
+    check(!identify("gemma4", "gemma4", 48, 3840, 4).known, "a dense model cannot acquire routed experts");
     check(identify("nonesuch", "nonesuch", 1, 1, 1).model == "Unknown" && identify_pack_meta(parse("{}"), "").model == "Unknown", "unknown architecture and empty meta");
     check(identify("qwen4exp", "qwen4exp", 41, 2048, 256).quant == "Unknown", "no format recorded is Unknown");
 

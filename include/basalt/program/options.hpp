@@ -103,6 +103,8 @@ struct CommonOptions {
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
     std::string model_name;            ///< the pack's community-row name from the model registry (empty when unknown), for --gpu-plan
+    std::string model_quant;           ///< the registry's weight format label, not a compatibility decision
+    bool single_gpu_pack = false;       ///< the pack's layout restricts the adapter's GPU modes
     std::string quality_flags;         ///< the flags the quality gate starts this model with, for --gpu-plan
     std::string community_kv;          ///< the model registry's KV format for community rows, for --gpu-plan
     int quality_window = 1;            ///< the widest window the gate scores on this model (0: as the request asks)

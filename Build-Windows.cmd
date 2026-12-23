@@ -15,11 +15,18 @@ if not defined VSCMD_VER (
     if errorlevel 1 exit /b 1
 )
 set "PATH=%CD%\.venv\Scripts;%CUDA_PATH%\bin;%CUDA_PATH%\bin\x64;%PATH%"
-set "SDK_VERSION="
-for /f "tokens=3" %%V in ('findstr /B /C:"#define CUDA_VERSION " "%CUDA_PATH%\include\cuda.h"') do set "SDK_VERSION=%%V"
-if not defined SDK_VERSION exit /b 1
-if not defined CMAKE_BUILD_PARALLEL_LEVEL set CMAKE_BUILD_PARALLEL_LEVEL=4
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON "-DCMAKE_CXX_FLAGS:STRING=/DWIN32 /D_WINDOWS /EHsc /DCUDA_VERSION=%SDK_VERSION%" || exit /b 1
-cmake --build build --target basalt || exit /b 1
-if not exist bin\basalt.exe exit /b 1
-echo Ready: bin\basalt.exe
+if not defined CMAKE_BUILD_PARALLEL_LEVEL set "CMAKE_BUILD_PARALLEL_LEVEL=2"
+if not defined BASALT_BUILD_DIR set "BASALT_BUILD_DIR=%CD%\build"
+if not defined BASALT_BIN_DIR set "BASALT_BIN_DIR=%CD%\bin"
+if not defined BASALT_MODELS set "BASALT_MODELS=all"
+if not defined CMAKE_CUDA_ARCHITECTURES set "CMAKE_CUDA_ARCHITECTURES=86;89"
+if not defined BUILD_TESTING set "BUILD_TESTING=ON"
+if not defined WERROR set "WERROR=OFF"
+cmake -S . -B "%BASALT_BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+    "-DCMAKE_CUDA_ARCHITECTURES=%CMAKE_CUDA_ARCHITECTURES%" "-DBASALT_MODELS=%BASALT_MODELS%" ^
+    "-DBASALT_BIN_DIR:PATH=%BASALT_BIN_DIR%" "-DBUILD_TESTING=%BUILD_TESTING%" "-DWERROR=%WERROR%" || exit /b 1
+set "TARGETS=basalt basalt-vision basalt-probe basalt-bench"
+if /i "%BUILD_TESTING%"=="ON" set "TARGETS=%TARGETS% basalt-validation"
+cmake --build "%BASALT_BUILD_DIR%" --target %TARGETS% || exit /b 1
+if not exist "%BASALT_BIN_DIR%\basalt.exe" exit /b 1
+echo Ready: "%BASALT_BIN_DIR%\basalt.exe"

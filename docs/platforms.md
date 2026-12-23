@@ -1,68 +1,27 @@
 # Platforms
 
-Linux x64, Windows x64 and Arm64, each with an NVIDIA Ada (sm_89) card: this fork's only supported capability.
-Linux x64 is where the engine is tested and
-benchmarked. CI builds all but Windows on Arm and runs the CPU tests on each. The GPU tests and the quality suite need a card.
+Linux x64 and Windows x64 with NVIDIA Ampere (`sm_86`, RTX 30-series) and Ada (`sm_89`, RTX 40-series) cards: this fork's supported
+capabilities when compiled in. [Clayton (@sacgsxr), PR #1](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) reported Linux
+x64 generation with an RTX 3080 12 GB and an RTX 3060 12 GB ([two cards](configuration/gpus.md#two-rtx-30-cards)).
+The GPU tests and the quality suite need a card.
 
-This fork is an Ada-only build line: every path runs on sm_89 (RTX 40-series, L4/L40/L40S, RTX 6000 Ada) as the
-only card, the main card or a second card, and every other architecture is refused at start and at configure
-([GPUs](configuration/gpus.md), [Ada port notes](../notes/ADA_PORT_NOTES.md)). Blackwell cards (sm_120, sm_121)
-are served by upstream, which covers them better; the Arm64 CPU stays (NEON kernels, a discrete Ada card), only
-its integrated Blackwell GPU is out.
+A dual-target build accepts `sm_86` or `sm_89` as the only card, the main card or a second card, and
+every other architecture is refused at start and at configure ([GPUs](configuration/gpus.md)). Blackwell cards (sm_120, sm_121)
+are served by upstream, which covers them better. The Arm64 CPU build stays (NEON kernels, a discrete Ampere or Ada card).
 
 | | Linux | Windows | Linux Arm64 |
 | --- | --- | --- | --- |
-| OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, a discrete sm_89 GPU |
+| OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, a discrete sm_86 or sm_89 GPU |
 | Compiler, build | GCC 13+, CMake 3.24+ | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+ |
-| CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ |
+| CUDA, Python | 12.8+ (13.0 tested), 3.12+ | 13, 3.12+ | 13, 3.12+ |
 
 ## Release archives
 
-Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (Ada builds on Arm hosts) and
-`basalt-vX.Y.Z-windows-x64.zip`: `bin/` (`basalt`, `basalt-bench`,
-`basalt-probe`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
-They hold no CUDA libraries and no Python environment. Needs:
-
-- An NVIDIA driver of the R580 branch or newer. The archives are built with CUDA 13.0.2, whose Linux minimum is 580.95.05; NVIDIA
-  publishes no Windows minimum since 13.0, so use a current driver there.
-  On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
-  update the driver before anything else.
-- The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows).
-- glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
-  Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
-  `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
-  container image; there is no older-baseline archive. A source build on Ubuntu 22.04 needs GCC 13+ and CMake 3.24+,
-  which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
-- Python 3.12+ with the requirements in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is there:
-
-```sh
-cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
-python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
-```
-
-On Windows: `py -3.12 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. Then follow the README's quick start from the
-model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
-reads the archive's `data/bench`.
-
-## Container image
-
-`Dockerfile` builds the engine, the server and the server's venv into one image on a CUDA 13 base: the release archive's tree,
-with the venv already installed. Building it needs no GPU.
-
-```sh
-docker build -t basalt .
-docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all \
-    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models" -p 8080:8080 basalt
-```
-
-`/data` holds `basalt_config.json` (v2; `tools/migrations/config_v1_to_v2.py` converts an older file) and takes the server's
-folder per model under `~/.cache/basalt`, where `HOME` points: its engine log and, when the conversation disk tier is on, that
-tier. A pack is read where it lies, so the packs go on `/models` and the config names them by their mount path
-(`/models/<pack>.basalt`); paths in the config are relative to the config file. The entrypoint is
-`basalt serve --config /data/basalt_config.json --host 0.0.0.0` and arguments after the image name follow it (`--api-key KEY`).
-The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the cards the container sees.
-
-Benchmark and quality numbers describe native runs, not the container.
+Use the archive matching your OS and read `manifest.json` and `capabilities.json` inside. The portable packages built by
+`tools/package_local.py` require CPython 3.12 x64, include the server dependencies and never contain weights. Windows bundles
+redistributable CUDA 13 libraries; Linux needs the matching CUDA runtime and cuBLAS on the dynamic library path for native inference.
+The Linux target is Ubuntu 24.04 x64. A WSL2 build is not proof of bare-metal operation. ARM and other Linux distributions are
+source targets, not tested portable packages. See [compatibility and acceptance commands](compatibility.md).
 
 ## Platform code
 
@@ -89,26 +48,33 @@ frames decode on the CPU.
 - A display-attached GPU can hit the driver's timeout (TDR). Raise `TdrDelay` under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`.
 - A card that drives the desktop has VRAM that moves between starts, so greedy output can differ run to run. Pin `expert-cache` and raise
   `vram-reserve-mib` for reproducible output.
-- Quality is not measured on Windows, and there are no headline benchmark numbers for it. Report Windows problems as issues labelled `windows`.
+- Results on Windows depend on available desktop VRAM; use the same settings and weights when comparing versions.
 
 ## Building on Windows
 
 From a Developer command prompt (or after `vcvarsall.bat x64`):
 
 ```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=all
-cmake --build build -j
-ctest --test-dir build -L cpu -j 8 --output-on-failure
+set "BASALT_BUILD_DIR=%CD%\build-dual"
+set "BASALT_BIN_DIR=%BASALT_BUILD_DIR%\stage\bin"
+set "CMAKE_CUDA_ARCHITECTURES=86;89"
+set "CMAKE_BUILD_PARALLEL_LEVEL=2"
+set "BASALT_MODELS=all"
+call Build-Windows.cmd
+ctest --test-dir "%BASALT_BUILD_DIR%" -L cpu --output-on-failure
 ```
 
-The executables land in `bin/` whatever the generator is (a Visual Studio generator would otherwise put them in `bin/Release`, away from `data/`).
+By default the script builds all adapters, both architectures, CPU tests and selected GPU parity targets. Set `BUILD_TESTING=OFF` to omit tests,
+`WERROR=ON` to promote warnings or `CMAKE_CUDA_ARCHITECTURES=86` for Ampere alone. Use the two directory settings together
+to avoid replacing a working installation. Staged programs still need the distribution's `data/` and server files beside `bin/`.
+Set `CUDA_PATH` before the build and keep its runtime DLL directories on PATH while running tests. No manual CUDA version define is needed.
 
 `-DBASALT_MODELS` is required here as everywhere: `all`, or the ids of the models you want ([building](building.md#building-only-some-models)).
 
 If tests fail to create fixtures, point `TEMP` and `TMP` into the build tree. CUDA 13.2+ headers need `/Zc:preprocessor`; the CMakeLists
 passes it to nvcc's host compiler.
 
-## Numerics across the two builds
+## Historical upstream numerics (not measured for this release)
 
 The CPU expert kernel is compiled by MSVC on Windows and GCC on Linux. On one commit, `expert_parity` and `pool_test` give 0 failures
 on both, and the pool output matches the serial run bit for bit.

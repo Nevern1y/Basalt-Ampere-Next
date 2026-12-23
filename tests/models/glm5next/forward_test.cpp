@@ -22,6 +22,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/sampler.hpp"
 
+#include "../../cuda/test_devices.hpp"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -43,36 +44,11 @@ void check(bool ok, const char* what) {
     }
 }
 
-bool file_exists(const std::string& p) {
-    FILE* f = std::fopen(p.c_str(), "rb");
-    if (f) {
-        std::fclose(f);
-        return true;
-    }
-    return false;
-}
-
-/// The runnable fixture: geometry-true F32 weights, so a forward pass can multiply them.
 std::string fixture() {
-    if (const char* e = std::getenv("GLM5NEXT_TINY_PACK"); e && *e && file_exists(e)) return e;
-#ifdef GLM_SRC_DIR
-    const std::string out = "/tmp/glm5next_runnable.basalt";
-    const std::string cmd = "python3 '" GLM_SRC_DIR "/tools/convert/glm5next_tiny_pack.py' '" + out + "' >/dev/null 2>&1";
-    if (std::system(cmd.c_str()) == 0 && file_exists(out)) return out;
-#endif
-    return "";
+    const char* path = std::getenv("GLM5NEXT_TINY_PACK");
+    return path ? path : "";
 }
 
-bool have_sm120() {
-    int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess) return false;
-    for (int d = 0; d < n; ++d) {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) return true;
-    }
-    return false;
-}
 
 bool all_finite(const std::vector<float>& v) {
     for (float x : v) if (!std::isfinite(x)) return false;
@@ -90,13 +66,10 @@ int argmax(const std::vector<float>& v) {
 int main() {
     const std::string path = fixture();
     if (path.empty()) {
-        std::printf("SKIP: no runnable tiny pack (set GLM5NEXT_TINY_PACK or provide python + the converter)\n");
-        return 0;
-    }
-    if (!have_sm120()) {
-        std::printf("SKIP: no sm_120 device\n");
+        std::printf("SKIP: no tiny pack; configure a Python interpreter with NumPy or set GLM5NEXT_TINY_PACK\n");
         return 77;
     }
+    basalt::test::devices();
 
     basalt::models::glm5next::GlmModel model;
     basalt::core::LoadPlan reads;

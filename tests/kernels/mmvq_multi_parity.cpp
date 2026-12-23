@@ -882,6 +882,59 @@ void bench_q80(cudaStream_t s) {
     cudaEventDestroy(e1);
 }
 
+// A short head with a partial last CTA, two activation rows, and FP32 scales
+// not representable in FP16. Compare the actual kernel against scalar doubles.
+bool i8_f32_reference(cudaStream_t stream) {
+    constexpr int rows = 7, blocks = 64, tokens = 2;
+    struct W { float scale; int8_t codes[32]; };
+    struct X { uint16_t scale, sum; int8_t codes[32]; };
+    static_assert(sizeof(W) == 36 && sizeof(X) == 36);
+    W w[rows][blocks];
+    X x[tokens][blocks];
+    float y[tokens][rows];
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < blocks; ++b) {
+            w[r][b].scale = (r + 1) * 0.0002179827f;
+            for (int j = 0; j < 32; ++j) w[r][b].codes[j] = (int8_t) ((17 * r + 29 * b + j * 13) % 255 - 127);
+        }
+    }
+    for (int t = 0; t < tokens; ++t) {
+        for (int b = 0; b < blocks; ++b) {
+            x[t][b].scale = (uint16_t) ((15 - b % 4) << 10);  // 2^-(b % 4)
+            x[t][b].sum = 0;  // unused by symmetric weights
+            for (int j = 0; j < 32; ++j) x[t][b].codes[j] = (int8_t) ((t * 31 + b * 13 + j * 7) % 253 - 126);
+        }
+    }
+    uint8_t* d = nullptr;
+    if (!ck(cudaMalloc((void**) &d, sizeof w + sizeof x + sizeof y), "I8_F32 allocation")) return false;
+    auto* dx = d + sizeof w;
+    auto* dy = reinterpret_cast<float*>(dx + sizeof x);
+    bool ok = ck(cudaMemcpy(d, w, sizeof w, cudaMemcpyHostToDevice), "I8_F32 weights") &&
+              ck(cudaMemcpy(dx, x, sizeof x, cudaMemcpyHostToDevice), "I8_F32 inputs");
+    if (ok) {
+        basalt::kernels::native_mmvq(218, d, dx, dy, 32 * blocks, rows, tokens, stream);
+        ok = ck(cudaStreamSynchronize(stream), "I8_F32 GEMV") &&
+             ck(cudaMemcpy(y, dy, sizeof y, cudaMemcpyDeviceToHost), "I8_F32 outputs");
+    }
+    cudaFree(d);
+    if (!ok) return false;
+    for (int t = 0; t < tokens; ++t) {
+        for (int r = 0; r < rows; ++r) {
+            double ref = 0, magnitude = 0;
+            for (int b = 0; b < blocks; ++b) {
+                int dot = 0;
+                for (int j = 0; j < 32; ++j) dot += int(x[t][b].codes[j]) * int(w[r][b].codes[j]);
+                const double term = std::ldexp(double(dot) * w[r][b].scale, -(b % 4));
+                ref += term;
+                magnitude += std::abs(term);
+            }
+            // At most two FMAs per lane and five FP32 reduction steps.
+            if (!(std::abs(y[t][r] - ref) <= 1e-6 * magnitude)) return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -889,6 +942,10 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) do_bench |= std::string(argv[i]) == "--bench";
     cudaStream_t s;
     if (!ck(cudaStreamCreate(&s), "stream create")) return 1;
+    if (!i8_f32_reference(s)) {
+        std::printf("I8_F32: logits differ from FP64 reference\n");
+        return 1;
+    }
 
     Totals on, off;
     const int bad = sweep(true, s, on);

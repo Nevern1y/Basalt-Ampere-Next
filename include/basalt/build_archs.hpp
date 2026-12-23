@@ -1,8 +1,7 @@
 // include/basalt/build_archs.hpp - the compute capabilities this build holds device code for.
 //
-// CMake passes CMAKE_CUDA_ARCHITECTURES as BASALT_CUDA_ARCHS, its entries joined by commas ("120,89", "89",
-// "120a-real,89-real"). A card of another compute capability would run its kernels from the PTX of a lower
-// architecture, where the code that card's paths need is compiled out (a trap), so the engine refuses it at start.
+// CMake passes the SASS target numbers as BASALT_CUDA_ARCHS ("86", "89", "86,89"). PTX forward
+// compatibility does not guarantee the kernels the engine needs, so refuse any other card at start.
 #pragma once
 
 #ifndef BASALT_CUDA_ARCHS
@@ -29,7 +28,7 @@ inline bool arch_list_has(const char* list, int major, int minor) {
     return false;
 }
 
-/// This build's architecture list, as CMake gave it ("120,89").
+/// This build's architecture list, as CMake gave it ("86,89").
 inline const char* build_archs() { return BASALT_CUDA_ARCHS; }
 
 /// Whether this build holds device code for compute capability major.minor.

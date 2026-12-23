@@ -171,13 +171,9 @@ std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_maj
 
 }  // namespace
 
-// The Ada port: every card runs the whole engine, on compute capability 8.9 - an 8.9 build compiles out what
-// needs 9.0 or FP4 tensor cores and the callers take plain kernels there, so a main card and a second card follow
-// one rule. Ada fork: 8.9 is the only capability this tree builds; Blackwell cards are served by upstream.
-// Whether this build holds device code for a card is still checked at start (build_archs.hpp).
+// An unknown NVML capability is checked through the runtime after narrowing the CUDA device list.
 bool gpu_main_supported(const GpuCard& c) {
-    // 8.6 (Ampere RTX 30-series) and 8.9 (Ada RTX 40-series) are supported; cc 0 is the no-probe fallback
-    return c.cc_major == 0 || (c.cc_major == 8 && (c.cc_minor == 6 || c.cc_minor == 9));
+    return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor);
 }
 // Every architecture a main card takes is also a second card here: this build's kernels all have sm_86/sm_89 forms.
 bool gpu_peer_supported(const GpuCard& c) { return gpu_main_supported(c); }
@@ -222,7 +218,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
     // the main card runs the model's own kernels: sm_86 (Ampere) or sm_89 (Ada)
     if (known && !gpu_main_supported(visible[(size_t) c.cards[0]]))
         return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " + arch_name(visible[(size_t) c.cards[0]]) +
-                      "; this build supports sm_86 (Ampere) and sm_89 (Ada)");
+                      "; this build supports " + core::cuda_cc_name());
     // what the settings say about the number of cards
     const size_t count = c.cards.size();
     const std::string mode_text = gpu_mode_name(mode);
@@ -254,21 +250,19 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
                           std::to_string(count) + " cards), like 3,1");
         double sum = 0;
         for (double v : shares) sum += v;
+        if (!std::isfinite(sum) || *std::min_element(shares.begin(), shares.end()) / sum == 0)
+            return refuse("gpu-share: the shares cannot be normalized to positive finite values");
         for (double v : shares) c.shares.push_back(v / sum);
     }
-    // the cards after the main one: a peer takes this build's capability, or sm_89 in a -DPEER_ADA=ON build; split and tensor this capability only
+    // the cards after the main one: sm_86 (Ampere) and sm_89 (Ada) cards all run peer, split and tensor
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
-        const bool ada = g.cc_major == 8 && g.cc_minor == 9;
         if (mode == GpuMode::Peer) {
             if (!gpu_peer_supported(g))
-                return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
-                              (ada ? std::string("; peer takes sm_89 in a -DPEER_ADA=ON build")
-                                   : "; peer runs on " + core::cuda_cc_name() + " cards"));
+                return refuse("gpu-mode peer: " + who + " is " + arch_name(g) + "; peer runs on " + core::cuda_cc_name() + " cards");
         } else if (!gpu_main_supported(g)) {
-            return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
-                          (ada ? " (peer takes sm_89 in a -DPEER_ADA=ON build)" : ""));
+            return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards");
         }
     }
     return c;

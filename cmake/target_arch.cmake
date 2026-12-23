@@ -1,8 +1,8 @@
-# cmake/target_arch.cmake - the two things a build is for: a CPU architecture and one GPU compute capability.
+# cmake/target_arch.cmake - the CPU architecture and GPU compute capabilities of this build.
 # Included right after project() by the root project and by the standalone tools/vision configuration.
 #
 #   BASALT_ARM64    ON when the target is Arm64: the CPU kernels are NEON. OFF on x86-64 (AVX2 / AVX-512).
-#   BASALT_CUDA_CC  86 (Ampere, RTX 30-series default; 89 Ada also supported).
+#   BASALT_CUDA_ARCHS_A  SASS targets for kernels that do not ship PTX.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$" OR "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" MATCHES "^ARM64")
   set(BASALT_ARM64 ON)
 else()
@@ -15,22 +15,19 @@ if(_basalt_cuda_arch_default)
   set(CMAKE_CUDA_ARCHITECTURES 86 CACHE STRING "CUDA architectures" FORCE)
 endif()
 
-set(_basalt_first_cc "")
-set(_basalt_archs_a "")
+set(BASALT_CUDA_ARCHS_A "")
+set(_basalt_caps "")
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
-  string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 86-real / 89-real -> 86 / 89
-  if(NOT (_base STREQUAL "86" OR _base STREQUAL "89"))
-    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': this fork builds for sm_86 (Ampere RTX 30-series) and sm_89 (Ada RTX 40-series)")
+  if(NOT _a MATCHES "^(86|89)(-real)?$")
+    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': use 86, 89 or 86;89 (optional -real; virtual-only builds are unsupported)")
   endif()
-  if(_basalt_first_cc STREQUAL "")
-    set(_basalt_first_cc "${_base}")
-  endif()
-  list(APPEND _basalt_archs_a "${_base}-real")
+  list(APPEND _basalt_caps "${CMAKE_MATCH_1}")
+  list(APPEND BASALT_CUDA_ARCHS_A "${CMAKE_MATCH_1}-real")
 endforeach()
-set(BASALT_CUDA_CC ${_basalt_first_cc})
-set(BASALT_CUDA_ARCH_A "${_basalt_first_cc}-real")
-set(BASALT_CUDA_ARCHS_A "${_basalt_archs_a}")
-add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
+list(REMOVE_DUPLICATES BASALT_CUDA_ARCHS_A)
+list(REMOVE_DUPLICATES _basalt_caps)
+list(JOIN _basalt_caps "," _basalt_arch_list)
+add_compile_definitions(BASALT_CUDA_ARCHS="${_basalt_arch_list}")
 if(BASALT_ARM64)
   include(${CMAKE_CURRENT_LIST_DIR}/arm64.cmake)
   basalt_arm64_global_flags()

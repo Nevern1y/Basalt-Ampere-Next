@@ -88,6 +88,30 @@ int main() {
     expect("glm5next", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
+    {
+        const auto report = models::capabilities_json(nullptr);
+        core::Json root;
+        std::string err;
+        const bool parsed = core::parse_json(report.data(), report.size(), root, err);
+        const auto* entries = parsed ? root.get("models") : nullptr;
+        check(entries && entries->is_array(), "the capability report parses as a model inventory");
+        size_t names = 0;
+        if (entries) for (const auto& item : entries->items) {
+            const auto* arch = item.get("arch");
+            const auto* registered = item.get("registered");
+            const auto* compiled = item.get("compiled");
+            const auto* aliases = item.get("aliases");
+            const bool present = arch && model::find_adapter(arch->s);
+            check(arch && compiled && registered && aliases && compiled->b == present && registered->b == present,
+                  "compiled and registered reflect the installed binary, not the source inventory");
+            if (present) ++names;
+            if (aliases) for (const auto& alias : aliases->items) {
+                check((model::find_adapter(alias.s) != nullptr) == present, "aliases share the build status of their adapter");
+                if (present) ++names;
+            }
+        }
+        check(names == built, "no registered architecture or alias is lost from the reported inventory");
+    }
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");

@@ -5,6 +5,7 @@
 //      (fused_gr_read with apply), which is what keeps a loaded-but-off vector identical to the stock engine.
 //   4. a layer without a direction is untouched.
 
+#include "../../../cuda/test_devices.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 
@@ -54,6 +55,7 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
+    const auto devices = basalt::test::devices();
     constexpr int64_t L = 48, N = 2560, HC = 4, LR = 320, T = 5, D = HC * N;
     constexpr int64_t kLayer = 7, kOff = 3;   // steered / not steered
     std::mt19937 rng(1234);
@@ -220,13 +222,12 @@ int main() {
 
     // ---- 5. a prompt split's stage on another card: cvec_replicate puts the tables there, and the per-request switch
     // reaches that card too
-    int devices = 0;
-    ck(cudaGetDeviceCount(&devices), "device count");
-    std::printf("replicate\n");
-    if (devices < 2) {
-        std::printf("  one device, skipped\n");
+    if (devices.size() < 2) {
+        std::printf("SKIP: two-GPU replication requires a second supported device; single-GPU checks only\n");
     } else {
-        for (int d = 1; d < devices; ++d) {
+        for (size_t rank = 1; rank < devices.size(); ++rank) {
+            const int d = devices[rank];
+            std::printf("replicate from device %d to device %d\n", devices.front(), d);
             ck(cudaSetDevice(d), "set the stage's device");
             if (!k::cvec_replicate(err)) {
                 std::fprintf(stderr, "cvec_replicate: %s\n", err.c_str());
@@ -254,7 +255,7 @@ int main() {
             k::cvec_set_enabled(true);
             ck(cudaFree(dr), "free the stage device's buffer");
         }
-        ck(cudaSetDevice(0), "back to the first device");
+        ck(cudaSetDevice(devices.front()), "back to the first device");
     }
 
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);

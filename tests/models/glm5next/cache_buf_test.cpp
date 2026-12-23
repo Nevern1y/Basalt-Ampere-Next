@@ -5,6 +5,7 @@
 #include "models/glm5next/cache_buf.hpp"
 #include "models/glm5next/pack.hpp"
 
+#include "../../cuda/test_devices.hpp"
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -24,48 +25,21 @@ void check(bool ok, const char* what) {
     }
 }
 
-bool file_exists(const std::string& p) {
-    FILE* f = std::fopen(p.c_str(), "rb");
-    if (f) {
-        std::fclose(f);
-        return true;
-    }
-    return false;
-}
-
 std::string fixture() {
-    if (const char* e = std::getenv("GLM5NEXT_TINY_PACK"); e && *e && file_exists(e)) return e;
-#ifdef GLM_SRC_DIR
-    const std::string out = "/tmp/glm5next_tiny_test.basalt";
-    const std::string cmd = "python3 '" GLM_SRC_DIR "/tools/convert/glm5next_tiny_pack.py' '" + out + "' >/dev/null 2>&1";
-    if (std::system(cmd.c_str()) == 0 && file_exists(out)) return out;
-#endif
-    return "";
+    const char* path = std::getenv("GLM5NEXT_TINY_PACK");
+    return path ? path : "";
 }
 
-bool have_sm120() {
-    int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess) return false;
-    for (int d = 0; d < n; ++d) {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) return true;
-    }
-    return false;
-}
 
 }  // namespace
 
 int main() {
     const std::string path = fixture();
     if (path.empty()) {
-        std::printf("SKIP: no tiny pack\n");
-        return 0;
-    }
-    if (!have_sm120()) {
-        std::printf("SKIP: no sm_120 device\n");
+        std::printf("SKIP: no tiny pack; configure a Python interpreter with NumPy or set GLM5NEXT_TINY_PACK\n");
         return 77;
     }
+    basalt::test::devices();
 
     Pack p;
     std::string err;

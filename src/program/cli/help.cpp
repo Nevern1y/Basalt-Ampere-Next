@@ -14,6 +14,8 @@ void usage() {
                  "    arguments go to the server.  It runs in the source tree; --model and --config paths are made absolute.\n"
                  "basalt --version\n"
                  "    prints the engine version\n"
+                 "basalt --capabilities [--model FILE.basalt]\n"
+                 "    JSON build, registered adapters and optional pack checks, without starting CUDA\n"
                  "basalt generate --model FILE.basalt --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --model FILE         the .basalt model file (required): the dense weights, experts, source tensors\n"

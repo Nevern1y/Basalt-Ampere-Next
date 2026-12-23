@@ -54,6 +54,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "Q5_1";
     case 8:
         return "Q8_0";
+    case 218:
+        return "I8_F32";
     case 9:
         return "Q8_1";
     case 10:
@@ -187,6 +189,11 @@ inline const char* ggml_type_name(uint32_t t) {
     }
 }
 
+// Packed row types 210..216 encode 8,10,12,14,16,20,24 bits per group of four.
+inline constexpr int fitq_row_bits(uint32_t t) {
+    return t <= 214 ? 8 + 2 * int(t - 210) : 16 + 4 * int(t - 214);
+}
+
 // Block geometry: (elements per block, bytes per block). Q2_0 is 64/18, from the file's own offset brackets.
 inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     switch (t) {
@@ -218,6 +225,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 8:
         elems = 32;
         bytes = 34;
+        return true;
+    case 218:  // Basalt I8_F32: repeated FP32 row multiplier, then 32 signed codes
+        elems = 32;
+        bytes = 36;
         return true;
     case 9:
         elems = 32;
@@ -316,9 +327,8 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         bytes = 2 + 20 * (int) (t - 180);
         return true;
     case 210: case 211: case 212: case 213: case 214: case 215: case 216: {   // FITQ packedrow n-gram row: fp16 scale + ceil(160/4 * kS / 32) u32 words
-        static constexpr int kS_tbl[7] = {8, 10, 12, 14, 16, 20, 24};
         elems = 160;
-        bytes = 2 + 4 * (((40 * kS_tbl[t - 210]) + 31) / 32);
+        bytes = 2 + 4 * ((40 * fitq_row_bits(t) + 31) / 32);
         return true;
     }
     case 217:   // FITQ int8row n-gram row: fp16 scale + 160 i8
@@ -652,7 +662,7 @@ private:
 };
 
 // Row-width-aware block geometry: lookup-table row types (EXL3R_<K>, FITQR_*) store one
-// variable-width row per shape[0] (e.g. 128 for Qwen4-35B-A3B, 160 for Flash-Next) rather
+// variable-width row per shape[0] (e.g. 128 or 160) rather
 // than a fixed 160-element block. All other types delegate to block_geometry().
 inline bool tensor_block_geometry(const TensorInfo& t, int& elems, int& bytes) {
     constexpr uint64_t kMaxInt = (uint64_t) (std::numeric_limits<int>::max)();
@@ -668,15 +678,9 @@ inline bool tensor_block_geometry(const TensorInfo& t, int& elems, int& bytes) {
     if (t.type >= 210 && t.type <= 216) {
         if (t.shape.size() != 2 || t.shape[0] == 0 || (t.shape[0] % 32) != 0 || t.shape[0] > kMaxInt / 8u)
             return false;
-        static constexpr int kS_tbl[7] = {8, 10, 12, 14, 16, 20, 24};
-        static constexpr int kW_tbl[7] = {16, 20, 24, 28, 32, 40, 48};
-        const int d = (int) t.shape[0];
-        const int idx = (int) (t.type - 210);
-        const int nfull = d / 256;
-        const int rem = d % 256;
-        const int w_tail = rem ? (((rem / 4) * kS_tbl[idx] + 31) / 32) : 0;
-        elems = d;
-        bytes = 2 + 4 * (nfull * kW_tbl[idx] + w_tail);
+        elems = (int) t.shape[0];
+        const uint64_t bits = t.shape[0] / 4 * fitq_row_bits(t.type);
+        bytes = 2 + 4 * int((bits + 31) / 32);
         return true;
     }
     if (t.type == 217) {

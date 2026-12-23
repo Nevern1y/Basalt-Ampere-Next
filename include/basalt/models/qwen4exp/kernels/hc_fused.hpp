@@ -78,6 +78,8 @@ struct HcFusedArgs {
 /// The hyper-connection reads use 8-bit copies of their matrices (every token's outputs stay independent of T and
 /// column).
 bool hc8_enabled();
+/// Select the loaded model's representation before planning, including MTP.
+void hc8_set_enabled(bool enabled);
 /// Whether a read writes HcFusedArgs::xq.
 bool hc_fused_q8_rows_ok();
 /// The arrivals a read adds to HcFusedArgs::pub_ctr[0] (its router items').

@@ -15,13 +15,10 @@ namespace {
 const ModelShape* g_shapes = nullptr;
 size_t g_count = 0;
 
-int64_t kv_int(const core::Json& kv, const std::string& key) {
-    const core::Json* v = kv.get(key);
-    return v != nullptr && v->is_number() ? v->i64() : 0;
-}
-
 bool shape_matches(int64_t want, const core::Json& kv, const std::string& key) {
-    return want == kAnyShape || kv_int(kv, key) == want;
+    if (want == kAnyShape) return true;
+    const core::Json* v = kv.get(key);
+    return v ? v->type == core::Json::Type::Int && !v->neg && v->u64() == (uint64_t) want : want == 0;
 }
 
 // A tensor type name as the format is written: NVFP4_PLANES is NVFP4 in planes, F8_E4M3 is FP8, EXL3_2_5 is EXL3 at 2.5 bits.

@@ -11,6 +11,7 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
@@ -56,7 +57,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 o.expert_profile_save.clear();
             }
         }
-        if (srcs.dense.empty() || srcs.dense_index.empty() || srcs.hc8.empty() ||
+        const auto* hc = model_file.meta().get("ampere_hc");
+        const bool expanded = hc && hc->is_string() && hc->s == "bf16";
+        if (model_file.find("dense_i8") || model_file.find("head_i8") || model_file.find("hc_fp8"))
+            return fatal_start_error("modern model: use launch.py --model to prepare the Ampere cache");
+        if (srcs.dense.empty() || srcs.dense_index.empty() || (srcs.hc8.empty() && !expanded) ||
             (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
                                                            : " lacks the dense, dense.index, experts, experts.layout or hc8 section"));
@@ -100,7 +105,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         // the 8-bit hyper-connection copies
         std::map<std::string, basalt::core::Hc8Copy> table;
-        if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
+        basalt::kernels::hc8_set_enabled(!expanded);
+        if (!expanded && !basalt::core::hc8_read(srcs.hc8, table, merr)) {
             return fatal_start_error(o.model + ": " + merr);
         }
         basalt::core::hc8_set_table(std::move(table));
@@ -265,6 +271,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
             // the EXL3 and FITQ types are covered by their own support checks (native_fmt: all EXL3, all FITQ, or none)
+            if ((o.peer_device >= 1 || split_mode) && (f.gu_type == 46 || f.up_type == 46 || f.d_type == 46))
+                return fatal_start_error("MXFP8 experts run on one GPU only (not with peer or split)");
             const bool exl3 = basalt::kernels::cpu::exl3_supported(f.gu_type);
             const bool fitq = basalt::kernels::cpu::fitq_supported(f.gu_type);
             if (!(exl3 ? basalt::kernels::exl3_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)

@@ -2694,11 +2694,35 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
     small_mmvq<IQ4NLBlock, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+// I8_F32 retains the exact row multiplier, unlike a Q8_0 conversion. One warp per
+// output, one lane per 32-code dot. Q8_1 activation scales are block-local.
+namespace {
+struct I8F32Block { float scale; int codes[8]; };
+static_assert(sizeof(I8F32Block) == 36);
+__global__ void i8_f32_mmvq(const I8F32Block* w, const Q81Block* x, float* y, int blocks, int rows) {
+    const int r = blockIdx.x * blockDim.y + threadIdx.y;
+    if (r >= rows) return;
+    const size_t col = blockIdx.y;
+    w += (size_t) r * blocks;
+    x += col * blocks;
+    float sum = 0;
+    for (int b = threadIdx.x; b < blocks; b += 32) {
+        int dot = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            dot = __dp4a(w[b].codes[i], reinterpret_cast<const int*>(x[b].qs)[i], dot);
+        sum = fmaf(w[b].scale * __low2float(x[b].ds), float(dot), sum);
+    }
+    for (int i = 16; i; i /= 2) sum += __shfl_down_sync(0xffffffffu, sum, i);
+    if (threadIdx.x == 0) y[col * rows + r] = sum;
+}
+}  // namespace
+
 bool native_mmvq_supported(int ggml_type) noexcept {
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
-           ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+           ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 218;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
@@ -2708,6 +2732,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 6: block_elems = 32; block_bytes = 22; break;
     case 7: block_elems = 32; block_bytes = 24; break;
     case 8: block_elems = 32; block_bytes = 34; break;
+    case 218: block_elems = 32; block_bytes = 36; break;
     case 20: block_elems = 32; block_bytes = 18; break;
     case 11: block_elems = 256; block_bytes = 110; break;
     case 12: block_elems = 256; block_bytes = 144; break;
@@ -2758,6 +2783,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 7: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 218:
+        validate_shape(n_in, ncols, 32);
+        if (n_out <= 0) throw std::invalid_argument("I8_F32 requires positive output width");
+        i8_f32_mmvq<<<dim3((unsigned(n_out) + 3) / 4, unsigned(ncols)), dim3(32, 4), 0, (cudaStream_t) stream>>>(
+            static_cast<const I8F32Block*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_in / 32, n_out);
+        launch_check();
+        break;
     case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 11: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 12: native_q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;

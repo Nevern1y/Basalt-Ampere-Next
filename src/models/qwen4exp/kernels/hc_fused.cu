@@ -1337,9 +1337,11 @@ __global__ void hc8_dequant_bf16_kernel(const int8_t* q, const uint16_t* s, int 
 }  // namespace
 #ifndef HC_FUSED_READ
 
-bool hc8_enabled() { return true; }
+static bool use_hc8 = true;
+void hc8_set_enabled(bool enabled) { use_hc8 = enabled; }
+bool hc8_enabled() { return use_hc8; }
 
-bool hc8_only() { return true; }
+bool hc8_only() { return use_hc8; }
 
 void hc8_prepare(const uint16_t* w, int rows, int cols) {
     if (w == nullptr || rows <= 0 || cols <= 0 || cols % G8 != 0) return;
@@ -1435,7 +1437,7 @@ void hc_fused_set_debug_a3b(unsigned long long* dbg) { g_dbg = dbg; }
 bool hc_fused_supported_a3b();
 void hc_fused_set_debug_a3b(unsigned long long* dbg);
 // both widths' builds set up together: the first read may run inside a graph capture
-bool hc_fused_supported() { return dev_info().ok && hc_fused_supported_a3b(); }
+bool hc_fused_supported() { return hc8_enabled() && dev_info().ok && hc_fused_supported_a3b(); }
 void hc_fused_init() { (void) hc_fused_supported(); }
 void hc_fused_set_debug(unsigned long long* dbg) {
     g_dbg = dbg;

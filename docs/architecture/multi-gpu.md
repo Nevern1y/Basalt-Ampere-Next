@@ -44,20 +44,24 @@ gpu-share: gpu names one card (gpu "0"); shares need two or more
 gpu-mode split: Hy4-flash does not run it; it runs peer
 gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split
 gpu-mode peer: Hy4-flash takes at most 4 cards (the main card and 3 peers); gpu names 5
-gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: ...; use gpu 0
-gpu-mode split: GPU 1 (RTX 5060 Ti) would hold nothing: its share ...
-gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be sm_120
+gpu-mode peer: GPU 1 (RTX 3060) would hold nothing: ...; use gpu 0
+gpu-mode split: GPU 1 (RTX 3060) would hold nothing: its share ...
+gpu 0,1: GPU 0 (RTX 5080) is sm_120; this build supports sm_86 and sm_89
+gpu-mode peer: GPU 2 (RTX 2070) is sm_75; peer runs on sm_86 and sm_89 cards
+gpu-mode split: GPU 2 (RTX 2070) is sm_75; split and tensor run on sm_86 and sm_89 cards
 ```
 
-- The main card must be sm_120. Split and tensor need every card sm_120. Peer also takes an sm_89 card in a `-DPEER_ADA=ON` build,
-  and only for a model whose `GpuModes::peer_ada` is true (its peer kernels are among those that build compiles for sm_89).
-- The `--vision` sidecar may be an older card too, in a build whose encoder is compiled for it: like the peer, it runs no model
-  layers, so the main card and every split and tensor card stay sm_120.
+- Every card must be sm_86 (Ampere) or sm_89 (Ada) and the build must hold device code for it (`build_archs.hpp`; the engine refuses
+  a card of another architecture at start). Main card, peer and split cards follow one rule (`gpu_main_supported`,
+  `gpu_peer_supported` in `program/gpu_select.cpp`), so a model needs no per-architecture guard: any peer of a supported
+  architecture runs peer mode. `GpuModes::peer_ada` is kept from upstream, where it marked the models whose peer kernels were built
+  for an older card; `check_gpu_modes` no longer reads it here. Blackwell (sm_120) and Turing and older cards are refused.
+- The `--vision` sidecar follows the same rule: it runs no model layers, like the peer.
 - A part that still does not fit its card is refused with its numbers (what it needs, what is free) and the settings to lower
   (`gpu-share`, `max-context` or `max-running`). A split cut that already fits is the share of every byte. Without `gpu-share`, one
   that does not fit moves layers onto a card with room before that. A peer that would hold nothing is refused, with `use gpu 0`.
 - A visible card `gpu` does not name is no error: when `gpu` is unset every model warns once at start, in the CLI, the server and
-  the bench: `GPU 1 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode`.
+  the bench: `GPU 1 (RTX 3060) unused; to use more cards set gpu (0,1 or all) and gpu-mode`.
 - In the config `gpu` and `gpu-share` may be a number, a list or a string; the server forwards `--gpu-mode` and `--gpu-share`
   beside a `--gpu` narrowed to the chosen cards (`CUDA_VISIBLE_DEVICES` is set to them before any CUDA call, so inside the
   engine the main card is CUDA device 0).
@@ -69,6 +73,7 @@ One line before the load and one after, the same for every model:
 ```
 gpus: peer; <name> (nvidia-smi 0) main, share <s0>; <name> (nvidia-smi 1) peer, share <s1> (bandwidth)
 gpus: <name> dense, KV, <n> experts (<size>); <name> <n> experts (<size>), prompt layers <a>-<b>
+gpus: <name> layers <a>-<b>, <n> experts (<size>); <name> layers <c>-<d>, <n> experts (<size>)      (split)
 ```
 
 The tag says where the shares came from (`gpu-share`, `free VRAM`, `bandwidth`, or `equal` when nothing is known); peer shows the
@@ -177,7 +182,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Gemma 4 (single card only) | refused | refused | refused |
 | GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
 
-`peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
+`peer_ada` is still set for Flash-Next and GLM-5.3-Flash but has no effect on this fork (see [parsing and refusals](#parsing-and-refusals)). The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
 which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
 and Inkling's `InklingModel` derive both hooks.
 
@@ -233,3 +238,13 @@ KLD, not a bug.
    (`Blocks` or `Experts`) rather than a new deal.
 3. Override `gpu_report` when the model has a split or extra words for a peer.
 4. Check it against its reference in the table above with `--diag-gpu-check`, and with `tools/gpu_identity.py` through the server.
+
+## Community report
+
+[Clayton (@sacgsxr), PR #1](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) reported the following for a Linux `qwen4exp`-only build:
+
+`qwen4exp` (Qwen4-35B-A3B NVFP4) on an RTX 3080 12 GB main card and an RTX 3060 12 GB, both sm_86: `--gpu-plan` accepts both modes and
+refuses a third, sm_75 card; `peer` and `split` each load and generate through `basalt serve`
+([GPUs](../configuration/gpus.md#two-rtx-30-cards) has the placement lines). The parity tests that use a second card (`peer_share_parity`,
+`gdn_head_split_parity`, `cvec_parity`'s stage section) pass on that pair with `CUDA_VISIBLE_DEVICES=0,1`, as does the whole suite
+(283 tests, 8 skipped for architecture or a missing pack). `--diag-gpu-check` against one card (the conformance bar above) has not been run on Ampere.

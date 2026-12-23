@@ -65,7 +65,13 @@ for name, words in statements(text, "target_link_libraries"):
     bad = [w for w in words if owner(w) and owner(w) != who]
     fail("target " + name + " links another model's library", bad)
 
-tracked = subprocess.check_output(["git", "ls-files", "src", "include"], cwd=ROOT, text=True).split()
+def sources(*trees):
+    names = subprocess.check_output(["git", "ls-files", "-z", "-c", "--others", "--exclude-standard", "--", *trees],
+                                    cwd=ROOT, encoding="utf-8").split("\0")
+    return [name for name in names if name and (ROOT / name).is_file()]
+
+
+tracked = sources("src", "include")
 hits = []
 for f in tracked:
     if f.startswith(("src/models/", "include/basalt/models/")) or not f.endswith((".cpp", ".hpp", ".cu", ".cuh", ".h", ".inc")):
@@ -99,7 +105,7 @@ for f in tracked:
             hits.append(f"{f}:{n}: {line.strip()[:100]}")
 fail("shared code holds a model's width", hits)
 
-py = subprocess.check_output(["git", "ls-files", "serve"], cwd=ROOT, text=True).split()
+py = sources("serve")
 hits = []
 for f in py:
     if not f.endswith(".py") or f.startswith(("serve/models/", "serve/tests/")):

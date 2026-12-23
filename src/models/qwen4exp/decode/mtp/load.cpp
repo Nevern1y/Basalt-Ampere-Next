@@ -45,12 +45,17 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         if (files.dense.empty() || !files.dense.exists()) { err = "mtp: cannot read " + files.dense.path; return false; }
         const int dense_file = plan.file(files.dense.path);
         const uint64_t dense_in = files.dense.size();
+        for (const Tensor& t : tensors_) {
+            if (t.off > dense_in || t.bytes > dense_in - t.off) {
+                err = "mtp: the dense index names bytes past the dense section: " + t.name;
+                return false;
+            }
+        }
         uint64_t dense_size = dense_in;
         std::vector<uint64_t> from;   // each tensor's offset in the file's dense section, before it is re-placed
         if (basalt::kernels::hc8_only()) {   // the hyper-connection matrices as 8-bit copies only: out of the blob
             uint64_t kept = 0, staged = 0;
             for (Tensor& t : tensors_) {
-                if (t.off + t.bytes > dense_in) { err = "mtp: the dense index names bytes past the dense section: " + t.name; return false; }
                 from.push_back(t.off);
                 const bool hc = is_hc8_matrix(t);
                 if (hc) {   // the 8-bit copy from the model file's table

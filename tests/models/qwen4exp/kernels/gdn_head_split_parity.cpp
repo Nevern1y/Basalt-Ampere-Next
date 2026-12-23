@@ -19,6 +19,7 @@
 //
 // --bench: per card, the whole layer and each share's slice as CUDA graphs over eight layers' distinct weights, in
 // microseconds per layer.
+#include "../../../cuda/test_devices.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
@@ -469,7 +470,7 @@ bool check_state_roundtrip(const HostLayer& L, const GdnHeadSlice& g0, const Gdn
     return std::memcmp(full.data(), L.state.data(), full.size() * 4) == 0;
 }
 
-int g_dev1 = 0;
+int g_dev0 = 0, g_dev1 = 0;
 
 bool parity() {
     bool ok = true;
@@ -478,7 +479,7 @@ bool parity() {
     for (const auto& cb : combos) {
         const HostLayer L = make_layer(cb[0], cb[1], cb[2], rng);
         const std::vector<float> x = randn((size_t) kVerifyMaxT * N, 1.f, rng);
-        Card whole = make_card(0, L, HK, x);
+        Card whole = make_card(g_dev0, L, HK, x);
         cudaStream_t s0;
         CK(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
         for (int peer8 : {2, 4, 6, 7}) {
@@ -491,12 +492,12 @@ bool parity() {
             }
             const bool rt = check_state_roundtrip(L, g0, g1);
             const HostLayer L0 = slice_layer(L, g0), L1 = slice_layer(L, g1);
-            Card k0 = make_card(0, L0, nk0, x), k1 = make_card(g_dev1, L1, nk1, x);
+            Card k0 = make_card(g_dev0, L0, nk0, x), k1 = make_card(g_dev1, L1, nk1, x);
             cudaStream_t s1;
             CK(cudaSetDevice(g_dev1));
             CK(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
             for (int T : {1, 2, 3, 5, 8}) {
-                CK(cudaSetDevice(0));
+                CK(cudaSetDevice(g_dev0));
                 clear_card(whole, s0); clear_card(k0, s0);
                 run_card(whole, T, s0);
                 run_card(k0, T, s0);
@@ -504,12 +505,12 @@ bool parity() {
                 clear_card(k1, s1);
                 run_card(k1, T, s1);
                 CK(cudaStreamSynchronize(s1));
-                CK(cudaSetDevice(0));
+                CK(cudaSetDevice(g_dev0));
                 CK(cudaStreamSynchronize(s0));
                 const long long d = check_slice(whole, k0, g0, T, L0.state) + check_slice(whole, k1, g1, T, L1.state);
                 // both ranks' heads in place on card 0 through the head map
                 const long long dm = check_mapped(whole, g0, T, L.state, s0) + check_mapped(whole, g1, T, L.state, s0);
-                CK(cudaSetDevice(0));
+                CK(cudaSetDevice(g_dev0));
                 const auto wo = down(whole.out, (size_t) T * N), p0 = down(k0.out, (size_t) T * N);
                 const auto wyq = down((const uint8_t*) whole.yq, (size_t) T * (ZV / 32) * Q81);
                 CK(cudaSetDevice(g_dev1));
@@ -598,7 +599,7 @@ bool parity() {
             CK(cudaStreamDestroy(s1));
             free_card(k0); free_card(k1);
         }
-        CK(cudaSetDevice(0));
+        CK(cudaSetDevice(g_dev0));
         CK(cudaStreamDestroy(s0));
         free_card(whole);
     }
@@ -631,13 +632,13 @@ double time_layers(const std::vector<Card>& ks, int T) {
     return ms * 1000.0 / R / ks.size();
 }
 
-void bench(int ndev) {
+void bench(const std::vector<int>& devices) {
     std::mt19937 rng(7);
     constexpr int NL = 8;
     std::vector<HostLayer> Ls;
     for (int i = 0; i < NL; ++i) Ls.push_back(make_layer(14, 14, 14, rng));
     const std::vector<float> x = randn((size_t) kVerifyMaxT * N, 1.f, rng);
-    for (int dev = 0; dev < ndev; ++dev) {
+    for (int dev : devices) {
         cudaDeviceProp p{};
         CK(cudaGetDeviceProperties(&p, dev));
         std::vector<Card> whole;
@@ -660,17 +661,18 @@ void bench(int ndev) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    int ndev = 0;
-    CK(cudaGetDeviceCount(&ndev));
+    const auto devices = basalt::test::devices();
+    g_dev0 = devices.front();
+    g_dev1 = devices.size() > 1 ? devices[1] : g_dev0;
+    if (g_dev0 == g_dev1) std::printf("SKIP: two-GPU split; running both ranks on one supported card\n");
     cudaDeviceProp p{};
-    CK(cudaGetDeviceProperties(&p, 0));
+    CK(cudaGetDeviceProperties(&p, g_dev0));
     g_cluster = p.major >= 9;
-    g_dev1 = ndev > 1 ? 1 : 0;
-    std::printf("gdn_head_split_parity: rank 0 on card 0, the peer on card %d (%d cards); recurrence %s\n", g_dev1, ndev,
+    std::printf("gdn_head_split_parity: rank 0 on card %d, the peer on card %d; recurrence %s\n", g_dev0, g_dev1,
                 g_cluster ? "one launch and split" : "split only (no thread-block clusters)");
     const std::string mode = argc > 1 ? argv[1] : "";
     const bool ok = parity();
     std::printf("gdn_head_split_parity: %s\n", ok ? "PASS" : "FAIL");
-    if (ok && mode == "--bench") bench(ndev);
+    if (ok && mode == "--bench") bench(devices);
     return ok ? 0 : 1;
 }

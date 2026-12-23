@@ -14,7 +14,8 @@ include(cmake/target_arch.cmake)
 # Public release identifier; keep project() at the inherited Basalt version.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/version-rtx30.txt")
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/version-rtx30.txt" BASALT_REPORTED_VERSION LIMIT_COUNT 1)
-add_compile_definitions(BASALT_VERSION="${BASALT_REPORTED_VERSION}")
+# A version bump must not rebuild every CUDA kernel.
+add_compile_definitions($<$<COMPILE_LANGUAGE:CXX>:BASALT_VERSION="${BASALT_REPORTED_VERSION}">)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -46,14 +47,25 @@ if(BASALT_NVTX)
 endif()
 if(BUILD_TESTING)
   enable_testing()
+  add_custom_target(basalt-cpu-tests)
 endif()
 
 # Every test is registered through one of these so it carries a label: `cpu` tests run with no GPU or driver present,
 # `gpu` tests need a device. `ctest -L cpu` is what the hosted CI runs.
 function(_basalt_labelled_test label)
   add_test(${ARGN})
-  cmake_parse_arguments(_t "" "NAME" "" ${ARGN})
+  cmake_parse_arguments(_t "" "NAME;COMMAND" "" ${ARGN})
   set_property(TEST ${_t_NAME} APPEND PROPERTY LABELS ${label})
+  if(label STREQUAL "cpu")
+    if(TARGET "${_t_COMMAND}")
+      add_dependencies(basalt-cpu-tests "${_t_COMMAND}")
+    endif()
+    foreach(arg IN LISTS ARGN)
+      if(arg MATCHES "^\\$<TARGET_FILE:([^>]+)>$")
+        add_dependencies(basalt-cpu-tests "${CMAKE_MATCH_1}")
+      endif()
+    endforeach()
+  endif()
 endfunction()
 function(basalt_cpu_test)
   _basalt_labelled_test(cpu ${ARGN})
@@ -65,24 +77,8 @@ endfunction()
 # the CUDA language gives the .cu compile rules but not the imported targets, so `CUDA::cudart` is brought in
 # explicitly for the host-side programs that call the runtime themselves
 find_package(CUDAToolkit REQUIRED)
-# Architectures (RTX 30 / Ada fork): sm_86 (Ampere) and/or sm_89 (Ada). Blackwell's kernels - thread-block clusters,
-# bulk async copies, the FP4 tensor-core products - stay compiled out below sm_90.
-set(_basalt_has_supported FALSE)
-foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
-  string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 86-real / 89-real -> 86 / 89
-  if(_base STREQUAL "86" OR _base STREQUAL "89")
-    set(_basalt_has_supported TRUE)
-  endif()
-endforeach()
-if(NOT _basalt_has_supported)
-  message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': this fork builds for compute capability 8.6 (Ampere) or 8.9 (Ada)")
-endif()
 # Nothing in any build of this tree has thread-block clusters (gdn_window.cu drops __cluster_dims__ in every compile pass).
 add_compile_definitions($<$<COMPILE_LANGUAGE:CUDA>:BASALT_ARCH_BELOW_SM90=1>)
-# The architectures the build holds device code for (include/basalt/build_archs.hpp): the engine refuses a card of
-# another one at start.
-string(REPLACE ";" "," _basalt_arch_list "${CMAKE_CUDA_ARCHITECTURES}")
-add_compile_definitions(BASALT_CUDA_ARCHS="${_basalt_arch_list}")
 # The Windows SDK header pulls min/max in as function-like macros unless NOMINMAX is set, and basalt/core/trace.hpp
 # reaches it through the CUDA toolkit's NVTX header - so this one is global rather than a guard inside the header
 # (a platform macro in an include/ header fails tools/check_platform_boundary.sh). It is inert off Windows.
@@ -551,19 +547,16 @@ if(BUILD_TESTING)
   add_executable(glm5next_pack_test tests/models/glm5next/pack_test.cpp)
   target_include_directories(glm5next_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(glm5next_pack_test PRIVATE model_glm5next model_file ${_gpu_runtime_target})
-  target_compile_definitions(glm5next_pack_test PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   basalt_cpu_test(NAME glm5next_pack COMMAND glm5next_pack_test)
   # GlmModel plan/attach against the tiny pack: geometry to ModelDesc, dense tensors to the device (needs a GPU)
   add_executable(glm5next_model_load_test tests/models/glm5next/model_load_test.cpp)
   target_include_directories(glm5next_model_load_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(glm5next_model_load_test PRIVATE model_glm5next model_file ${_gpu_runtime_target})
-  target_compile_definitions(glm5next_model_load_test PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   basalt_gpu_test(NAME glm5next_model_load COMMAND glm5next_model_load_test)
   # the whole forward pass over the runnable tiny pack (needs a device)
   add_executable(glm5next_forward_test tests/models/glm5next/forward_test.cpp)
   target_include_directories(glm5next_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(glm5next_forward_test PRIVATE model_glm5next model_file ${_gpu_runtime_target})
-  target_compile_definitions(glm5next_forward_test PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   basalt_gpu_test(NAME glm5next_forward COMMAND glm5next_forward_test)
   # prompt MoE zero-copy, gather_q8, and fused clamped SwiGLU-MMQ parity at real geometry (needs a device)
   add_executable(glm5next_prompt_moe_parity tests/models/glm5next/prompt_moe_parity.cpp)
@@ -578,20 +571,19 @@ if(BUILD_TESTING)
   add_executable(glm5next_cache_test tests/models/glm5next/cache_test.cpp)
   target_include_directories(glm5next_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(glm5next_cache_test PRIVATE model_glm5next model_file ${_gpu_runtime_target})
-  target_compile_definitions(glm5next_cache_test PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   basalt_cpu_test(NAME glm5next_cache COMMAND glm5next_cache_test)
   # the load pipeline: plan placed by the loader lands each weight's bytes exactly on the device (needs a GPU)
   add_executable(glm5next_place_test tests/models/glm5next/place_test.cpp)
   target_include_directories(glm5next_place_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(glm5next_place_test PRIVATE model_glm5next model_file ${_gpu_runtime_target})
-  target_compile_definitions(glm5next_place_test PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   basalt_gpu_test(NAME glm5next_place COMMAND glm5next_place_test)
   # the three cache buffers: alloc, (sequence,layer) layout, zero-init (needs a GPU)
   add_executable(glm5next_cache_buf_test tests/models/glm5next/cache_buf_test.cpp)
   target_include_directories(glm5next_cache_buf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(glm5next_cache_buf_test PRIVATE model_glm5next model_file ${_gpu_runtime_target})
-  target_compile_definitions(glm5next_cache_buf_test PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   basalt_gpu_test(NAME glm5next_cache_buf COMMAND glm5next_cache_buf_test)
+  set(_glm_fixture_tests glm5next_cache_buf glm5next_cache glm5next_forward glm5next_model_load glm5next_pack glm5next_place)
+  set_tests_properties(${_glm_fixture_tests} PROPERTIES SKIP_RETURN_CODE 77)
   # what the adapter answers, through the registry and the tool grammar built from it (no GPU)
   add_executable(glm5next_adapter_test tests/models/glm5next/adapter_test.cpp)
   target_include_directories(glm5next_adapter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
@@ -772,51 +764,6 @@ target_link_libraries(basalt-load PRIVATE core kernels)
 basalt_embed_manifest(basalt-load)
 endif()
 
-# Peer-tier compilation: the expert-window decode kernels, the peer prefill mmq/iota kernels and the
-# small utility kernels that run on the peer card additionally compile for sm_89 (Ada), so a non-Blackwell
-# card can serve as the expert tier. Must be set BEFORE the targets that compile these files are defined.
-if(PEER_ADA)
-  add_compile_definitions(BASALT_PEER_ADA=1)
-  set_source_files_properties(
-    src/models/qwen4exp/kernels/dec_moe.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
-    src/prefill/moe_mmq.cu
-    src/prefill/mmq/mmq_host.cu
-    src/prefill/mmq/quantize.cu
-    src/prefill/mmq/instances/mmq_q2_0.cu
-    src/prefill/mmq/instances/mmq_iq1_s.cu
-    src/prefill/mmq/instances/mmq_iq1_m.cu
-    src/prefill/mmq/instances/mmq_iq2_xxs.cu
-    src/prefill/mmq/instances/mmq_iq2_xs.cu
-    src/prefill/mmq/instances/mmq_iq2_s.cu
-    src/prefill/mmq/instances/mmq_iq3_xxs.cu
-    src/prefill/mmq/instances/mmq_iq3_s.cu
-    src/prefill/mmq/instances/mmq_iq4_nl.cu
-    src/prefill/mmq/instances/mmq_mxfp4.cu
-    src/prefill/mmq/instances/mmq_nvfp4.cu
-    src/prefill/mmq/instances/mmq_iq4_xs.cu
-    src/prefill/mmq/instances/mmq_q8_0.cu
-    src/prefill/mmq/instances/mmq_q5_0.cu
-    src/prefill/mmq/instances/mmq_q5_1.cu
-    src/prefill/mmq/instances/mmq_q2_k.cu
-    src/prefill/mmq/instances/mmq_q3_k.cu
-    src/prefill/mmq/instances/mmq_q4_k.cu
-    src/prefill/mmq/instances/mmq_q5_k.cu
-    src/prefill/mmq/instances/mmq_q6_k.cu
-    src/prefill/mmq/instances/mmq_nvfp4.cu   # NVFP4 experts on the peer (integer per-16-scale dot, no FP4 tensor cores)
-    src/kernels/cuda/iq_kernels.cu
-    src/kernels/cuda/quantize_act.cu
-    src/kernels/cuda/wait_abort.cu
-    src/kernels/cuda/sampler.cu
-    src/kernels/cuda/elementwise.cu
-    src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
-    src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
-    PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")
-endif()
-
 # ---- kernels ----
 # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
 # kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
@@ -894,12 +841,6 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/nat
     src/models/qwen4exp/kernels/q80_proxy.cu
     src/models/qwen4exp/kernels/q80_vhead.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-if(PEER_ADA)
-  # the two-stage head's share of the vocabulary (q80p_vhead) runs on the peer, behind its window; appended, since the
-  # line above sets this file's options
-  set_property(SOURCE src/models/qwen4exp/kernels/q80_vhead.cu APPEND PROPERTY COMPILE_OPTIONS
-               "--generate-code=arch=compute_89,code=sm_89")
-endif()
 
 # ---- engine -----------------------------------------------------
 # The COMPOSED layer lives here and not in `core`, because it calls kernels and `kernels`
@@ -1366,6 +1307,11 @@ target_link_libraries(narrow_bf16_parity PRIVATE ${_gpu_runtime_target})
 basalt_gpu_test(NAME narrow_bf16_parity COMMAND narrow_bf16_parity)
 set_tests_properties(narrow_bf16_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(gqa_attn_parity tests/kernels/gqa_attn_parity.cpp)
+target_compile_definitions(gqa_attn_parity PRIVATE
+  BASALT_TEST_COMPILERS="${CMAKE_CUDA_COMPILER_ID} ${CMAKE_CUDA_COMPILER_VERSION}, ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+if(NOT MSVC)
+  target_compile_options(gqa_attn_parity PRIVATE -ffp-contract=off)
+endif()
 target_link_libraries(gqa_attn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gqa_attn_parity COMMAND gqa_attn_parity)
 set_tests_properties(gqa_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -1486,6 +1432,13 @@ foreach(_cand IN LISTS _iq_candidates)
   endif()
 endforeach()
 if(NOT _iq_python STREQUAL "")
+  if(BASALT_MODEL_GLM5NEXT AND "$ENV{GLM5NEXT_TINY_PACK}" STREQUAL "")
+    set(_glm_pack "${CMAKE_CURRENT_BINARY_DIR}/glm5next_tiny.basalt")
+    basalt_cpu_test(NAME glm5next_fixture COMMAND ${_iq_python}
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools/convert/glm5next_tiny_pack.py" "${_glm_pack}")
+    set_tests_properties(glm5next_fixture PROPERTIES FIXTURES_SETUP glm_tiny TIMEOUT 120)
+    set_tests_properties(${_glm_fixture_tests} PROPERTIES FIXTURES_REQUIRED glm_tiny ENVIRONMENT "GLM5NEXT_TINY_PACK=${_glm_pack}")
+  endif()
   basalt_cpu_test(NAME iq_parity_fixtures
            COMMAND ${_iq_python} ${CMAKE_CURRENT_SOURCE_DIR}/tools/iq_fixture.py
                    --out ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
@@ -1907,6 +1860,7 @@ add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
 target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
+set_tests_properties(cvec_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 # The per-hit and grouped expert kernels vs the reference ones, bitwise (GPU, synthetic, no model).
 # `--bench` adds timings on engine-like shapes.
@@ -2383,7 +2337,6 @@ endforeach()
 add_library(mmq STATIC ${_mmq_fast_srcs} src/prefill/mmq/quantize_swiglu.cu)
 target_include_directories(mmq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)
-# appended: the PEER_ADA block above already set these files' options (the peer's sm_89 code)
 set_property(SOURCE ${_mmq_fast_srcs} APPEND PROPERTY COMPILE_OPTIONS "--use_fast_math")
 # MSVC's COFF object holds 65536 sections; the instantiated MMQ formats exceed that in one TU without /bigobj.
 if(MSVC)
@@ -2491,11 +2444,6 @@ if(BUILD_TESTING)
   target_link_libraries(peer_share_parity PRIVATE peer_share core ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME peer_share_parity COMMAND peer_share_parity)
   set_tests_properties(peer_share_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-  if(PEER_ADA)
-    # its SwiGLU runs on the second card, which may be the sm_89 peer
-    set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
-                 "--generate-code=arch=compute_89,code=sm_89")
-  endif()
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)
   target_include_directories(prefill_pinned_copy_test PRIVATE src)
@@ -2780,4 +2728,13 @@ if(BUILD_TESTING)
     basalt_embed_manifest(direct_file_async_test)
     basalt_cpu_test(NAME direct_file_async_test COMMAND direct_file_async_test)
   endif()
+endif()
+
+if(BUILD_TESTING)
+  add_custom_target(basalt-validation DEPENDS basalt-cpu-tests)
+  foreach(check IN ITEMS adapter_builtin_test gqa_attn_parity mmvq_multi_parity peer_share_parity cvec_parity gdn_head_split_parity)
+    if(TARGET ${check})
+      add_dependencies(basalt-validation ${check})
+    endif()
+  endforeach()
 endif()

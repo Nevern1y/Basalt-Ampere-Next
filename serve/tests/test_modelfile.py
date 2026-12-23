@@ -71,16 +71,27 @@ class Derivation(Tmp):
         self.assertNotIn("vision", cfg)
         self.assertEqual(engine_args(cfg), cfg["args"])
 
-    def test_cache_key_is_the_meta_hash(self):
+    def test_cache_separates_weights_and_devices_even_with_identical_metadata(self):
+        def log(vision, gpu):
+            spec = modelfile.ModelSpec(self.build(vision), gpu=gpu)
+            return modelfile.model_config(spec, str(self.engine_bin))["log"]
+        first = log(False, "0")
+        self.assertNotEqual(first, log(True, "0"))
+        self.assertNotEqual(first, log(False, "1"))
+
+    def test_corrupt_tokenizer_rejected_before_first_request(self):
         path = self.build()
-        key = ModelFile(path).sections["meta"][2].hex()[:16]
-        cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
-        self.assertEqual(Path(cfg["log"]), self.dir / "cache" / key / "engine.log")
+        start, _ = ModelFile(path).section("tokenizer/vocab.json")
+        with open(path, "r+b") as f:
+            f.seek(start)
+            f.write(b"!")
+        with self.assertRaisesRegex(ValueError, "corrupt.*vocab"):
+            modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
 
     def test_conversation_dir_follows_the_budget(self):
         path = self.build()
-        key = ModelFile(path).sections["meta"][2].hex()[:16]
-        conv = str(self.dir / "cache" / key / "conversations")
+        spec = modelfile.ModelSpec(path, engine_words=("--conversation-cache-disk-mib", "32768"))
+        conv = str(Path(modelfile.model_config(spec, str(self.engine_bin))["log"]).parent / "conversations")
 
         def args(*words):
             return modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(words)), str(self.engine_bin))["args"]

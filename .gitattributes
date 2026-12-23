@@ -12,3 +12,4 @@ docs/community/runs/**/*.json text eol=lf
 
 # shell scripts run under bash (the lint gates, tools/*.sh, the docker harness): a CRLF checkout breaks them
 *.sh text eol=lf
+tools/*.allow text eol=lf

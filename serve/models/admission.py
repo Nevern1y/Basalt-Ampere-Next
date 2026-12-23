@@ -1,0 +1,282 @@
+"""Admission policies for the native loaders. Model recognition and validation belong to the binary."""
+from math import ceil
+
+from serve.local import Problem
+from serve.models import ampere, chat_protocol, dialect_for
+from serve.models.ampere import MIB
+
+
+def protocol(meta, files):
+    from tools.tokenizer import PRE_PATTERNS
+    from jinja2 import TemplateError
+    import json
+    kv = meta['gguf_kv']
+    pre = json.loads(files.get('tokenizer.json', b'{}')).get('pre', 'qwen35')
+    if pre not in PRE_PATTERNS and pre not in ('qwen35', 'qwen4', 'ernie55'):
+        raise Problem('unsupported_feature', 'Unknown tokenizer preprocessor; use a compatible converter')
+    if 'tokenizer.ggml.pre' in kv and kv['tokenizer.ggml.pre'] != pre:
+        raise ValueError('tokenizer preprocessor disagrees with the pack metadata')
+    source = files.get('chat_template.jinja', b'').decode()
+    dialect = dialect_for(kv['general.architecture'], source, chat_protocol(kv))
+    chat = bool(source.strip()) or dialect.name in ('deepseek41', 'ernie55', 'qwen4')
+    features = ['completion']
+    if chat:
+        try:
+            dialect.template(source)
+        except TemplateError as exc:
+            raise ValueError('invalid chat template') from exc
+        features.extend(('chat', 'responses'))
+        if dialect.caps['supports_tool_calls']:
+            features.append('tools')
+        if dialect.reasoning_close or dialect.caps['supports_reasoning_effort']:
+            features.append('reasoning')
+    return dialect.name, pre, features
+
+
+def _optimized(args, result, profile, modern):
+    flags = ['--kv', 'int8', '--kv-resident', str(result.kv_resident), '--prefill', 'auto']
+    if result.drafter:
+        flags += ['--drafter', result.drafter]
+        if modern and result.drafter == 'dflash2':
+            flags += ['--dflash2-weights', 'bf16']
+    local = not args.gpu_mode
+    if profile:
+        if local:
+            flags += ['--vram-elastic', '--vram-segment-mib', '128']
+        flags.append('--resident-experts')
+    interactive = args.scenario in ('agent', 'interactive')
+    if args.short_read is not None or (interactive and local):
+        flags += ['--short-read', args.short_read or 'auto']
+    if args.adapt_swaps is not None:
+        flags += ['--adapt-swaps', str(args.adapt_swaps)]
+    if args.no_branch_cache:
+        flags += ['--prompt-cache-every', '0']
+    exp = ['safe_start=1']
+    if not args.reproducible and args.scenario != 'benchmark' and local:
+        exp.append('elastic_auto=1')
+        if profile:
+            if args.adapt_swaps is None:
+                exp.append('swap_auto=1')
+            if args.pool_workers is None and not args.inspect:
+                exp.append('pool_auto=1')
+        if args.spec is None and result.drafter == 'dflash2':
+            exp.append('draft_auto=1')
+        if interactive:
+            exp.append('own_prefill=1')
+    balance = (local and not args.reproducible and interactive and profile and not args.dm_a3b
+               and not args.q8_index and (args.max_running or 1) == 1 and args.adapt_swaps != 0
+               and (result.spec < 2 or (result.drafter == 'dflash2' and args.spec is None)))
+    if args.queue_cost or (args.queue_cost is None and balance):
+        exp.append('queue_cost=1')
+    for key in ('vram_value', 'q8_index', 'dm_a3b', 'ampere_top8'):
+        if getattr(args, key):
+            exp.append(key + '=1')
+    return flags + ['--exp', ','.join(exp)]
+
+
+def _state_bytes(g, layers):
+    state, rank = g['ssm.state_size'], g['ssm.time_step_rank']
+    channels = state * (2 * g['ssm.group_count'] + rank)
+    return layers * (state * rank * state + channels * (g['ssm.conv_kernel'] - 1)) * 4
+
+
+def _cache(arch, g, layers, context, resident):
+    """Device and pinned host state per slot, using each adapter's default KV representation."""
+    if arch in ('qwen35', 'qwen35moe'):
+        recurrent = g.get('attention.recurrent_layers', ())
+        full = layers - sum(recurrent) if len(recurrent) == layers else layers // g['full_attention_interval']
+        cell = full * g['attention.head_count_kv'] * g['attention.key_length'] * 4
+        cells = min(context, resident or context)
+        return cells * cell + _state_bytes(g, layers - full), context * cell if cells < context else 0
+    window = min(context, g.get('attention.sliding_window', context))
+    if arch in ('gemma4', 'inkling2'):
+        pattern = g['attention.sliding_window_pattern']
+        if len(pattern) != layers or any(v not in (0, 1) for v in pattern):
+            raise ValueError('invalid sliding-window pattern')
+        local = sum(pattern)
+        heads, dim = g['attention.head_count_kv'], g['attention.key_length']
+        if arch == 'inkling2':
+            # loop_visits(), visit_cells() and session_bytes(): each pass has independent KV and convolution rings.
+            extra = g['loop.count'] - 1
+            core = pattern[g['loop.start']:g['loop.end']]
+            visits = layers + extra * len(core)
+            local += extra * sum(core)
+            ring = (16 + g['shortconv.l_cache'] - 1) * (2 * heads * dim + 2 * g['embedding_length']) * 4
+            routed = 320 * g['expert_used_count'] * 4
+            cells = (window + 16) * local + context * (visits - local)
+            return 4 * cells * heads * dim + visits * (ring + routed), 0
+        full = g.get('attention.head_count_kv_full', heads) * g.get('attention.key_length_full', dim)
+        # Gemma's window also holds a full prompt chunk. k_eq_v shares one full-attention cache.
+        full_cell = 2 if g.get('attention.k_eq_v') else 4
+        return 4 * (g['attention.sliding_window'] + 2048) * local * heads * dim + full_cell * context * (layers - local) * full, 0
+    index = g['attention.indexer.key_length']
+    if arch == 'deepseek41':
+        # FP8 window plus compressed rows. Budget the latter as FP8 even for FP4 layers.
+        row = g['attention.key_length'] + g['rope.dimension_count'] + 16
+        count = sum(ceil(context / r) for r in g['attention.compress_ratios'] if r)
+        return layers * window * row + count * (row + index + 4), 0
+    # Latent rows and index keys. An upper estimate: not every layer retains every position.
+    latent = max(g['attention.kv_lora_rank'], g.get('mla.kv_lora_rank', 0))
+    row = (latent + index + g.get('rope.dimension_count', 0)) * 2 + 16
+    return context * layers * row, 0
+
+
+def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, vision, spec, adapter):
+    dense_stack = arch in ('qwen35', 'qwen35moe')
+    if args.kv_resident is not None and not dense_stack:
+        raise Problem('unsupported_feature', '--kv-resident is unavailable for this adapter')
+    if arch == 'qwen35moe' and args.gpu_mode:
+        raise Problem('unsupported_feature', 'This expert stack requires a single GPU')
+    if arch == 'glm5next' and spec >= 2 and (spec != 2 or not sizes.get('mtp/experts')):
+        raise Problem('unsupported_feature', 'The next-token block requires MTP weights and --spec 2')
+    if dense_stack and spec >= 2:
+        if not ('mtp.fc.weight' in tensors or 'dflash.fc.0.weight' in tensors):
+            raise Problem('unsupported_feature', 'No drafter weights in pack; use --spec 0')
+        if arch == 'qwen35moe' and ('dflash.fc.0.weight' in tensors or not sizes.get('mtp/experts')):
+            raise Problem('unsupported_feature', 'This expert stack needs MTP with its own experts')
+    single_slot = adapter['max_slots'] == 1
+    slots = args.max_running or 1
+    resident = args.kv_resident or 0
+    if resident and args.gpu_mode == 'peer':
+        raise Problem('unsupported_feature', 'Prompt staging with peer requires resident KV')
+    reserve = args.vram_reserve_mib
+    if reserve is None:
+        reserve = max(768, min(1536, min(free) // (8 if args.scenario == 'interactive' else 10)))
+    flags = []
+    if dense_stack and args.kv_resident is not None:
+        flags += ['--kv-resident', str(resident)]
+    if not single_slot:
+        flags += ['--max-running', str(slots)]
+    embed = tensors.get('token_embd.weight', {}).get('bytes', 0)
+    weights = sum(t['bytes'] for n, t in tensors.items() if n != 'token_embd.weight'
+                  and t.get('section', 'gguf') not in ('engram', 'experts')
+                  and (spec >= 2 or not n.startswith(('assistant.', 'mtp.', 'dflash.', 'dspark.'))))
+    weights += sizes.get('dense', 0)
+    experts = sizes.get('experts', 0)
+    # The resident hybrid allocates its entire expert section on device. Other adapters
+    # have pageable tiers: leave a working set for staging, not the full file size.
+    tier = min(512 * MIB, experts)
+    spill_to_ram = arch == 'inkling2'
+    if spill_to_ram:
+        # Its prompt arena must fit the largest spilled layer, not an average expert blob.
+        tier = sizes['experts.max_layer_bytes']
+        head = tensors['output.weight']['bytes']
+        weights -= head - head // 64 * 34  # BF16 to Q8_0 during native load
+    elif arch == 'gemma4' and experts:
+        tier = 2 * sizes['experts.max_layer_bytes']
+    if dense_stack:
+        weights += experts
+        tier = 0
+    host = (4096 + (0 if args.scenario == 'benchmark' else 256 if args.scenario == 'low-ram' else 512)) * MIB + embed
+    if not dense_stack and not spill_to_ram:
+        host += min(4096 * MIB, experts)
+    if vision:
+        host += sizes['vision/mmproj']
+    draft = sum(v for k, v in sizes.items() if k.startswith(('mtp/', 'dspark', 'dfly'))) if spec >= 2 else 0
+    fixed = (reserve + 1024 + 16 * slots) * MIB + tier
+    split = args.gpu_mode == 'split'
+
+    def price(n):
+        state, pinned = _cache(arch, g, layers, n, resident)
+        stack = weights + state * slots
+        costs = []
+        for i, fraction in enumerate(fractions):
+            if split:
+                part = ceil(stack * fraction)
+            elif not i:
+                part = stack
+            else:
+                part = ceil(stack * fraction) if dense_stack else 0
+            costs.append(ceil((fixed + part + (0 if i else draft)) / MIB))
+        host_spill = 0
+        if spill_to_ram:
+            # Missing expert homes must be pinned, not demand-paged. Never combine different GPUs' KV budgets.
+            room = sum(max(0, avail - need) for avail, need in zip(free, costs)) * MIB
+            host_spill = max(0, experts - room)
+        return costs, ceil((host + slots * pinned + host_spill) / MIB)
+
+    context = args.max_context
+    if not context:
+        lo, hi = 1, g['context_length'] // 1024
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            costs, ram = price(mid * 1024)
+            if ram <= available and all(c <= room for c, room in zip(costs, free)):
+                lo = mid
+            else:
+                hi = mid - 1
+        context = lo * 1024
+    costs, ram = price(context)
+    return context, reserve, costs, ram, flags
+
+
+def budget(args, pack, meta, sizes, cards, available, modern, adapter):
+    arch, layers, experts = pack['arch'], pack['layers'], pack['experts']
+    prefix = pack['prefix'] + '.'
+    g = {k[len(prefix):]: v for k, v in meta['gguf_kv'].items() if k.startswith(prefix)}
+    g.update(meta.get('geometry') or {})
+    limit = g['context_length']
+    if type(limit) is not int or not 1024 <= limit < (1 << 31) - 8:
+        raise ValueError('invalid context_length')
+    if args.max_context and not 1024 <= args.max_context <= limit:
+        raise Problem('unsupported_feature', f'--max-context must be 0 or 1024..{limit}')
+    if args.kv_resident is not None and not 0 <= args.kv_resident <= limit:
+        raise Problem('unsupported_feature', f'--kv-resident must be in 0..{limit}')
+    if args.spec is not None and not 0 <= args.spec <= 2**31 - 1:
+        raise Problem('unsupported_feature', 'Invalid speculation window')
+    if (args.max_running or 1) > adapter['max_slots']:
+        raise Problem('unsupported_feature', f"This adapter accepts at most {adapter['max_slots']} running slots")
+    vision = bool(sizes.get('vision/mmproj')) and args.vision != 'off' and adapter['vision']
+    if args.vision == 'on' and not vision:
+        raise Problem('unsupported_feature', 'Dynamic vision requires an image adapter and a projector')
+    free = tuple(min(c['free_mib'], c['capacity_mib']) for c in cards)
+    fractions = tuple(c['share'] for c in cards)
+    if args.vram_reserve_mib is not None and not 0 <= args.vram_reserve_mib < min(c['capacity_mib'] for c in cards):
+        raise Problem('unsupported_feature', 'Invalid --vram-reserve-mib for selected GPU capacity')
+    profile = f'{arch}-{layers}x{experts}' if experts and arch != 'qwen35moe' else ''
+    if args.expert_profile and not profile:
+        raise Problem('unsupported_feature', 'This adapter does not use a ranked expert tier')
+    if arch == 'qwen4exp':
+        if args.gpu_mode and (args.queue_cost or args.vram_value or args.dm_a3b or args.adapt_swaps is not None):
+            raise Problem('unsupported_feature', 'Local adaptive scheduling requires a single GPU')
+        if args.ampere_top8 and experts != 256:
+            raise Problem('unsupported_feature', '--ampere-top8 needs 256 experts')
+        if modern and args.gpu_mode and modern['expert_quant'].lower() == 'mxfp8':
+            raise Problem('unsupported_feature', 'This expert layout requires a single GPU')
+        result = ampere.plan(meta, sizes, cards[0]['capacity_mib'], free[0], available, scenario=args.scenario,
+                             context=args.max_context, kv_resident=args.kv_resident, spec=args.spec,
+                             reserve_mib=args.vram_reserve_mib, vision=args.vision, q8_index=args.q8_index,
+                             slots=args.max_running or 1, mode=args.gpu_mode or '', fractions=fractions, device_free=free,
+                             modern=modern)
+        flags = _optimized(args, result, profile, modern)
+        if args.max_running:
+            flags += ['--max-running', str(args.max_running)]
+        context, reserve, costs, ram = result.context, result.reserve_mib, result.device_mib, result.host_mib
+        spec, kv, drafter = result.spec, 'int8', result.drafter
+    else:
+        if (args.short_read is not None or args.adapt_swaps is not None or args.queue_cost or args.vram_value
+                or args.dm_a3b or args.q8_index or args.ampere_top8 or args.no_branch_cache):
+            raise Problem('unsupported_feature', 'This adapter has no local expert scheduler, verify reads or branch cache controls')
+        spec = args.spec or 0
+        context, reserve, costs, ram, flags = _generic(args, arch, g, layers, sizes, meta['tensors'], free,
+                                                      fractions, available, vision, spec, adapter)
+        kv = adapter['kv'][0] if adapter['kv'] else 'adapter'
+        drafter = 'adapter' if spec >= 2 else ''
+    flags += ['--max-context', str(context), '--spec', str(spec), '--vram-reserve-mib', str(reserve)]
+    if args.pool_workers is not None:
+        flags += ['--pool-workers', str(args.pool_workers)]
+    if args.reproducible:
+        flags.append('--reproducible')
+    for card, cost in zip(cards, costs):
+        card['load_mib'] = max(cost, args.min_free_vram_mib or 0)
+        card['reserve_mib'] = reserve
+    ranked = layers
+    if arch in ('hy4flash', 'glm5next'):
+        ranked -= g.get('nextn_predict_layers', 0)
+    if arch == 'hy4flash':
+        ranked -= g['leading_dense_block_count']
+    elif arch == 'ernie55':
+        ranked -= g['first_k_dense_replace']
+    return dict(context=context, context_limit=limit, host_mib=max(ram, (args.min_free_ram_gib or 0) * 1024),
+                profile=profile, profile_layers=ranked,
+                vision=vision, kv=kv, drafter=drafter, spec=spec, flags=flags)

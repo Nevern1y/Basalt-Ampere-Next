@@ -19,6 +19,7 @@ const void* MtpDrafter::q8(const char* name) const {
 }
 
 bool MtpDrafter::parse_index(const FileRange& index, std::vector<Tensor>& out, std::string& err) {
+    if (index.size() > (4ull << 20)) { err = "mtp: oversized tensor index"; return false; }
     std::vector<uint8_t> idx_text;
     if (!read_file(index, idx_text)) { err = "mtp: cannot open " + index.path; return false; }
     std::istringstream idx(std::string(idx_text.begin(), idx_text.end()));
@@ -29,6 +30,17 @@ bool MtpDrafter::parse_index(const FileRange& index, std::vector<Tensor>& out, s
         Tensor t;
         is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;
         if (!is) { err = "mtp: malformed dense index line: " + line; return false; }
+        if (t.rows <= 0 || t.cols <= 0 || t.rows > (1 << 22) || t.cols > (1 << 22)) {
+            err = "mtp: invalid dimensions: " + t.name;
+            return false;
+        }
+        const uint64_t count = (uint64_t) t.rows * t.cols;
+        const uint64_t expected = t.kind == "f32" ? count * 4 : t.kind == "bf16" ? count * 2 :
+                                  t.kind == "q8_0" && t.cols % 32 == 0 ? count / 32 * 34 : 0;
+        if (!expected || t.bytes != expected || t.off % 2 != 0) {
+            err = "mtp: invalid payload: " + t.name;
+            return false;
+        }
         out.push_back(t);
     }
     return true;

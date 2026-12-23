@@ -243,7 +243,7 @@ struct JsonParser {
                 ++p;
                 Json child;
                 if (!value(child, depth + 1)) return false;
-                v.members[std::move(key)] = std::move(child);
+                if (!v.members.emplace(std::move(key), std::move(child)).second) return fail("duplicate object key");
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
                 if (p < end && *p == '}') { ++p; return true; }
@@ -321,6 +321,7 @@ bool ModelFile::open(const std::string& path, std::string& err) {
         err = path + ": truncated (" + std::to_string(actual) + " of " + std::to_string(h.file_bytes) + " bytes)";
         return false;
     }
+    if (h.file_bytes < kHeaderBytes) { err = path + ": invalid declared file size"; return false; }
     file_bytes_ = h.file_bytes;
     for (uint32_t i = 0; i < h.n_sections; ++i) {
         SectionEntry e;
@@ -333,6 +334,21 @@ bool ModelFile::open(const std::string& path, std::string& err) {
             s.bytes > file_bytes_ - s.offset) {
             err = path + ": section '" + s.name + "' lies outside the file or is misaligned";
             return false;
+        }
+        if (s.name.empty() || s.name.size() == sizeof e.name ||
+            std::any_of(e.name + s.name.size(), e.name + sizeof e.name, [](char c) { return c != 0; }) || find(s.name)) {
+            err = path + ": invalid or duplicate section name";
+            return false;
+        }
+        if (s.name == "meta" && (!s.bytes || s.bytes > (64ull << 20))) {
+            err = path + ": invalid metadata size";
+            return false;
+        }
+        for (const auto& prev : sections_) {
+            if (s.bytes && prev.bytes && prev.offset < s.offset + s.bytes && s.offset < prev.offset + prev.bytes) {
+                err = path + ": overlapping .basalt sections";
+                return false;
+            }
         }
         sections_.push_back(std::move(s));
     }
@@ -420,7 +436,7 @@ bool ModelFile::register_gguf_view(std::string& err) const {
         TensorInfo ti;
         ti.name = name;
         for (const Json& d : shape->items) {
-            if (!is_nonneg_int(&d)) {
+            if (!is_nonneg_int(&d) || !d.u) {
                 err = path_ + ": meta.tensors['" + name + "'] has a non-integer or negative dimension";
                 return false;
             }
@@ -429,19 +445,23 @@ bool ModelFile::register_gguf_view(std::string& err) const {
         ti.type = (uint32_t) type_id->u64();
         // a tensor may name another section (the Engram table); its offset is relative to that section
         const Section* sec = gg;
-        if (const Json* sn = t.get("section"); sn != nullptr && sn->is_string()) {
+        if (const Json* sn = t.get("section")) {
+            if (!sn->is_string()) { err = path_ + ": invalid tensor section"; return false; }
             sec = find(sn->s);
             if (sec == nullptr) {
                 err = path_ + ": tensor " + name + " names a missing section " + sn->s;
                 return false;
             }
         }
-        if (off->u64() > sec->bytes) {
+        int be = 0, bb = 0;
+        const bool known = tensor_block_geometry(ti, be, bb);
+        const uint64_t expected = known ? tensor_payload_bytes(ti) : 0;
+        if (off->u64() >= sec->bytes || (known && (!expected || expected > sec->bytes - off->u64()))) {
             err = path_ + ": tensor " + name + " runs past the end of its section";
             return false;
         }
         if (const Json* nb = t.get("bytes")) {
-            if (!is_nonneg_int(nb) || nb->u64() > sec->bytes - off->u64()) {
+            if (!is_nonneg_int(nb) || !nb->u || nb->u64() > sec->bytes - off->u64() || (known && nb->u64() < expected)) {
                 err = path_ + ": tensor " + name + " runs past the end of its section";
                 return false;
             }
@@ -512,8 +532,9 @@ bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::stri
                              mul_u64(s_elems, 2, s_bytes) &&
                              q_bytes <= std::numeric_limits<uint64_t>::max() - s_bytes;
         const uint64_t want = ok_size ? q_bytes + s_bytes : 0;
-        if (!ok_size || e.bytes != want || e.offset > total || want > total - e.offset || e.cols % 32 != 0 ||
-            e.srow < e.cols / 32) {
+        if (!ok_size || !want || c.name.empty() || out.count(c.name) || e.bytes != want ||
+            e.offset < sizeof h + entries.size() * sizeof(Hc8Entry) || e.offset > total || want > total - e.offset ||
+            e.cols % 32 != 0 || e.srow != ((e.cols / 32 + 7) & ~7u)) {
             err = "hc8: entry " + c.name + " is malformed";
             return false;
         }

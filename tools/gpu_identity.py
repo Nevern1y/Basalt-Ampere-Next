@@ -92,8 +92,12 @@ def main() -> int:
         print(f"{name}: DIFFERS at token {i}: ref {ref[i:i + 5]} mode {got[i:i + 5]}")
     if a.logits:
         rows = {label: logit_rows(logs / f"{label}.err") for label in ("ref", "mode")}
+        for label, hashes in rows.items():
+            if not hashes or any(h == '0000000000000000' for _, h in hashes):
+                print(f'logits: {label} did not provide valid row hashes. Check that the binary supports tracing this mode.', file=sys.stderr)
+                return 2
         same = next((k for k, (x, y) in enumerate(zip(rows["ref"], rows["mode"])) if x != y), None)
-        if not rows["ref"] or len(rows["ref"]) != len(rows["mode"]) or same is not None:
+        if len(rows["ref"]) != len(rows["mode"]) or same is not None:
             differs = True
             at = same if same is not None else min(len(rows["ref"]), len(rows["mode"]))
             print(f"logits: DIFFER at row {at} of {len(rows['ref'])} (ref) and {len(rows['mode'])} (mode)")

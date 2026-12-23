@@ -4,6 +4,7 @@
 #include "qfn_engine.hpp"
 
 #include "basalt/core/host_plan.hpp"
+#include "basalt/platform/memory.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -83,14 +84,14 @@ bool QfnEngine::home_given_up(int64_t live, std::string& e) {
 
 uint64_t QfnEngine::device_room(size_t free_bytes) {
     wddm_room_ = UINT64_MAX;
-#if defined(_WIN32)
-    cudaDeviceProp prop{};
-    int dev = 0;
-    uint64_t room = 0;
-    std::string note;
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-        basalt::platform::pin_budget(room, note, prop.luid, prop.luidDeviceNodeMask, false, true)) wddm_room_ = room;
-#endif
+    if constexpr (basalt::platform::kBoundHostRegistration) {
+        cudaDeviceProp prop{};
+        int dev = 0;
+        uint64_t room = 0;
+        std::string note;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            basalt::platform::pin_budget(room, note, prop.luid, prop.luidDeviceNodeMask, false, true)) wddm_room_ = room;
+    }
     return std::min<uint64_t>(free_bytes, wddm_room_);
 }
 

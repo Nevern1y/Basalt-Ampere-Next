@@ -642,6 +642,12 @@ void test_host_memory_namespaced() {
 void test_ssd_ram_market() {
     using namespace basalt::core;
     using namespace basalt::kernels::cpu;
+    const uint64_t saved_reserve = basalt::platform::ram_reserve();
+    struct ReserveGuard {
+        uint64_t saved;
+        ~ReserveGuard() { basalt::platform::set_ram_reserve(saved); }
+    } reserve_guard{saved_reserve};
+    basalt::platform::set_ram_reserve(0);
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 6;
     constexpr int64_t embedding = 2560;
@@ -682,7 +688,7 @@ void test_ssd_ram_market() {
     {
         FileExpertSource src_full;
         require(src_full.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err), err);
-        require(src_full.pin_cache_complement(dummy_cache, err, /*pin=*/false), err);
+        require(src_full.pin_cache_complement(dummy_cache, err, /*pin=*/false, {}, -1, 0), err);
         std::vector<uint8_t> gpu_held((size_t) (layers * experts), 0);
         require(src_full.enable_ssd_ram_market(gpu_held, err), err);
         require(!src_full.ssd_market_active(), "expected fast-path when all experts fit in RAM");

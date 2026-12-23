@@ -12,6 +12,7 @@ pattern='\bstderr\b|std::cerr|std::clog|\bperror\('
 
 declare -A allowed
 while read -r count path; do
+  path=${path%$'\r'}
   [[ -z "${count}" || "${count}" == \#* ]] && continue
   allowed["${path}"]="${count}"
 done < "${allow}"

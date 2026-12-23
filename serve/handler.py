@@ -148,11 +148,109 @@ def starting_guard(method):
     return guarded
 
 
+class RequestBody(BaseHTTPRequestHandler):
+    @property
+    def max_payload(self):
+        return 256 << 20
+
+    def _client_gone(self) -> bool:
+        sock = self.connection
+        try:
+            readable, _, _ = select.select([sock], [], [], 0)
+            return bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
+    def _chunked(self) -> bool:
+        """The body is sent as Transfer-Encoding: chunked (it wins over a Content-Length, RFC 9112)."""
+        te = self.headers.get("Transfer-Encoding", "") or ""
+        return te.split(",")[-1].strip().lower() == "chunked"
+
+    def _read(self, n: int) -> bytes:
+        """rfile.read with the stalled client named: the handler's timeout (HTTP_BODY_S) turns a connection that
+        stopped arriving into a 408 and gives the thread back, instead of holding it for the life of the server."""
+        try:
+            return self.rfile.read(n)
+        except (TimeoutError, OSError) as e:
+            self.close_connection = True
+            raise BadBody(408, "the request body stopped arriving") from e
+
+    def _readline(self, n: int) -> bytes:
+        """rfile.readline under the same deadline."""
+        try:
+            return self.rfile.readline(n)
+        except (TimeoutError, OSError) as e:
+            self.close_connection = True
+            raise BadBody(408, "the request body stopped arriving") from e
+
+    def _read_chunked(self, limit: int, keep: bool = True) -> bytes:
+        """Decode a chunked body: at most `limit` bytes (413 beyond it; the size is checked before a chunk is
+        read, so a huge announced chunk is never allocated), 400 for a malformed one. keep=False drops it."""
+        parts, total = [], 0
+        while True:
+            line = self._readline(1025)
+            if not line.endswith(b"\n"):
+                raise BadBody(400, "malformed chunked request body")
+            try:
+                size = int(line.split(b";", 1)[0].strip(), 16)
+            except ValueError:
+                raise BadBody(400, "malformed chunk size in the request body") from None
+            if size < 0:
+                raise BadBody(400, "malformed chunk size in the request body")
+            if size == 0:
+                for i in range(65):                      # at most 64 trailer fields and the terminator
+                    trailer = self._readline(8193)
+                    if trailer == b"\r\n":
+                        return b"".join(parts)
+                    if i == 64 or len(trailer) > 8192 or not trailer.endswith(b"\r\n"):
+                        break
+                raise BadBody(400, "incomplete or oversized chunk trailers")
+            total += size
+            if total > limit:
+                self.close_connection = True
+                raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+            left = size
+            while left > 0:
+                piece = self._read(min(left, 1 << 20))
+                if not piece:
+                    raise BadBody(400, "the chunked request body ended early")
+                left -= len(piece)
+                if keep:
+                    parts.append(piece)
+            if self._read(2) != b"\r\n":
+                raise BadBody(400, "malformed chunked request body")
+
+    def _body(self, limit: int | None = None) -> bytes:
+        """The request body, chunked or by Content-Length, at most `limit` (default self.max_payload) bytes."""
+        limit = self.max_payload if limit is None else min(limit, self.max_payload)
+        if self._chunked():
+            return self._read_chunked(limit)
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            raise BadBody(400, "invalid Content-Length") from None
+        if length < 0:
+            raise BadBody(400, "invalid Content-Length")
+        if length > limit:
+            self.close_connection = True
+            raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+        body = self._read(length)
+        if len(body) != length:
+            raise BadBody(400, "the request body ended before Content-Length bytes arrived")
+        return body
+
+    def _is_json_content_type(self) -> bool:
+        return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/json"
+
+
 def make_handler(target: Service | Router):
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(RequestBody):
+        @property
+        def max_payload(self):
+            return shared.max_payload
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
@@ -215,87 +313,6 @@ def make_handler(target: Service | Router):
                              f"name on purpose? Start the server with --allowed-host NAME, "
                              f"or with --api-key KEY, which turns this check off"}})
             return False
-
-        def _chunked(self) -> bool:
-            """The body is sent as Transfer-Encoding: chunked (it wins over a Content-Length, RFC 9112)."""
-            te = self.headers.get("Transfer-Encoding", "") or ""
-            return te.split(",")[-1].strip().lower() == "chunked"
-
-        def _read(self, n: int) -> bytes:
-            """rfile.read with the stalled client named: the handler's timeout (HTTP_BODY_S) turns a connection that
-            stopped arriving into a 408 and gives the thread back, instead of holding it for the life of the server."""
-            try:
-                return self.rfile.read(n)
-            except (TimeoutError, OSError) as e:
-                self.close_connection = True
-                raise BadBody(408, "the request body stopped arriving") from e
-
-        def _readline(self, n: int) -> bytes:
-            """rfile.readline under the same deadline."""
-            try:
-                return self.rfile.readline(n)
-            except (TimeoutError, OSError) as e:
-                self.close_connection = True
-                raise BadBody(408, "the request body stopped arriving") from e
-
-        def _read_chunked(self, limit: int, keep: bool = True) -> bytes:
-            """Decode a chunked body: at most `limit` bytes (413 beyond it; the size is checked before a chunk is
-            read, so a huge announced chunk is never allocated), 400 for a malformed one. keep=False drops it."""
-            parts, total = [], 0
-            while True:
-                line = self._readline(1025)
-                if not line.endswith(b"\n"):
-                    raise BadBody(400, "malformed chunked request body")
-                try:
-                    size = int(line.split(b";", 1)[0].strip(), 16)
-                except ValueError:
-                    raise BadBody(400, "malformed chunk size in the request body") from None
-                if size < 0:
-                    raise BadBody(400, "malformed chunk size in the request body")
-                if size == 0:
-                    for i in range(65):                      # at most 64 trailer fields and the terminator
-                        trailer = self._readline(8193)
-                        if trailer == b"\r\n":
-                            return b"".join(parts)
-                        if i == 64 or len(trailer) > 8192 or not trailer.endswith(b"\r\n"):
-                            break
-                    raise BadBody(400, "incomplete or oversized chunk trailers")
-                total += size
-                if total > limit:
-                    self.close_connection = True
-                    raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
-                left = size
-                while left > 0:
-                    piece = self._read(min(left, 1 << 20))
-                    if not piece:
-                        raise BadBody(400, "the chunked request body ended early")
-                    left -= len(piece)
-                    if keep:
-                        parts.append(piece)
-                if self._read(2) != b"\r\n":
-                    raise BadBody(400, "malformed chunked request body")
-
-        def _body(self, limit: int | None = None) -> bytes:
-            """The request body, chunked or by Content-Length, at most `limit` (default shared.max_payload) bytes."""
-            limit = shared.max_payload if limit is None else min(limit, shared.max_payload)
-            if self._chunked():
-                return self._read_chunked(limit)
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-            except ValueError:
-                raise BadBody(400, "invalid Content-Length") from None
-            if length < 0:
-                raise BadBody(400, "invalid Content-Length")
-            if length > limit:
-                self.close_connection = True
-                raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
-            body = self._read(length)
-            if len(body) != length:
-                raise BadBody(400, "the request body ended before Content-Length bytes arrived")
-            return body
-
-        def _is_json_content_type(self) -> bool:
-            return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/json"
 
         def _foreign_page(self) -> bool:
             """Without an API key, refuse a /v1 or tokenizer POST from another site's page: its Origin must be
@@ -365,14 +382,6 @@ def make_handler(target: Service | Router):
             self.svc = self.turn.replica
             if live is not None:
                 self.svc.load(disconnected=self._client_gone)
-
-        def _client_gone(self) -> bool:
-            sock = self.connection
-            try:
-                readable, _, _ = select.select([sock], [], [], 0)
-                return bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
-            except (OSError, ValueError):
-                return True
 
         def _watch_client(self, cancel: threading.Event) -> None:
             """Cancel the request when its client hangs up, polling every 0.5 s: a readable socket with nothing to

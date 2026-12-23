@@ -239,8 +239,7 @@ DeviceInfo device_info(int ordinal) {
     int count = 0;
     check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
     if (count == 0) {
-        throw CudaError("no CUDA device is present; this build needs an NVIDIA GPU of compute capability " +
-                            cuda_cc_dotted() + " (" + cuda_cc_name() + ")", -1);
+        throw CudaError("no CUDA device is present; this build supports " + cuda_cc_name(), -1);
     }
     if (ordinal < 0 || ordinal >= count) {
         throw CudaError("device ordinal " + std::to_string(ordinal) + " is out of range (have " +
@@ -266,15 +265,6 @@ DeviceInfo device_info(int ordinal) {
     check(cudaDriverGetVersion(&d.driver_version), "cudaDriverGetVersion");
     check(cudaRuntimeGetVersion(&d.runtime_version), "cudaRuntimeGetVersion");
 
-    // RTX 30 / Ada fork: accepts Ampere (sm_86) and Ada (sm_89), subject to build_has_arch below.
-    const bool cc_ok = (d.cc_major == 8 && (d.cc_minor == 6 || d.cc_minor == 9));
-    if (!cc_ok) {
-        throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) + "." +
-                            std::to_string(d.cc_minor) + "; this build needs an NVIDIA Ampere (8.6) or Ada (8.9) GPU",
-                        -1);
-    }
-    // and only for the architectures it was built for (build_archs.hpp): another one would run lower PTX with the
-    // code its paths need compiled out
     if (!basalt::build_has_arch(d.cc_major, d.cc_minor)) {
         throw CudaError("device " + d.name + " is sm_" + std::to_string(d.cc_major) + std::to_string(d.cc_minor) +
                             " and this build has device code for " + basalt::build_archs() + " only",

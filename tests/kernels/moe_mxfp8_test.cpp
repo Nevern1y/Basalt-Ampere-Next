@@ -1,5 +1,5 @@
-// tests/kernels/moe_mxfp8_test.cpp - prefill::mxfp8 parity against double-precision CPU reference on real Inkling 2
-// Mini expert shapes (E=2304, F=1152) and --bench TOP/s. Exit 77 without a GPU.
+// MXFP8 GPU vs double CPU reference. Optional --experts E F FILE reads three consecutive unpacked expert blobs.
+// --bench uses Inkling 2 Mini shapes (E=2304, F=1152). Exit 77 without a GPU.
 #include "basalt/prefill/moe_mxfp8.hpp"
 #define GGML_COMMON_DECL_CPP
 #include "basalt/ggml/ggml_common.h"
@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <vector>
 
@@ -123,19 +124,41 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Full parity test: 3 experts, uneven row counts (0, 67, 135 rows -> tests 0-row, 1-tile, 2-tile, tail masking)
-    const int E = 256, F = 128, n = 3, tokens = 91;
-    const int counts[3] = {0, 67, 271};
+    const bool from_file = argc == 5 && std::strcmp(argv[1], "--experts") == 0;
+    if (argc != 1 && !from_file) return 2;
+    const auto dimension = [](const char* s) {
+        char* end = nullptr;
+        long x = std::strtol(s, &end, 10);
+        return *end || x < 128 || x > 8192 || x % 128 ? 0 : int(x);
+    };
+    const int E = from_file ? dimension(argv[2]) : 256, F = from_file ? dimension(argv[3]) : 128;
+    if (!E || !F) return 2;
+    const int n = 3, tokens = 91;
+    // Preserve zero-row and tail coverage on synthetic data. Sample every supplied expert on the real shape.
+    const int counts[3] = {from_file ? 1 : 0, from_file ? 3 : 67, from_file ? 5 : 271};
     const int pairs = counts[0] + counts[1] + counts[2];
     const size_t gu_bytes = (size_t) (2 * F) * (E / 128) * sizeof(block_mxfp8);
     const size_t d_bytes = (size_t) E * (F / 128) * sizeof(block_mxfp8);
     const size_t stride = ((gu_bytes + d_bytes + 15) / 16) * 16;
 
     std::vector<uint8_t> hw((size_t) n * stride + 64, 0);
-    for (int j = 0; j < n; ++j) {
-        std::vector<uint8_t> tmp(gu_bytes + d_bytes);
-        fill_blocks(tmp, 100 + j);
-        std::memcpy(hw.data() + j * stride, tmp.data(), tmp.size());
+    if (from_file) {
+        std::ifstream input(argv[4], std::ios::binary | std::ios::ate);
+        const auto expected = std::streamsize(n * (gu_bytes + d_bytes));
+        if (!input || input.tellg() != expected) {
+            std::fprintf(stderr, "Expected exactly three expert blobs (%lld bytes)\n", (long long) expected);
+            return 2;
+        }
+        input.seekg(0);
+        for (int j = 0; j < n; ++j) {
+            if (!input.read(reinterpret_cast<char*>(hw.data() + j * stride), std::streamsize(gu_bytes + d_bytes))) return 2;
+        }
+    } else {
+        for (int j = 0; j < n; ++j) {
+            std::vector<uint8_t> tmp(gu_bytes + d_bytes);
+            fill_blocks(tmp, 100 + j);
+            std::memcpy(hw.data() + j * stride, tmp.data(), tmp.size());
+        }
     }
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.0f, 0.5f);

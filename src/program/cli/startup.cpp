@@ -6,6 +6,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/models/builtin.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -21,45 +22,10 @@ namespace basalt::program::cli {
 
 namespace {
 
-// Resolves the registered adapter for the pack at `path`. When `quiet` is true, errors leave `adapter` null without
-// logging (used when `-h`/`--help` also appears in argv and may be a help request rather than a flag value).
-std::optional<int> resolve_adapter(const std::string& path, const model::ModelAdapter*& adapter,
-                                   program::PackIdentity& identity, bool quiet = false) {
-    basalt::core::ModelFile file;
-    std::string err;
-    if (!file.open(path, err) || !file.load_meta(err)) {
-        if (quiet) return std::nullopt;
-        basalt::log::error("basalt", "--model: %s", err.c_str());
-        return 2;
-    }
-    const basalt::core::Json* kv = file.meta().get("gguf_kv");
-    const basalt::core::Json* arch = kv ? kv->get("general.architecture") : nullptr;
-    const std::string name = arch && arch->is_string() ? arch->s : std::string();
-    adapter = model::find_adapter(name);
-    if (adapter == nullptr) {
-        if (quiet) return std::nullopt;
-        basalt::log::error("basalt", "--model: %s", model::unavailable_architecture(name).c_str());
-        return 2;
-    }
-    identity = program::identify_pack(file);
-    return std::nullopt;
-}
-
-// The architecture named in the file --model gives; empty without one. An exit code when it cannot be used.
-std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*& adapter,
-                              program::PackIdentity& identity) {
-    std::string path;
-    bool saw_help = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--model" && i + 1 < argc) {
-            path = argv[++i];
-        } else if (a == "--help" || a == "-h") {
-            saw_help = true;
-        }
-    }
-    if (path.empty()) return std::nullopt;
-    return resolve_adapter(path, adapter, identity, saw_help);
+int refused(const models::PackCheck& pack, bool json) {
+    if (json) std::printf("%s\n", models::capabilities_json(&pack).c_str());
+    else basalt::log::error("basalt", "--model: %s: %s", pack.code.c_str(), pack.error.c_str());
+    return 2;
 }
 
 // What the flags left unset: each id is the pack's own token.
@@ -119,6 +85,16 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         for (const char* flag : kFlags) std::printf("%s\n", flag);
         return 0;
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--capabilities") == 0) {
+        models::PackCheck pack;
+        if (argc == 4 && std::strcmp(argv[2], "--model") == 0) pack = models::check_pack(argv[3]);
+        else if (argc != 2) {
+            pack.code = "invalid_request";
+            pack.error = "usage: basalt --capabilities [--model FILE.basalt]";
+        }
+        std::printf("%s\n", models::capabilities_json(argc == 2 ? nullptr : &pack).c_str());
+        return pack.code.empty() ? 0 : 2;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
     basalt::platform::install_crash_handler();
     // if memory runs out the kernel ends this process first, not the rest of the machine
@@ -131,10 +107,25 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // later (`kLazyKernelsMib`).  CUDA_MODULE_LOADING=EAGER restores the up-front load; batched serving sets it (below).
     const bool module_loading_set = std::getenv("CUDA_MODULE_LOADING") != nullptr;
     if (!module_loading_set) basalt::platform::set_env("CUDA_MODULE_LOADING", "LAZY");
-    program::PackIdentity identity;
-    if (const auto code = find_model(argc, argv, adapter, identity)) return *code;
+    models::PackCheck pack;
+    std::string path;
+    bool help = false, plan = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc) path = argv[++i];
+        else if (a == "--help" || a == "-h") help = true;
+        else if (a == "--gpu-plan") plan = true;
+    }
+    if (!path.empty()) {
+        pack = models::check_pack(path);
+        if (!pack.code.empty() && !help) return refused(pack, plan);
+        if (pack.code.empty()) adapter = pack.adapter;
+    }
     auto fill_adapter_meta = [&](CommonOptions& opts) {
         opts.arch = adapter->arch();
+        const auto& identity = pack.identity;
+        opts.model_quant = identity.quant;
+        opts.single_gpu_pack = pack.single_gpu;
         opts.model_name = identity.known ? identity.model : "";   // empty: the bench writes no community row
         opts.community_kv = identity.community_kv;
         opts.quality_flags = adapter->quality_flags();
@@ -144,8 +135,10 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     if (adapter != nullptr) fill_adapter_meta(*out);
     if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;
     // If another flag masked --model during the pre-scan, resolve now and re-parse into the adapter's options object.
-    if (adapter == nullptr && !out->model.empty()) {
-        if (const auto code = resolve_adapter(out->model, adapter, identity)) return *code;
+    if (!out->model.empty() && (adapter == nullptr || out->model != path)) {
+        pack = models::check_pack(out->model);
+        if (!pack.code.empty()) return refused(pack, out->gpu_plan);
+        adapter = pack.adapter;
         out = adapter->make_options();
         fill_adapter_meta(*out);
         if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;
@@ -153,6 +146,12 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     CommonOptions& o = *out;
     if (adapter != nullptr) {
         if (o.gpu_plan) o.plan_spec = adapter->planned_spec(o);
+        pack.error = models::check_pack_flags(pack, o);
+        if (!pack.error.empty()) {
+            pack.code = "unsupported_feature";
+            return refused(pack, o.gpu_plan);
+        }
+        if (o.gpu_plan) return std::nullopt;
         pack_tokens(*adapter, o);
         // nothing would end a reply
         if (o.eos_ids.empty() && o.generates && !o.gpu_plan && (o.serve || (o.max_new > 0 && o.stop_eos))) {

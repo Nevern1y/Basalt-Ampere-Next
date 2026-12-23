@@ -21,7 +21,7 @@ ENTRY_KEYS = {"model", "alias", "gpu", "gpu-mode", "gpu-share", "vision", "max-r
               "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "grammar", "fit-max-tokens",
               "video-max-tokens"}
 # server options that apply per model and leave "server"
-MODEL_OPTIONS = ENTRY_KEYS | {"idle-sleep", "idle-unload", "min-free-vram-mib"}
+MODEL_OPTIONS = ENTRY_KEYS | {"idle-sleep", "idle-unload", "min-free-vram-mib", "min-free-ram-mib", "scenario"}
 
 
 def name_of(key) -> str:

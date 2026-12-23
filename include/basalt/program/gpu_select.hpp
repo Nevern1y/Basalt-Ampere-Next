@@ -46,9 +46,9 @@ bool parse_gpu_spec(const std::string& text, GpuSpec& out, std::string& err);
 /// Parses "" (One) or "peer", "split" or "tensor"; false with `err` for anything else.
 bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err);
 
-/// Whether the card can be the main card: compute capability 12.0 or 8.9, or unknown (nothing to check against).
+/// Whether the build includes this card's compute capability, or the probe is unavailable.
 bool gpu_main_supported(const GpuCard& c);
-/// Whether the card can be a second card: the same rule as the main card (every kernel in this build has an 8.9 form).
+/// A peer needs the same kernel coverage as the main card.
 bool gpu_peer_supported(const GpuCard& c);
 
 /// "GPU 1 (RTX 5060 Ti)": the visible number the user types, and the name when known.

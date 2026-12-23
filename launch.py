@@ -1,45 +1,73 @@
+"""One local entry point for artifact inspection, component setup and serving."""
 import argparse
-import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import signal
-import socket
-import subprocess
 import sys
 import threading
-import time
 
 ROOT = Path(__file__).resolve().parent
+sys.path[:0] = [str(ROOT), str(ROOT / 'deps'), str(ROOT / 'tools')]
+from serve.config import SCENARIOS, config_name, option_words, read_config, server_options
+from serve.local import Problem
+from serve.local.catalog import RUNNERS, plan, runner, select
 
 
-def gpu_memory(gpu: int) -> tuple[int, int]:
-    try:
-        line = subprocess.check_output(['nvidia-smi', '-i', str(gpu), '--query-gpu=memory.total,memory.free',
-                                        '--format=csv,noheader,nounits'], text=True, timeout=10)
-        total, free = map(int, line.split(','))
-        return total, free
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise SystemExit(f'Cannot read GPU {gpu} memory: {exc}') from exc
+class LauncherParser(argparse.ArgumentParser):
+    def error(self, message):
+        if '--json' in sys.argv:
+            print(json.dumps(Problem('invalid_request', message).payload()))
+            self.exit(2)
+        super().error(message)
 
 
-def main():
-    sys.path[:0] = [str(ROOT), str(ROOT / 'deps'), str(ROOT / 'tools')]
-    import psutil
-    import struct
-    from tools.model_file import ModelFile
-    from serve.ampere import plan
-    from serve.config import SCENARIOS
+def _configured(parser, args):
+    """Reuse v2 paths, precedence and list syntax. Keep server-only settings in basalt serve."""
+    raw = read_config(str(args.config))
+    entries = raw['models']
+    if not isinstance(entries, list) or not entries or not all(isinstance(e, dict) and e.get('model') for e in entries):
+        raise ValueError('Expected models with local file or directory names')
+    matches = [e for e in entries if not args.entry or e.get('alias') == args.entry]
+    if len(matches) != 1:
+        raise ValueError('Choose one configured alias with --entry, or use basalt serve for native multi-model routing')
+    known = server_options(parser)
+    base = args.config.resolve().parent
+    argv = []
+    for where, section in [('server', raw.get('server', {})), ('engine', raw.get('engine', {})), ('models', matches[0])]:
+        if not isinstance(section, dict):
+            raise ValueError(f'{where} must be an object')
+        for key, value in section.items():
+            name = config_name(key)
+            if name == 'host' and where == 'server' and value == '127.0.0.1':
+                continue
+            if (name not in known or name in ('install', 'examples', 'repo', 'download', 'allow-downloads', 'revision',
+                    'engine-bin', 'components', 'state', 'download-dir', 'entry', 'inspect', 'plan', 'json', 'library')
+                    or (where == 'server') != (name == 'port') or name in ('alias', 'model') and where != 'models'):
+                raise ValueError(f'{where}.{key} is not a launcher option; use basalt serve --config for native server settings')
+            if name == 'expert-profile':
+                value = str(base / Path(value).expanduser())
+            if name == 'vision' and value == 'dynamic':
+                value = 'on'
+            if name == 'vision' and value in ('on', 'auto'):
+                argv += ['--vision', value]
+            else:
+                argv.extend(option_words(where, key, value, known[name], base))
+    return parser.parse_args(argv + sys.argv[1:])
 
-    parser = argparse.ArgumentParser(description='Basalt Ampere Next | Windows x64 · NVIDIA RTX 30 · qwen4exp')
+
+def arguments():
+    parser = LauncherParser(description='Basalt Ampere Next | local inference', allow_abbrev=False)
+    parser.add_argument('--config', type=Path, help='v2 configuration with launcher settings')
+    parser.add_argument('--entry', help='alias to choose from --config')
     parser.add_argument('--inspect', action='store_true', help='registration only, no model requests')
     parser.add_argument('--reproducible', action='store_true',
                         help='Use fixed costs instead of live timings. Match resources across runs.')
-    parser.add_argument('--model', default=os.environ.get('BASALT_MODEL'), help='path to a compatible .basalt pack')
+    parser.add_argument('--model', default=os.environ.get('BASALT_MODEL'), help='local file or directory (no network)')
     parser.add_argument('--alias', default=os.environ.get('BASALT_ALIAS'), help='API model alias; default: pack metadata name')
     parser.add_argument('--expert-profile', default=os.environ.get('BASALT_EXPERT_PROFILE', ''), help='optional profile; default: matching shipped profile')
-    parser.add_argument('--gpu', type=int, default=os.environ.get('BASALT_GPU', '0'), help='single nvidia-smi device index')
+    parser.add_argument('--gpu', default=os.environ.get('BASALT_GPU'), help='0, 1,0, all or cpu; default depends on backend')
     parser.add_argument('--vram-tier', default=os.environ.get('BASALT_VRAM_TIER', 'auto'),
                         help='auto, or a lower planning capacity in GiB; does not emulate hardware')
     for key in ('kv-resident', 'spec', 'vram-reserve-mib', 'min-free-vram-mib', 'min-free-ram-gib', 'pool-workers', 'port'):
@@ -60,11 +88,42 @@ def main():
     parser.add_argument('--no-branch-cache', action='store_true', help='keep turn/root checkpoints only')
     parser.add_argument('--short-read', default=os.environ.get('BASALT_SHORT_READ'),
                         help='auto or a fixed text threshold in tokens (0 disables verify reads)')
+    parser.add_argument('--backend', choices=['auto', *RUNNERS.values()], default='auto')
+    parser.add_argument('--components', type=Path, default=ROOT / 'components')
+    parser.add_argument('--state', type=Path, default=ROOT / 'state/next')
+    binary = 'basalt.exe' if os.name == 'nt' else 'basalt'
+    parser.add_argument('--engine-bin', type=Path, default=ROOT / 'bin' / binary)
+    parser.add_argument('--install', choices=['llama', 'transformers'], help='set up an optional local component and exit')
+    parser.add_argument('--plan', action='store_true', help='check metadata, backend and memory without loading weights')
+    parser.add_argument('--json', action='store_true', help='machine-readable result')
+    parser.add_argument('--gpu-mode', choices=['peer', 'split'], default=os.environ.get('BASALT_GPU_MODE'))
+    parser.add_argument('--gpu-share', default=os.environ.get('BASALT_GPU_SHARE'))
+    parser.add_argument('--library', action='append', type=Path, default=[], help='directory visible in the local model picker')
+    parser.add_argument('--allow-downloads', action='store_true', help='enable Hugging Face downloads from the loopback dashboard')
+    parser.add_argument('--repo', help='Hugging Face owner/repo, metadata only unless --download is set')
+    parser.add_argument('--revision', help='commit, branch or tag; downloads require the resolved commit')
+    parser.add_argument('--artifact', help='file in the chosen repository or directory')
+    parser.add_argument('--download', action='store_true', help='download only the selected artifact and its dependencies')
+    parser.add_argument('--download-dir', type=Path, default=ROOT / 'models')
+    parser.add_argument('--examples', action='store_true', help='list pinned public examples without network access')
     args = parser.parse_args()
+    if args.config:
+        if args.repo or args.install or args.examples:
+            parser.error('--config selects a local model, not a download or installation')
+        try:
+            args = _configured(parser, args)
+        except (TypeError, ValueError) as exc:
+            parser.error(str(exc))
+    elif args.entry:
+        parser.error('--entry requires --config')
+    if args.vram_reserve_mib is not None and args.vram_reserve_mib < 0:
+        parser.error('--vram-reserve-mib cannot be negative')
+    if (args.repo or args.examples or args.install) and args.inspect:
+        parser.error('--inspect only registers local artifacts')
     if args.scenario not in SCENARIOS or args.vision not in ('auto', 'on', 'off'):
         parser.error('invalid BASALT_SCENARIO or BASALT_VISION')
-    if args.gpu < 0 or any(v is not None and v < 0 for v in (args.min_free_ram_gib, args.min_free_vram_mib, args.pool_workers)):
-        parser.error('GPU index, minimum free memory and worker count must be nonnegative')
+    if any(v is not None and v < 0 for v in (args.min_free_ram_gib, args.min_free_vram_mib, args.pool_workers)):
+        parser.error('Minimum free memory and worker count must be nonnegative')
     if args.adapt_swaps is not None and not 0 <= args.adapt_swaps <= 2**29 - 1:
         parser.error('--adapt-swaps must be a nonnegative base round size')
     if args.max_running is not None and not 1 <= args.max_running <= 64:
@@ -76,191 +135,141 @@ def main():
     if args.vram_tier != 'auto' and (not args.vram_tier.isdecimal() or int(args.vram_tier) < 1):
         parser.error('--vram-tier must be auto or a positive capacity in GiB')
     if args.short_read not in (None, 'auto'):
+        if not args.short_read:
+            parser.error('--short-read needs a threshold or auto')
         rows = args.short_read.lstrip('0') or '0'
         if (not args.short_read.isascii() or not args.short_read.isdecimal() or len(rows) > 10 or int(rows) > 2**31 - 1):
             parser.error('--short-read must be auto or a nonnegative token count up to 2147483647')
         args.short_read = rows
     if args.dm_a3b and (args.queue_cost or args.vram_value):
         parser.error('host expert scheduling requires device planning off')
-    engine = ROOT / 'bin' / 'basalt.exe'
-    if not engine.is_file():
-        parser.error('Missing bin/basalt.exe. Extract the Windows release ZIP or run Build-Windows.cmd.')
-    if not args.model:
-        parser.error('--model or BASALT_MODEL is required')
-    model = Path(args.model).expanduser().resolve()
-    if not model.is_file():
-        raise SystemExit(f'Not found: {model}')
-    total, free = gpu_memory(args.gpu)
-    ram = psutil.virtual_memory()
-    capacity = total if args.vram_tier == 'auto' else min(total, int(args.vram_tier) * 1024)
+    if args.plan and args.inspect:
+        parser.error('choose --plan or --inspect')
+    if args.download and not (args.repo and args.revision and args.artifact):
+        parser.error('--download requires --repo, --revision COMMIT and --artifact')
+    if args.repo and not args.revision:
+        parser.error('specify --revision explicitly')
+    if args.max_context < 0 or args.max_context >= 2**31:
+        parser.error('--max-context must be 0 (auto) or a positive 32-bit integer')
+    if args.gpu_mode not in (None, 'peer', 'split'):
+        parser.error('invalid GPU mode')
+    for attr in ('components', 'engine_bin', 'state', 'download_dir'):
+        setattr(args, attr, getattr(args, attr).expanduser().resolve())
+    args.library = [path.expanduser().resolve() for path in args.library]
+    return args
+
+
+def _remote(args):
+    from serve.local import hub
+    info = hub.describe(args.repo, args.revision, args.artifact)
+    if args.backend != 'auto' and info.get('backend') and info['backend'] != args.backend:
+        raise Problem('unsupported_format', 'The selected backend cannot load this format')
+    if not args.download:
+        return info
+    if args.revision != info['sha']:
+        raise Problem('invalid_artifact', 'Repeat --download with --revision ' + info['sha'])
+    last = -1
+
+    def progress(done, total):
+        nonlocal last
+        percent = 100 * done // max(1, total)
+        if percent != last:
+            print(f'{percent}%  {done}/{total} bytes', file=sys.stderr, flush=True)
+            last = percent
+
+    path = hub.download(info, args.download_dir, progress, threading.Event())
+    return dict(info, local=str(path))
+
+
+def _serve(args, selection):
+    from serve.local.gateway import Server
+    from serve.local.library import Library
+    from serve.local.manager import Manager
+    manager = Manager()
+    library = Library(args, manager)
+    if selection:
+        library.add(selection.path)
+    port = 0 if args.inspect else args.port or 19940
     try:
-        mf = ModelFile(str(model))
-        meta = json.loads(mf.read('meta'))
-        if not isinstance(meta, dict):
-            raise ValueError('invalid pack metadata')
-        budget = plan(meta, {k: s[1] for k, s in mf.sections.items()}, capacity, free, ram.available >> 20,
-                      scenario=args.scenario, context=args.max_context, kv_resident=args.kv_resident,
-                      spec=args.spec, reserve_mib=args.vram_reserve_mib, vision=args.vision, q8_index=args.q8_index,
-                      slots=args.max_running or 1)
-    except (OSError, ValueError, KeyError, TypeError, struct.error) as exc:
-        parser.error(str(exc))
-    max_context = budget.context
-    if not args.max_context:
-        print(f'Auto context: {max_context} positions per session; use --max-context N for a specific limit.', flush=True)
-    min_free_vram = max(budget.load_mib, args.min_free_vram_mib or 0)
-    min_ram = max(budget.host_mib, (args.min_free_ram_gib or 0) * 1024)
-    alias = args.alias or meta.get('name') or model.stem
-    profile = None
-    if args.expert_profile:
-        profile = Path(args.expert_profile).expanduser().resolve()
-    elif budget.profile_key:
-        for folder in (ROOT / 'configs', ROOT / 'data/profiles'):
-            candidate = folder / (budget.profile_key + '.prof')
-            if candidate.is_file():
-                profile = candidate
-                break
-    if budget.profile_key and not profile:
-        parser.error(f'no ranking for {budget.profile_key}; supply --expert-profile')
-    if profile and not profile.is_file():
-        parser.error(f'not found: {profile}')
-    if not args.inspect:
-        if any((p.info['name'] or '').lower() in ('basalt.exe', 'basalt-next.exe', 'strata-poly.exe', 'control-baseline.exe')
-               for p in psutil.process_iter(['name'])):
-            raise SystemExit('Another inference engine is running; unload it before this test')
-        if ram.available >> 20 < min_ram or free < min_free_vram:
-            raise SystemExit(f'Need {min_ram} MiB free RAM and {min_free_vram} MiB free VRAM; '
-                             f'available: {ram.available >> 20} and {free} MiB')
-    base = ROOT / 'state' / 'next'
-    home = base / 'home'
-    tmp = base / 'tmp'
-    for folder in (home / 'AppData/Local', home / 'AppData/Roaming', tmp, base / 'logs'):
-        folder.mkdir(parents=True, exist_ok=True)
-    os.environ.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home / 'AppData/Roaming'),
-                      LOCALAPPDATA=str(home / 'AppData/Local'), TEMP=str(tmp), TMP=str(tmp),
-                      PYTHONPATH=f'{ROOT};{ROOT / "deps"}', PYTHONNOUSERSITE='1', PYTHONUTF8='1',
-                      PATH=f'{ROOT / "deps/nvidia/cuda_runtime/bin/x64"};{engine.parent};{os.environ["PATH"]}')
-    os.chdir(base)
-    from serve.engine.modelfile import cache_root
-    if Path.home() != home or cache_root().resolve() != home / '.cache/basalt':
-        raise SystemExit('Cannot isolate model cache')
-    psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
-    port = args.port if args.port is not None else 19940
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0 if args.inspect else port))
-        port = sock.getsockname()[1]
-    words = [str(ROOT / 'serve/server.py'), '--model', str(model), '--alias', alias,
-             '--engine-bin', str(engine), '--host', '127.0.0.1', '--port', str(port)]
-    if profile is not None:
-        words += ['--expert-profile', str(profile)]
-    words += ['--scenario', args.scenario, '--gpu', str(args.gpu), '--max-context', str(max_context),
-              '--kv', 'int8', '--kv-resident', str(budget.kv_resident), '--spec', str(budget.spec),
-              '--vram-reserve-mib', str(budget.reserve_mib), '--min-free-vram-mib', str(min_free_vram),
-              '--min-free-ram-mib', str(min_ram), '--prefill', 'auto', '--fit-max-tokens', '--idle-unload', '300', '--lazy']
-    if args.pool_workers is not None:
-        words += ['--pool-workers', str(args.pool_workers)]
-    if budget.drafter:
-        words += ['--drafter', budget.drafter]
-    if budget.vision:
-        words += ['--vision', 'dynamic']
-    if profile:
-        words += ['--vram-elastic', '--vram-segment-mib', '128', '--resident-experts']
-
-    def next_options():
-        words = []
-        if args.short_read is not None or args.scenario in ('agent', 'interactive'):
-            words += ['--short-read', args.short_read or 'auto']
-        if args.adapt_swaps is not None:
-            words += ['--adapt-swaps', str(args.adapt_swaps)]
-        if args.max_running is not None:
-            words += ['--max-running', str(args.max_running)]
-        experiments = ['safe_start=1']
-        if args.reproducible:
-            words.append('--reproducible')
-        elif args.scenario != 'benchmark':
-            experiments.append('elastic_auto=1')
-            if budget.profile_key and profile:
-                if args.adapt_swaps is None:
-                    experiments.append('swap_auto=1')
-                if args.pool_workers is None and not args.inspect:
-                    # No paths or prompts in the profile. Pack hashes cover geometry and quantization.
-                    try:
-                        device = subprocess.check_output(['nvidia-smi', '-i', str(args.gpu),
-                            '--query-gpu=compute_cap,driver_version,pci.device_id,pcie.link.gen.max,pcie.link.width.max',
-                            '--format=csv,noheader,nounits'], text=True, timeout=10).strip()
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        print(f'No calibration key: {exc}; using CPU topology', file=sys.stderr)
-                    else:
-                        stamp = engine.stat()
-                        facts = ['generation-1', device, total, ram.total, psutil.cpu_count(False), psutil.cpu_count(),
-                                 args.scenario, args.max_context, args.kv_resident, args.vram_tier, args.vram_reserve_mib,
-                                 args.max_running, args.adapt_swaps, args.queue_cost, args.min_free_ram_gib, args.min_free_vram_mib,
-                                 os.environ.get('PROCESSOR_IDENTIFIER'), stamp.st_size, stamp.st_mtime_ns,
-                                 mf.sections['meta'][2].hex(), mf.sections['experts.layout'][2].hex(), budget.spec]
-                        os.environ['BASALT_POOL_KEY'] = hashlib.sha256(json.dumps(facts).encode()).hexdigest()
-                        experiments.append('pool_auto=1')
-            if args.spec is None and budget.drafter == 'dflash2':
-                experiments.append('draft_auto=1')
-            if args.scenario in ('agent', 'interactive'):
-                experiments.append('own_prefill=1')
-        # Scheduling must not turn on drafting or change explicit speculative profiles.
-        auto_balance = (not args.reproducible and args.scenario in ('agent', 'interactive') and profile and not args.dm_a3b
-                        and not args.q8_index and (args.max_running or 1) == 1 and args.adapt_swaps != 0
-                        and (budget.spec < 2 or (budget.drafter == 'dflash2' and args.spec is None)))
-        if args.queue_cost or (args.queue_cost is None and auto_balance):
-            experiments.append('queue_cost=1')
-        if args.vram_value:
-            experiments.append('vram_value=1')
-        if args.q8_index:
-            experiments.append('q8_index=1')
-        if args.dm_a3b:
-            experiments.append('dm_a3b=1')
-        if args.ampere_top8:
-            experiments.append('ampere_top8=1')
-        words += ['--exp', ','.join(experiments)]
-        return words
-
-    words.extend(next_options())
-    if args.no_branch_cache:
-        words += ['--prompt-cache-every', '0']
-    print(f'next {args.scenario} gpu={args.gpu} free={free}/{total}MiB budget={capacity}MiB '
-          f'ram={ram.available >> 20}/{ram.total >> 20}MiB ctx={max_context} kv={budget.kv_resident} '
-          f'drafter={budget.drafter or "off"} spec={budget.spec} reserve={budget.reserve_mib}MiB '
-          f'admission={min_free_vram}MiB http://127.0.0.1:{port} cache={cache_root()}', flush=True)
-    signal.signal(signal.SIGBREAK, signal.default_int_handler)
-    sys.argv = words
-    from serve import server
-    if not args.inspect:
-        return server.main()
-    checked = threading.Event()
-    def inspect():
-        deadline = time.monotonic() + 25
-        try:
-            while time.monotonic() < deadline:
-                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
-                try:
-                    conn.request('GET', '/health')
-                    response = conn.getresponse()
+        server = Server(port, library)
+    except OSError as exc:
+        raise Problem('port_unavailable', f'Cannot bind 127.0.0.1:{port}; choose another --port') from exc
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    if hasattr(signal, 'SIGBREAK'):
+        signal.signal(signal.SIGBREAK, lambda *_: stop.set())
+    started = False
+    try:
+        if selection:
+            manager.register(selection)
+        threading.Thread(target=server.serve_forever, name='local-server', daemon=True).start()
+        started = True
+        if args.inspect:
+            client = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=10)
+            try:
+                for route in ('/health', '/v1/status'):
+                    client.request('GET', route)
+                    response = client.getresponse()
                     data = json.loads(response.read())
-                    if response.status == 200 and not data['loaded'] and data['max_context'] == max_context:
-                        conn.request('GET', '/v1/status')
-                        status = conn.getresponse()
-                        if status.status == 200 and json.loads(status.read()):
-                            checked.set()
-                            print('PASS /health /v1/status unloaded', flush=True)
-                        return
-                    if response.status != 503 or data.get('status') != 'starting':
-                        return
-                except ConnectionRefusedError:
-                    pass
-                finally:
-                    conn.close()
-                time.sleep(.25)
-        finally:
-            signal.raise_signal(signal.SIGINT)
-    thread = threading.Thread(target=inspect, daemon=True)
-    thread.start()
-    rc = server.main()
-    return rc or int(not checked.is_set())
+                    if response.status != 200 or not data or data.get('loaded') or data.get('max_context', selection.facts['context']) != selection.facts['context']:
+                        raise Problem('registration_failed', f'Unexpected registration result: {route}')
+            finally:
+                client.close()
+            return dict(status='registered', loaded=False, plan=selection.facts)
+        threading.Thread(target=manager.idle, name='worker-idle', daemon=True).start()
+        print(f'Basalt Ampere Next  http://127.0.0.1:{port}/library  API: http://127.0.0.1:{port}/v1', flush=True)
+        if selection:
+            print(f"{selection.args.alias} | {selection.backend} | context {selection.facts['context']} | first request loads weights", flush=True)
+        while not stop.wait(.5):
+            pass
+    finally:
+        if started:
+            server.shutdown()
+        server.server_close()
+        library.stop()
+        manager.close()
+
+
+def run(args):
+    if args.examples:
+        from serve.local.hub import EXAMPLES
+        return EXAMPLES
+    if args.install:
+        result = runner(args.install).install(args.components)
+        return result or {'installed': args.install}
+    if args.repo:
+        return _remote(args)
+    if args.download_dir.is_dir() and not args.library and (args.allow_downloads or not args.model):
+        args.library.append(args.download_dir)
+    selection = None
+    if args.model:
+        selection = plan(select(Path(args.model), args.artifact), args)
+        if args.plan:
+            return selection.facts
+    elif args.plan or args.inspect or not (args.library or args.allow_downloads):
+        raise Problem('invalid_artifact', 'Choose --model FILE_OR_DIR, --library DIRECTORY or --repo OWNER/NAME')
+    return _serve(args, selection)
+
+
+def main():
+    args = arguments()
+    try:
+        result = run(args)
+        if result is not None:
+            if args.inspect and not args.json:
+                print('PASS /health /v1/status unloaded')
+            print(json.dumps(result, indent=None if args.json else 2, ensure_ascii=False, default=str))
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        error = exc if isinstance(exc, Problem) else Problem('invalid_artifact', str(exc))
+        if args.json:
+            print(json.dumps(error.payload()))
+        else:
+            print(f'{error.code}: {error}', file=sys.stderr)
+        return 2
 
 
 if __name__ == '__main__':

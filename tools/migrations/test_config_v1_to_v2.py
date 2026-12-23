@@ -104,6 +104,8 @@ class Migration(unittest.TestCase):
                 "gpu": "0,1",
                 "gpu-mode": "peer",
                 "gpu-share": "3,1",
+                "scenario": "agent",
+                "--min_free_ram_mib": 1376,
                 "reasoning-effort": "high",
                 "video-max-tokens": 4096,
             },
@@ -121,6 +123,9 @@ class Migration(unittest.TestCase):
             self.assertEqual(len(cfg.models), 1)
             self.assertIn("--gpu-mode", cfg.models[0].argv)
             self.assertIn("--gpu-share", cfg.models[0].argv)
+            args = cfg.models[0].argv
+            self.assertEqual(args[args.index("--scenario") + 1], "agent")
+            self.assertEqual(args[args.index("--min-free-ram-mib") + 1], "1376")
             self.assertIn("--reasoning-effort", cfg.models[0].argv)
             self.assertIn("--video-max-tokens", cfg.models[0].argv)
 

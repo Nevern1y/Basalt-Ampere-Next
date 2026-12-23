@@ -16,7 +16,8 @@
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/platform/file.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/platform/system.hpp"
@@ -173,15 +174,24 @@ InklingModel::~InklingModel() {
         core::vmm::release_range(loan_stage_, loan_stage_bytes_);
     }
     if (loan_addr_) cudaFreeHost(loan_addr_);
+    release_expert_pages();
+    if (embd_host_) cudaFreeHost(embd_host_);
+    if (fd_ >= 0) platform::close_fd(fd_);
+}
+
+void InklingModel::release_expert_pages() {
     for (const Range& r : ranges_) {
         if (r.handle) core::vmm::unmap(r.va, r.own, r.handle);
         core::vmm::unmap_only(r.va + r.own, r.bytes - r.own);
         core::vmm::release_range(r.va, r.bytes);
     }
     for (unsigned long long h : staging_) core::vmm::release(h);
-    if (spill_host_) cudaFreeHost(spill_host_);
-    if (embd_host_) cudaFreeHost(embd_host_);
-    if (fd_ >= 0) platform::close_fd(fd_);
+    if (spill_mapping_) core::vmm::free_host(spill_host_, spill_mapping_);
+    else if (spill_host_) cudaFreeHost(spill_host_);
+    ranges_.clear();
+    staging_.clear();
+    spill_host_ = nullptr;
+    spill_mapping_ = 0;
 }
 
 float* InklingModel::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
@@ -563,28 +573,27 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 resident.push_back(vg ? (eb + past + vg - 1) / vg * vg : eb + past);
                 full += resident.back();
             }
-            // include the margin for tables, maps and driver rounding before deciding whether anything must spill: it
-            // follows the bytes the pool backs, so a small run is not charged a big card's figure
-            const uint64_t want_b = full + kept_on(0) + pool_on(0) + (vmm ? vmm_margin(pool_on(0)) : 0);
-            const uint64_t short_b = want_b > free_b ? want_b - free_b : 0;
+            const uint64_t required = kept_on(0) + pool_on(0);
+            const uint64_t want_b = full + required + (vmm ? vmm_margin(pool_on(0)) : 0);
+            uint64_t short_b = want_b > free_b ? want_b - free_b : 0;
             basalt::log::info("basalt inkling2", "card plan: %.2f GiB free; experts %.2f GiB, the slots' own %.2f GiB (%.1f MiB each), "
                               "shared and spare %.2f GiB, the least pool %.2f GiB",
                               (double) free_b / (double) kGiB, (double) full / (double) kGiB,
                               (double) (own_on(0) * (uint64_t) n_sess) / (double) kGiB, (double) own_on(0) / (double) kMiB,
                               (double) (kept_on(0) - own_on(0) * (uint64_t) n_sess) / (double) kGiB, (double) pool_on(0) / (double) kGiB);
             const int64_t keep = req.expert_cache > 0 ? req.expert_cache : -1;
-            if (short_b > 0 || keep >= 0) {
+            std::vector<std::pair<int32_t, int32_t>> rank;
+            std::vector<int> visits((size_t) g.n_layers, 0);
+            for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
+            const auto place = [&]() -> model::Result {
                 if (!vmm) return fail("the experts do not fit beside the context and this card has no virtual memory management");
-                std::vector<std::pair<int32_t, int32_t>> rank;
-                if (!req.expert_profile.empty()) {
+                if (rank.empty() && !req.expert_profile.empty()) {
                     uint64_t pb = 0;
                     int64_t slots = 0;
                     if (!platform::file_size(req.expert_profile, pb) ||
                         !core::read_expert_profile(core::FileRange{req.expert_profile, 0, pb}, g.n_layers, g.n_expert, rank, slots, err))
                         return fail("expert profile " + req.expert_profile + ": " + err);
                 }
-                std::vector<int> visits((size_t) g.n_layers, 0);
-                for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
                 if (!plan_spill(g.n_layers, g.n_expert, stride, vg, rank, short_b, keep, spill_, err, visits, resident)) {
                     // say what would fit: with every expert in RAM the card keeps the staging and the slots, and the pool
                     // and its margin must fit what is left
@@ -598,16 +607,19 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 }
                 has_spill_ = spill_.any();
                 if (has_spill_) {
-                    heat_.start((size_t) g.n_layers * g.n_expert, g.n_expert, spill_.ram, visits);
                     uint64_t ram = 0;
                     for (int l = 0; l < g.n_layers; ++l) ram += (uint64_t) spill_.n_spill[(size_t) l] * stride[(size_t) l];
                     basalt::log::info("basalt inkling2",
                                       "experts: %lld of %lld in RAM (%.2f GiB, the least routed%s), %.2f GiB on the card with %.0f MiB of "
-                                      "prompt staging, so --max-context %lld fits",
+                                      "prompt staging, targeting --max-context %lld",
                                       (long long) spill_.spilled, (long long) g.n_layers * g.n_expert, (double) ram / (double) kGiB,
                                       rank.empty() ? ", no profile" : " by the profile", (double) spill_.device / (double) kGiB,
                                       (double) spill_.staging / (double) kMiB, (long long) want);
                 }
+                return {};
+            };
+            if (short_b > 0 || keep >= 0) {
+                if (auto r = place(); !r.ok()) return r;
             }
             if (req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() > 1) {   // the second card takes the hottest of what spilled
                 if (!peer_open(req.gpus, err)) return {model::Status::Error, err};
@@ -617,12 +629,37 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                   (long long) held, (long long) spill_.spilled, peer_->device(), (double) peer_bytes_ / (double) kGiB,
                                   (long long) (spill_.spilled - held));
             }
+            // The driver may debit more than the requested backing (notably WDDM VMM mappings).
+            // Measure before publishing any read destinations. Only an unshared tier may be resized here.
+            const size_t fixed_buffers = dev_.size();
+            for (int pass = 0; ; ++pass) {
+                core::LoadPlan tier;
+                const int tier_file = tier.file_fd(fd_);
+                experts = 0;
+                if (auto r = load_experts(tier, tier_file, experts); !r.ok()) return r;
+                size_t left = 0;
+                if (core::gpu_mem_info(&left, &total_b) != cudaSuccess) return fail("cannot size the KV pool after expert mapping");
+                if (left >= required || pass || peer_ || !vmm) {
+                    if (auto r = size_pool(0, left); !r.ok()) return r;
+                    reads.append(tier);
+                    break;
+                }
+                const uint64_t paid = has_spill_ ? spill_.device : full;
+                const uint64_t deficit = required - left;
+                short_b = full - std::min(full, paid) + deficit + vmm_margin(paid) + core::pin_mapping_bytes(full);
+                basalt::log::info("basalt inkling2", "expert mapping left %llu MiB less than required; replanning RAM spill before reads",
+                                  (unsigned long long) (deficit >> 20));
+                if (cudaDeviceSynchronize() != cudaSuccess) return fail("cannot settle expert mappings");
+                while (dev_.size() > fixed_buffers) {
+                    cudaFree(dev_.back());
+                    dev_.pop_back();
+                }
+                release_expert_pages();
+                if (auto r = place(); !r.ok()) return r;
+            }
+            if (has_spill_) heat_.start((size_t) g.n_layers * g.n_expert, g.n_expert, spill_.ram, visits);
             compute_prefill_arena_();
-            if (model::Result r = load_experts(reads, file, experts); !r.ok()) return r;
         }
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
-        if (model::Result r = size_pool(0, free_b); !r.ok()) return r;
         ctx_ = want;
         }
         // the sampler's list for a request without a top-k limit (top_k 0 or above 64), counted in the first card's shared
@@ -692,21 +729,31 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             host_at[(size_t) l] = host;
             host += (uint64_t) spill_.n_spill[(size_t) l] * layers_[(size_t) l].expert_stride;
         }
-        if (cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable) != cudaSuccess)
+        // WDDM can charge portable host allocations against the card's working set. Prefer the same
+        // explicitly system-backed pages as the resident expert tier when only one device reads them.
+        if constexpr (platform::kPreferHostVmm) {
+            if (!peer_) spill_host_ = core::vmm::alloc_host(host, spill_mapping_);
+        }
+        if (!spill_host_ && cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable) != cudaSuccess)
             return fail("cannot pin " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card");
         std::memset(spill_host_, 0, host);
+        size_t free_after_pin = 0, total = 0;
+        if (core::gpu_mem_info(&free_after_pin, &total) == cudaSuccess)
+            basalt::log::info("basalt inkling2", "expert RAM via %s, %llu MiB free on the card before staging",
+                              spill_mapping_ ? "host VMM" : "portable pin", (unsigned long long) (free_after_pin >> 20));
         for (uint64_t at = 0; at < spill_.staging; at += gran) {
             const unsigned long long h = core::vmm::create(gran);
             if (!h) return fail("out of device memory for the experts' prompt staging");
             staging_.push_back(h);
         }
     }
+    const std::vector<int32_t> no_slots;
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];
         const ExpertLayer& el = pack_.experts[(size_t) l];
         const uint64_t eb = (uint64_t) g.n_expert * w.expert_stride;
         std::vector<unsigned long long> table((size_t) g.n_expert);
-        const std::vector<int32_t>& slot = spill_.slot.empty() ? std::vector<int32_t>() : spill_.slot[(size_t) l];
+        const auto& slot = spill_.slot.empty() ? no_slots : spill_.slot[(size_t) l];
         const int dev = card_device(card_of(l));   // the layer's card (a spill runs on one card only)
         cudaSetDevice(dev);
         if (slot.empty()) {

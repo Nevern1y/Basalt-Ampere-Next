@@ -5,8 +5,8 @@
 //   inkling2_tokenizer_test <ignore_merges.tsv> <Inkling-2-Mini pack>      exit 77 when the pack is not there
 #include "models/inkling2/adapter.hpp"
 
+#include <charconv>
 #include <cstdio>
-#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -42,16 +42,24 @@ int main(int argc, char** argv) {
     std::string line;
     int cases = 0, bad = 0;
     while (std::getline(g, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line[0] == '#') continue;
         const size_t tab = line.find('\t');
         basalt::program::json::Scan sc{std::string_view(line).substr(0, tab)};
         std::string text;
         if (tab == std::string::npos || !sc.str(text)) { std::fprintf(stderr, "bad line: %s\n", line.c_str()); return 1; }
         std::vector<int32_t> want;
-        for (const char* p = line.c_str() + tab + 1; *p;) {
-            char* e = nullptr;
-            want.push_back((int32_t) std::strtol(p, &e, 10));
-            p = *e == ',' ? e + 1 : e;
+        const char* end = line.data() + line.size();
+        for (const char* p = line.data() + tab + 1; ; ) {
+            int32_t id = 0;
+            const auto [next, ec] = std::from_chars(p, end, id);
+            if (ec != std::errc{} || id < 0 || (next != end && *next != ',')) {
+                std::fprintf(stderr, "bad token list in case %d\n", cases + 1);
+                return 1;
+            }
+            want.push_back(id);
+            if (next == end) break;
+            p = next + 1;
         }
         std::vector<int32_t> got;
         ++cases;

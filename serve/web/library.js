@@ -1,0 +1,154 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const picker = $("picker"), remote = $("remote");
+let current, checked, download, controller, lastTransfer, previousItems;
+const fields = form => Object.fromEntries(new FormData(form));
+const showError = message => { $("error").textContent = message; $("error").hidden = !message; };
+const mib = n => n == null ? "unknown" : `${n.toLocaleString()} MiB`;
+const options = (sel, values) => values.forEach(v => sel.add(new Option(v, v)));
+const config = () => ({...fields(picker), max_context: Number(picker.elements.max_context.value)});
+
+async function api(path, body, signal) {
+  const r = await fetch(path, {method: body ? "POST" : "GET", cache: "no-store", signal,
+    headers: {"Content-Type": "application/json", "X-Basalt-Library": "1"}, body: body && JSON.stringify(body)});
+  if (!r.ok) {
+    const {error, details} = await r.json();
+    if (details) {
+      $("title").textContent = "Preflight · refused";
+      $("summary").hidden = false;
+      $("noselection").hidden = true;
+      $("facts").replaceChildren();
+      $("warnings").textContent = error.message;
+      $("json").textContent = JSON.stringify(details, null, 2);
+    }
+    throw Error([error?.code, error?.message || r.statusText].filter(Boolean).join(": "));
+  }
+  return r;
+}
+const library = (action, body) => api(`/api/library/${action}`, body).then(r => r.json());
+function act(id, fn) {
+  const el = $(id);
+  el.addEventListener(el.tagName === "FORM" ? "submit" : "click", async e => {
+    e.preventDefault(); showError("");
+    const button = e.submitter || el;
+    button.disabled = true;
+    try { await fn(); } catch (err) { if (err.name !== "AbortError") showError(err.message); }
+    finally { button.disabled = false; refresh(); }
+  });
+}
+function details(plan, title) {
+  $("title").textContent = title;
+  $("summary").hidden = false;
+  $("noselection").hidden = true;
+  const rows = [["Architecture", `${plan.architecture} · ${plan.format}`], ["Backend", `${plan.backend} ${plan.version}`],
+    ["Artifact", `${plan.shards} part(s) · ${mib(Math.ceil(plan.size_bytes / 1048576))}`],
+    ...(plan.cache_bytes ? [["Additional disk", mib(Math.ceil(plan.cache_bytes / 1048576))]] : []),
+    ["Context", plan.context.toLocaleString()], ["Host budget", mib(plan.host_mib)],
+    ...plan.devices.map(d => [d.name, `${mib(d.load_mib)}${d.free_mib ? ` / ${mib(d.free_mib)} free` : ""}`]),
+    ["Placement", plan.placement || plan.gpu_mode || "CPU"], ["Features", plan.features.join(", ")]];
+  $("facts").replaceChildren(...rows.flatMap(([label, value]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = label; dd.textContent = value; return [dt, dd];
+  }));
+  $("warnings").textContent = plan.warnings.join("\n");
+  $("json").textContent = JSON.stringify(plan, null, 2);
+}
+function update(s) {
+  if (!current) {
+    options(picker.elements.backend, s.backends); options(picker.elements.scenario, s.scenarios);
+    for (const [key, value] of Object.entries(s.defaults)) picker.elements[key].value = value ?? "";
+    $("hub").hidden = !s.downloads;
+    s.examples.forEach((row, i) => $("examples").add(new Option(row.artifact + " · " + row.repo, i)));
+    if (s.plan) details(s.plan, "Registered model");
+  }
+  current = s;
+  const list = JSON.stringify(s.items);
+  if (list !== previousItems) {
+    const sel = picker.elements.namedItem("id"), id = sel.value;
+    sel.replaceChildren(...s.items.map(item => new Option(item.name, item.id)));
+    if (id) sel.value = id;
+    previousItems = list;
+  }
+  $("empty").hidden = !!s.items.length;
+  $("plan").disabled = !s.items.length;
+  if (s.state === "error" && s.error) showError(s.error);
+  $("state").textContent = s.state + (s.generated ? " · generated" : "");
+  $("state").dataset.s = s.state;
+  const p = s.plan;
+  $("active").textContent = p ? `${p.alias} · ${p.backend} · ${p.context.toLocaleString()} tokens · ${s.active} active` : "No registered model";
+  $("native").hidden = p?.backend !== "basalt";
+  $("try").hidden = !p;
+  $("load").disabled = !p || s.changing || s.active || s.state === "ready";
+  $("unload").disabled = !p || s.changing || s.active || s.state === "registered";
+  $("switch").disabled = !checked || s.changing || !!s.active;
+  $("endpoint").textContent = p ? `${location.origin}/v1/${p.features.includes("chat") ? "chat/" : ""}completions` : "";
+  const t = s.transfer;
+  $("cancel").hidden = t.status !== "downloading";
+  $("download").disabled = !download?.artifact || t.status === "downloading";
+  $("transfer").textContent = t.error?.message || (t.status === "downloading" ? `${Math.floor(100 * t.bytes / t.size)}% · ${t.bytes.toLocaleString()} / ${t.size.toLocaleString()} bytes` : t.status || "");
+  if (lastTransfer === "downloading" && t.status === "complete") {
+    picker.elements.namedItem("id").value = t.id; checked = null;
+  }
+  lastTransfer = t.status;
+}
+async function refresh() {
+  try { update(await library("status")); } catch (err) { $("state").textContent = "Offline"; showError(err.message); }
+}
+picker.oninput = () => { checked = null; $("switch").disabled = true; };
+act("picker", async () => {
+  const input = config(); checked = null;
+  const result = await library("plan", input);
+  if (JSON.stringify(input) === JSON.stringify(config())) { checked = result; details(checked, "Preflight · not loaded"); }
+});
+act("switch", async () => {
+  const plan = await library("select", {...config(), artifact_id: checked.artifact_id});
+  checked = null; $("answer").textContent = $("usage").textContent = ""; details(plan, "Registered model");
+});
+for (const action of ["load", "unload"]) act(action, () => api(`/v1/${action}`, {model: current.plan.alias}));
+remote.oninput = () => { download = null; $("download").disabled = true; $("files").textContent = ""; };
+$("examples").onchange = () => {
+  const example = current.examples[$("examples").value];
+  if (example) for (const [key, value] of Object.entries(example)) remote.elements[key].value = value;
+};
+act("remote", async () => {
+  const input = fields(remote), info = await library("describe", input);
+  if (JSON.stringify(input) !== JSON.stringify(fields(remote))) return;
+  download = info;
+  remote.elements.revision.value = info.sha;
+  $("choices").replaceChildren(...info.choices.map(n => new Option(n, n)));
+  $("files").textContent = [`${info.license} · ${info.sha}`, info.artifact ? `${info.size.toLocaleString()} bytes · ${info.backend}` : "Choose an artifact and check again:",
+    ...(info.artifact ? info.files.map(f => `${f.name} · ${f.size.toLocaleString()} bytes`) : info.choices), ...info.warnings].join("\n");
+});
+act("download", async () => {
+  await library("download", {repo: download.repo, sha: download.sha, artifact: download.artifact});
+  lastTransfer = "downloading";
+});
+act("cancel", () => library("cancel", {}));
+$("stop").onclick = () => controller?.abort();
+act("generate", async () => {
+  controller = new AbortController(); $("stop").hidden = false;
+  $("answer").textContent = $("usage").textContent = "";
+  const p = current.plan, prompt = fields($("generate")).prompt, chat = p.features.includes("chat");
+  const body = {model:p.alias, temperature:0, max_tokens:96, stream:true, stream_options:{include_usage:true},
+    ...(chat ? {messages:[{role:"user", content:prompt}]} : {prompt})};
+  try {
+    const r = await api(chat ? "/v1/chat/completions" : "/v1/completions", body, controller.signal);
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = "";
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) throw Error("Incomplete SSE response");
+      const lines = (pending + value).split("\n"); pending = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (data === "[DONE]") return;
+        const chunk = JSON.parse(data), choice = chunk.choices?.[0];
+        if (chunk.error) throw Error(chunk.error.message);
+        $("answer").textContent += choice?.delta?.content ?? choice?.delta?.reasoning_content ?? choice?.text ?? "";
+        if (chunk.usage) $("usage").textContent = `${chunk.usage.prompt_tokens} input · ${chunk.usage.completion_tokens} output tokens`;
+      }
+    }
+  } finally { controller = null; $("stop").hidden = true; }
+});
+refresh(); setInterval(refresh, 2000);

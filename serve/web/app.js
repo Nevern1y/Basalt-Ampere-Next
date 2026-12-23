@@ -1062,5 +1062,8 @@ async function resetTotals() {
 }
 
 $("#host").textContent = location.host;
-fetch("health").then(r => r.json()).then(h => { $("#keyed").hidden = !h.api_key; }).catch(() => {});
+fetch("health").then(r => r.json()).then(h => {
+  $("#keyed").hidden = !h.api_key;
+  $("#library").hidden = !h.backend;
+}).catch(() => {});
 drawPanes(); connectState(); connectLogs();

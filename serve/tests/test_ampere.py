@@ -1,7 +1,7 @@
 """Resource planning: synthetic budgets are not hardware benchmarks."""
 import unittest
 
-from serve.ampere import MIB, STREAM_MIN, plan
+from serve.models.ampere import MIB, STREAM_MIN, plan
 
 
 class AmpereAdmission(unittest.TestCase):
@@ -99,6 +99,27 @@ class AmpereAdmission(unittest.TestCase):
         self.assertEqual(self.fit().drafter, 'mtp')
         self.sizes.pop('mtp/experts')
         self.assertFalse(self.fit().drafter)
+
+    def test_peer_draft_and_split_stage_budgets(self):
+        kwargs = dict(fractions=(.75, .25), device_free=(8192, 4000), context=8192)
+        self.assertEqual(self.fit(mode='peer', **kwargs).drafter, 'dflash2')
+        self.assertFalse(self.fit(mode='split', **kwargs).drafter)
+        with self.assertRaisesRegex(ValueError, 'drafter'):
+            self.fit(mode='split', spec=4, **kwargs)
+        self.sizes.update({'mtp/dense': 50 * MIB, 'mtp/dense.index': 1024, 'mtp/experts': 400 * MIB})
+        self.assertEqual(self.fit(mode='peer', **kwargs).drafter, 'mtp')
+        split = self.fit(mode='split', **kwargs)
+        self.assertEqual(split.drafter, 'mtp')
+        self.assertGreater(split.device_mib[0], split.device_mib[1])
+        with self.assertRaisesRegex(ValueError, 'CUDA1'):
+            self.fit(mode='split', **{**kwargs, 'device_free': (8192, 1400)})
+
+    def test_converted_pack_charges_runtime_weights_not_source_bytes(self):
+        self.sizes.pop('hc8')
+        with self.assertRaisesRegex(ValueError, 'VRAM'):
+            self.fit(modern={'static_bytes': 9 * 1024 * MIB})
+        with self.assertRaisesRegex(ValueError, 'hc8'):
+            self.fit()
 
     def test_invalid_limits_and_pack_are_refused(self):
         for kwargs in ({'spec': 9}, {'spec': -1}, {'reserve_mib': 100}, {'kv_resident': -1}, {'context': 64}):

@@ -8,6 +8,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/program/community_row.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cstdio>
@@ -21,11 +22,18 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     bp::GpuSpec spec;
     bp::GpuMode mode = bp::GpuMode::One;
     std::string gerr;
+    const auto print_plan = [&](std::string json, bool ok) {
+        json.pop_back();   // extend gpu_plan_json's object; keep its device ordering and vocabulary
+        json += ",\"version\":" + bp::json_quote(BASALT_VERSION) + ",\"build_archs\":" + bp::json_quote(basalt::build_archs()) +
+                ",\"quant\":" + bp::json_quote(o.model_quant) + ",\"kv\":" + bp::json_quote(o.kv) +
+                (ok ? ",\"ok\":true,\"code\":\"\"}" : ",\"ok\":false,\"code\":\"unsupported_gpu\"}");
+        std::printf("%s\n", json.c_str());
+    };
     if (!bp::parse_gpu_spec(o.gpu, spec, gerr) || !bp::parse_gpu_mode(o.gpu_mode, mode, gerr)) {
         if (o.gpu_plan) {
             bp::GpuChoice bad;
             bad.error = gerr;
-            std::printf("%s\n", bp::gpu_plan_json({}, bad).c_str());
+            print_plan(bp::gpu_plan_json({}, bad), false);
         } else {
             basalt::log::error("basalt", "%s", gerr.c_str());
         }
@@ -34,12 +42,24 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     bool known = false;
     const std::vector<bp::GpuCard> visible = bp::visible_gpus(known);
     bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known);
-    if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, o.model_name, adapter->gpu_modes(), visible);
+    if (choice.error.empty() && o.single_gpu_pack && choice.cards.size() > 1)
+        choice.error = o.arch + ": this weight layout requires one GPU; pass --gpu 0 without --gpu-mode or --gpu-share";
+    if (choice.error.empty() && adapter != nullptr)
+        choice.error = bp::check_gpu_modes(choice, o.model_name.empty() ? o.arch : o.model_name, adapter->gpu_modes(), visible);
+    if (choice.error.empty() && known) {
+        for (int i : choice.cards) {
+            const auto& card = visible[(size_t) i];
+            if (card.cc_major && !basalt::build_has_arch(card.cc_major, card.cc_minor)) {
+                choice.error = bp::gpu_label(visible, i) + ": this build has device code for " + basalt::build_archs() + " only";
+                break;
+            }
+        }
+    }
     if (o.gpu_plan) {
         std::string lossy;
         for (const auto& f : o.lossy) lossy += (lossy.empty() ? "" : ",") + f.flag;
-        std::printf("%s\n", bp::gpu_plan_json(visible, choice, o.arch, o.quality_flags, o.quality_window, o.plan_spec, o.max_context,
-                                             o.model_name, lossy, o.community_kv).c_str());
+        print_plan(bp::gpu_plan_json(visible, choice, o.arch, o.quality_flags, o.quality_window, o.plan_spec, o.max_context,
+                                     o.model_name, lossy, o.community_kv), choice.error.empty());
         return choice.error.empty() ? 0 : 2;
     }
     if (!choice.error.empty()) { basalt::log::error("basalt", "%s", choice.error.c_str()); return 2; }

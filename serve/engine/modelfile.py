@@ -2,6 +2,7 @@
 its sections into memory, and the vision programs open the projector inside the file themselves."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import struct
@@ -27,9 +28,42 @@ def cache_root() -> Path:
     return Path.home() / ".cache" / "basalt"
 
 
-def cache_dir(mf: ModelFile) -> Path:
-    """One cache directory per model, named by the meta section's sha256 prefix."""
-    return cache_root() / mf.sections["meta"][2].hex()[:16]
+def artifact_id(mf: ModelFile) -> str:
+    """Identity of the declared sections, not a claim to have verified the weight payload."""
+    h = hashlib.sha256(f"basalt:{mf.version}".encode())
+    for name, (_, size, digest) in sorted(mf.sections.items()):
+        h.update(name.encode() + b"\0" + struct.pack("<Q", size) + digest)
+    return h.hexdigest()
+
+
+def cache_dir(mf: ModelFile, spec: ModelSpec, engine: str) -> Path:
+    stamp = Path(engine).stat() if Path(engine).is_file() else None
+    facts = [artifact_id(mf), os.environ.get("BASALT_RUNTIME_KEY"), stamp and (stamp.st_size, stamp.st_mtime_ns),
+             spec.engine_words, spec.gpu, spec.vision, os.environ.get("CUDA_VISIBLE_DEVICES")]
+    return cache_root() / hashlib.sha256(json.dumps(facts).encode()).hexdigest()
+
+
+def checked_section(mf: ModelFile, name: str, limit: int) -> bytes:
+    if name not in mf.sections:
+        raise ValueError(f"missing pack section: {name}")
+    _, size, digest = mf.sections[name]
+    if size > limit:
+        raise ValueError(f"{name} exceeds the {limit}-byte metadata limit")
+    data = mf.read(name)
+    if len(data) != size or hashlib.sha256(data).digest() != digest:
+        raise ValueError(f"truncated or corrupt pack section: {name}")
+    return data
+
+
+def metadata(mf: ModelFile) -> dict:
+    meta = json.loads(checked_section(mf, "meta", 64 << 20))
+    if not isinstance(meta, dict) or not isinstance(meta.get("gguf_kv", {}), dict):
+        raise ValueError("invalid pack metadata")
+    kv = meta.get("gguf_kv", {})
+    for key in ("general.architecture", "tokenizer.ggml.pre", "tokenizer.chat_protocol"):
+        if key in kv and not isinstance(kv[key], str):
+            raise ValueError(f"invalid {key}")
+    return meta
 
 
 def with_conversation_dir(words: list[str], cdir: Path) -> list[str]:
@@ -64,9 +98,28 @@ TOKENIZER_SECTIONS = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.
 
 def tokenizer_files(mf: ModelFile) -> dict[str, bytes]:
     """The `tokenizer/*` sections the server reads, by file name (those a pack lacks are absent)."""
-    if "tokenizer/vocab.json" not in mf.sections:
-        raise ValueError(f"{mf.path}: no tokenizer sections")
-    return {n: mf.read("tokenizer/" + n) for n in TOKENIZER_SECTIONS if "tokenizer/" + n in mf.sections}
+    files = {n: checked_section(mf, "tokenizer/" + n, (32 if n in TOKENIZER_SECTIONS[:2] else 4) << 20)
+             for n in TOKENIZER_SECTIONS if n in TOKENIZER_SECTIONS[:3] or "tokenizer/" + n in mf.sections}
+    vocab = json.loads(files["vocab.json"])
+    types = json.loads(files["token_type.json"])
+    config = json.loads(files.get("tokenizer.json", b"{}"))
+    if not isinstance(vocab, dict) or not 0 < len(vocab) <= 1_000_000:
+        raise ValueError("invalid tokenizer vocabulary")
+    seen = bytearray(len(vocab))
+    for index in vocab.values():
+        if type(index) is not int or not 0 <= index < len(vocab) or seen[index]:
+            raise ValueError("tokenizer IDs must cover the vocabulary exactly once")
+        seen[index] = 1
+    if not isinstance(types, list) or len(types) != len(vocab) or any(type(t) is not int for t in types):
+        raise ValueError("token_type.json does not match vocabulary")
+    if (not isinstance(config, dict) or not isinstance(config.get("pre", ""), str)
+            or config.get("vocab_size", len(vocab)) != len(vocab)):
+        raise ValueError("invalid tokenizer.json")
+    for line in files["merges.txt"].decode().split("\n"):
+        left, sep, right = line.partition(" ")
+        if not sep or left not in vocab or right not in vocab:
+            raise ValueError("invalid tokenizer merge pair")
+    return files
 
 
 def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True) -> dict:
@@ -105,7 +158,9 @@ def _resolve_fitq_if_needed(path: str) -> str:
     import fitq_checkpoint as FC  # noqa: E402
 
     ff = F.FitqFile(p, verify_payload=False)
-    tag = (ff.meta.get("weights_sha256") or "fitq")[:16]
+    tag = ff.meta["weights_sha256"]
+    if not isinstance(tag, str) or len(tag) != 64 or any(c not in "0123456789abcdef" for c in tag):
+        raise ValueError("invalid FITQ weight identity")
     out_dir = cache_root() / "fitq"
     out_dir.mkdir(parents=True, exist_ok=True)
     cached = out_dir / f"{ff.path.stem}-{tag}.basalt"
@@ -120,9 +175,9 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     set up)."""
     path, vision = _resolve_fitq_if_needed(spec.path), spec.vision
     mf = ModelFile(path)
-    meta = json.loads(mf.read("meta"))
+    meta = metadata(mf)
     path = os.path.abspath(path)
-    cdir = cache_dir(mf)
+    cdir = cache_dir(mf, spec, engine_bin)
     words = with_conversation_dir(list(spec.engine_words), cdir)
     args = ["--model", path]   # settings come from the engine defaults and the server
     args += words

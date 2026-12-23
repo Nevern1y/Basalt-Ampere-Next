@@ -75,8 +75,18 @@ uint64_t Verifier::hc8_plan_bytes(const std::function<bool(const std::string&)>&
 }
 
 bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, LoadPlan& reads, std::string& err) {
-    if (!basalt::kernels::hc8_enabled()) return true;
     const std::vector<Hc8Tensor> tensors = hc8_tensors(g);
+    if (!basalt::kernels::hc8_enabled()) {
+        for (const auto& t : tensors) {
+            const WeightRef* r = wt.find(t.name);
+            if (!r || r->kind != WeightKind::Bf16InF32 || r->ne0 != t.cols || r->ne1 != t.rows ||
+                r->bytes != (uint64_t) t.cols * t.rows * 2) {
+                err = "invalid expanded BF16 hyper-connection: " + t.name;
+                return false;
+            }
+        }
+        return true;
+    }
     for (const Hc8Tensor& t : tensors) {
         const WeightRef* r = wt.find(t.name);
         if (r == nullptr || r->data == nullptr) continue;   // not held on this device

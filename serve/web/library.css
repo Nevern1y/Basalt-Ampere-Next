@@ -1,0 +1,25 @@
+body { height:auto; min-height:100vh }
+.top a, summary { color:var(--accent); cursor:pointer; text-decoration:none }
+main.library { display:block; flex:none; width:min(1120px, 94%); margin:32px auto; padding:0; overflow:visible }
+.library h1 { font-size:30px; margin:0; letter-spacing:-.035em }
+.library h2 { font-size:18px; letter-spacing:-.02em; margin-bottom:12px }
+.library section { background:var(--surface); padding:22px; border:1px solid var(--line); border-radius:12px; margin-bottom:18px }
+.library .intro,.library .actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+.library .intro { justify-content:space-between; margin-bottom:24px }
+.library .grid { display:grid; grid-template-columns:minmax(0, 2fr) minmax(0, 3fr); gap:20px }
+.library form .grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px }
+.library form { display:grid; gap:14px }
+.library label { display:grid; gap:5px; color:var(--fg-2); min-width:0 }
+.library input,.library select,.library textarea { width:100%; min-width:0; background:var(--bg); color:var(--fg); font:inherit; padding:10px; border:1px solid var(--raised); border-radius:6px; resize:vertical }
+.library button { padding:8px 16px; border-radius:7px; font-weight:550; border:1px solid var(--basalt-500) }
+.library .primary { background:var(--accent); color:var(--bg); border-color:var(--accent) }
+.library button:disabled { opacity:.45; cursor:not-allowed }
+.library button:hover:not(:disabled) { border-color:var(--accent); filter:brightness(1.1) }
+.library p,.library dt { color:var(--fg-2); overflow-wrap:anywhere }
+.library pre,.library dd,.library code { font:13px/1.6 var(--font-mono); white-space:pre-wrap; overflow-wrap:anywhere }
+.library pre { max-height:420px; overflow:auto }
+.library pre:empty { display:none }
+.library dl { display:grid; grid-template-columns:1fr 2fr; gap:9px 16px }
+.library #warnings,.library #endpoint,.library #transfer:not(:empty) { margin:14px 0; white-space:pre-wrap }
+.library #error { border-left:3px solid var(--err); padding:10px 14px; background:var(--surface); margin-bottom:18px; overflow-wrap:anywhere }
+@media(max-width:760px) { .library .grid { grid-template-columns:minmax(0,1fr); gap:0 } .library section { padding:16px } .top .wordmark { font-size:16px } .top { padding:0 12px; gap:10px } }

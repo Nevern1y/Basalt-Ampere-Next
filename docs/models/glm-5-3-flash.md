@@ -7,7 +7,7 @@ the others: [models](index.md).
 
 ## Pack
 
-No published pack. Packs are converted from Unsloth's GGUFs with
+A [community pack](../compatibility.md#native-model-evidence) has been checked at the metadata level. Packs are converted from Unsloth's GGUFs with
 
 ```sh
 python3 tools/convert/convert.py --gguf GLM-5.3-Flash-UD-IQ1_S-00001-of-0000N.gguf --out GLM5.3-Flash-UD-IQ1_S.basalt

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Models · Basalt Ampere Next</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/library.css">
+<script defer src="web/library.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt Ampere Next</span></div>
+  <span class="grow"></span><a href="native" id="native" hidden>Performance</a><span class="state" id="state" aria-live="polite">Connecting</span>
+</header>
+<main class="library">
+  <div class="intro"><div><h1>Local models</h1><p id="active"></p></div>
+    <div class="actions"><button id="load">Load</button><button id="unload">Unload</button></div>
+  </div>
+  <div id="error" role="alert" hidden></div>
+  <div class="grid">
+    <div>
+      <section>
+        <h2>Choose a model</h2>
+        <form id="picker">
+          <label>Local artifact<select name="id" required></select></label>
+          <p id="empty" hidden>Add a file with <code>--model</code> or expose a directory with <code>--library</code>.</p>
+          <div class="grid"><label>Backend<select name="backend"></select></label><label>API alias<input name="alias" placeholder="Model name"></label></div>
+          <div class="grid"><label>Device order<input name="gpu" placeholder="Auto · 0,1 · all · cpu"></label><label>Native GPU mode<select name="gpu_mode"><option value="">Default</option><option>peer</option><option>split</option></select></label></div>
+          <div class="grid"><label>GPU shares<input name="gpu_share" placeholder="Auto · 3,1"></label><label>Context<input name="max_context" type="number" min="0" max="2147483647" placeholder="Auto"></label></div>
+          <label>Scenario<select name="scenario"></select></label>
+          <div class="actions"><button class="primary" id="plan">Check model</button><button type="button" id="switch" disabled>Register</button></div>
+        </form>
+      </section>
+      <section id="hub" hidden>
+        <h2>Hugging Face</h2>
+        <form id="remote">
+          <label>Public examples<select id="examples"><option value="">Choose a pinned example</option></select></label>
+          <label>Repository<input name="repo" placeholder="owner/repo" required></label>
+          <label>Revision<input name="revision" placeholder="Commit or tag" required></label>
+          <label>Artifact<input name="artifact" list="choices" placeholder="Leave empty to list variants"></label>
+          <datalist id="choices"></datalist>
+          <div class="actions"><button>Check files</button><button type="button" id="download" disabled>Download</button><button type="button" id="cancel" hidden>Cancel</button></div>
+        </form>
+        <p id="transfer"></p><pre id="files"></pre>
+      </section>
+    </div>
+    <div>
+      <section><h2 id="title">Model details</h2>
+        <p id="noselection">Check a model to see its context, capabilities and memory estimate. Checking does not load the weights.</p>
+        <div id="summary" hidden><dl id="facts"></dl><p id="warnings"></p><details><summary>Full plan · JSON</summary><pre id="json"></pre></details></div>
+      </section>
+      <section id="try" hidden>
+        <h2>Try the registered model</h2>
+        <p id="endpoint"></p>
+        <form id="generate"><label>Prompt<textarea name="prompt" rows="3" required></textarea></label>
+          <div class="actions"><button class="primary" id="send">Generate</button><button type="button" id="stop" hidden>Stop</button></div>
+        </form>
+        <pre id="answer" aria-live="polite"></pre><p id="usage"></p>
+      </section>
+    </div>
+  </div>
+</main>
+</body>
+</html>

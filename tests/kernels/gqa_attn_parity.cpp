@@ -6,6 +6,8 @@
 // 8-warp launches; writes to and reads from int8 and NVFP4 caches); a decode row's output is bitwise the same
 // whatever the window width or the row's place in it; the prompt kernel's rows agree with decode's within fp16 rounding.
 // Exit 77 without a GPU.  Prints one line per check and a microbench line for the decode and prompt kernels.
+#include "../cuda/test_devices.hpp"
+#include "gqa_frozen_input.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -70,6 +72,7 @@ void ref_attn(const float* q, const std::vector<uint16_t>& kc, const std::vector
 struct Err {
     double abs = 0, rel = 0;
     void add(double got, double want) {
+        if (!std::isfinite(got) || !std::isfinite(want)) { abs = rel = INFINITY; return; }
         abs = std::max(abs, std::fabs(got - want));
         rel = std::max(rel, std::fabs(got - want) / std::max(std::fabs(want), 1e-2));
     }
@@ -177,11 +180,7 @@ float f32_from_bf16(uint16_t h) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
-        std::printf("no GPU\n");
-        return 77;
-    }
+    basalt::test::devices();
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     int fails = 0;
@@ -1023,14 +1022,15 @@ int main(int argc, char** argv) {
     // ---- the decode kernel's bits are frozen: random fp16 and int8 caches, many (pos0, T), a device pos0, two windows in one launch.
     // The hashes below are those of the kernel before its next-chunk fetch; a change that must not move a bit leaves them as they are.
     {
-        std::mt19937 hr(99);
-        std::normal_distribution<float> hn(0.f, 1.f);
+        basalt::test::FrozenNormal draws;
         const int64_t cap = 4096;
         const size_t n = (size_t) cap * NKV * HD;
         std::vector<uint16_t> hk(n), hv(n);
         for (size_t i = 0; i < n; ++i) {
-            hk[i] = basalt::kernels::f16_from_f32(hn(hr));
-            hv[i] = basalt::kernels::f16_from_f32(hn(hr));
+            float key, value;
+            draws.pair(key, value);
+            hk[i] = basalt::kernels::f16_from_f32(key);
+            hv[i] = basalt::kernels::f16_from_f32(value);
         }
         std::vector<int8_t> k8(n), v8(n);
         std::vector<uint16_t> ks(n / 64), vs(n / 64);
@@ -1059,7 +1059,11 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(c8.vs, vs.data(), vs.size() * 2, cudaMemcpyHostToDevice), "copy");
         constexpr int TW2 = basalt::kernels::kGqaMaxWindow;
         std::vector<float> hq((size_t) TW2 * NH * HD);
-        for (auto& x : hq) x = 2.0f * hn(hr);
+        for (size_t i = 0; i < hq.size(); i += 2) {
+            draws.pair(hq[i], hq[i + 1]);
+            hq[i] *= 2;
+            hq[i + 1] *= 2;
+        }
         float *dq = dev<float>(hq.size()), *dout = dev<float>(hq.size());
         float* dscr = dev<float>(basalt::kernels::gqa_decode_scratch_floats(cap, TW2, NH));
         int32_t* dpos = dev<int32_t>(1);
@@ -1077,6 +1081,21 @@ int main(int argc, char** argv) {
         };
         const int64_t starts[] = {0, 1, 31, 32, 33, 500, 1999, 2047, 3000, 4000};
         for (int cache = 0; cache < 2; ++cache) {
+            // Check the very rows folded below against a host softmax in double, not a second kernel.
+            // The int8 cache was uploaded separately: reconstruct its effective cells in the spent fp16 vectors.
+            if (cache) {
+                for (size_t i = 0; i < n; ++i) {
+                    hk[i] = basalt::kernels::f16_from_f32(k8[i] * h2f(ks[i / 64]));
+                    hv[i] = basalt::kernels::f16_from_f32(v8[i] * h2f(vs[i / 64]));
+                }
+            }
+            Err numeric;
+            std::vector<double> reference(NH * HD);
+            const auto check_row = [&](int row, int64_t pos) {
+                const size_t offset = (size_t) row * NH * HD;
+                ref_attn(hq.data() + offset, hk, hv, pos + 1, reference.data());
+                for (int j = 0; j < NH * HD; ++j) numeric.add(got[offset + j], reference[j]);
+            };
             const uint16_t* kk = cache ? nullptr : dk;
             const uint16_t* vv = cache ? nullptr : dv;
             const basalt::kernels::KvInt8 q8 = cache ? c8 : basalt::kernels::KvInt8{};
@@ -1085,11 +1104,13 @@ int main(int argc, char** argv) {
                     if (p0 + T > cap) continue;
                     basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, p0, T, dscr, cap, dout, nullptr, nullptr, q8);
                     fold(hash[cache], (size_t) T * NH * HD);
+                    if (T == 16) check_row(T - 1, p0 + T - 1);
                 }
             for (int p0 : {1500, 3000}) {
                 ck(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice), "copy");
                 basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, 0, 3, dscr, cap, dout, nullptr, dpos, q8);
                 fold(hash[2], (size_t) 3 * NH * HD);
+                check_row(2, p0 + 2);
             }
             basalt::kernels::GqaSeg sg[2];
             sg[0].T = 5;
@@ -1102,6 +1123,8 @@ int main(int argc, char** argv) {
             sg[1].pos0 = 3333;
             basalt::kernels::gqa_decode_attn_segs(dq, NH, NKV, sg, 2, dscr, cap, dout, nullptr);
             fold(hash[3], (size_t) 12 * NH * HD);
+            check_row(4, sg[0].pos0 + 4);
+            check_row(11, sg[1].pos0 + 6);
             // device-table indirect path must match hash[3] bit for bit across both fp16 and int8
             basalt::kernels::AttnBatchMeta hmeta{};
             hmeta.n = 2;
@@ -1125,17 +1148,27 @@ int main(int argc, char** argv) {
             basalt::kernels::gqa_decode_attn_segs_dev(dq, NH, NKV, 12, hmeta.tile0[2], dmeta, dkv, 1, cache != 0, false, dscr,
                                                       cap, dout, nullptr);
             fold(hash_dev, (size_t) 12 * NH * HD);
+            check_row(4, sg[0].pos0 + 4);
+            check_row(11, sg[1].pos0 + 6);
+            // Queries here are twice the usual scale: allow five fp16 units at magnitude one
+            // for Q, P and reconstructed cells. Absolute error also covers cancellation near zero.
+            std::printf("frozen %s vs double: max abs %.6g (limit 0.005), rel %.6g\n", cache ? "int8" : "fp16", numeric.abs, numeric.rel);
+            if (numeric.abs > 0.005) ++fails;
             cudaFree(dmeta);
             cudaFree(dkv);
         }
-        // Below 9.0 (the Ada port) the same kernel gives other bits: those of the kernel before its next-chunk fetch on a
-        // an Ada card, which the fetch leaves as they are
-        int dev = 0, major = 0;
+        // PR #1: sm_86 measured on both 3080 and 3060 with nvcc 13.0.88 / GCC 13.3.
+        int dev = 0, major = 0, minor = 0;
         ck(cudaGetDevice(&dev), "device");
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "compute capability");
+        ck(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev), "compute capability");
+        int runtime = 0;
+        ck(cudaRuntimeGetVersion(&runtime), "runtime version");
+        std::printf("sm_%d%d; CUDA headers %d, runtime %d, %s\n", major, minor, CUDART_VERSION, runtime, BASALT_TEST_COMPILERS);
         const unsigned long long frozen_bw[4] = {0x430a8888287f57faull, 0xb6471ecdf9c79b73ull, 0x1c64ae81d108b6b5ull, 0x24e2ead0c780fabeull};
         const unsigned long long frozen_ada[4] = {0xe623cf95c7cf1db6ull, 0x4ef92fd5e661f377ull, 0x975a047781ba58c2ull, 0x2c965200ddb0e159ull};
-        const unsigned long long* frozen = major >= 9 ? frozen_bw : frozen_ada;
+        const unsigned long long frozen_ampere[4] = {0xec78e5deba2e2dfbull, 0x493718b7e4c861d4ull, 0x8752e49cc5f0b348ull, 0xb0eaf8f13b4c89f0ull};
+        const unsigned long long* frozen = major >= 9 ? frozen_bw : (major == 8 && minor == 6) ? frozen_ampere : frozen_ada;
         std::printf("decode hashes: %016llx %016llx %016llx %016llx (dev %016llx)\n", hash[0], hash[1], hash[2], hash[3], hash_dev);
         bool frozen_ok = hash_dev == frozen[3];
         for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];

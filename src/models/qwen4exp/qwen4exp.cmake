@@ -1,13 +1,23 @@
 # QFN (Qwen3.8-Flash-Next) targets. Per-file flags (--use_fast_math) are set in CMakeLists.txt by source path.
 
-# The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV, control vectors.
-add_library(model_qwen4exp_kernels STATIC
-  src/models/qwen4exp/kernels/ngram.cpp
+# The peer variants have the largest ptxas working set. Fast compilation trades device
+# optimization for lower compiler memory only when explicitly requested.
+set(_decode_moe_sources
   src/models/qwen4exp/kernels/dec_moe.cu
   src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
   src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
   src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu)
+option(BASALT_LOW_MEMORY_BUILD "Use CUDA 13 fast compilation for large decode kernels" OFF)
+if(BASALT_LOW_MEMORY_BUILD)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13)
+    message(FATAL_ERROR "BASALT_LOW_MEMORY_BUILD requires CUDA 13 or newer")
+  endif()
+  set_property(SOURCE ${_decode_moe_sources} APPEND PROPERTY COMPILE_OPTIONS --Ofast-compile=max)
+endif()
+add_library(model_qwen4exp_kernels STATIC
+  src/models/qwen4exp/kernels/ngram.cpp
+  ${_decode_moe_sources}
   src/models/qwen4exp/kernels/s_gemv.cu
   src/models/qwen4exp/kernels/router_top10.cu
   src/models/qwen4exp/kernels/rope.cu

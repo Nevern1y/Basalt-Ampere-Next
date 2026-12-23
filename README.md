@@ -1,34 +1,80 @@
-<p align="center"><img src="assets/ampere-next.png" alt="Basalt Ampere Next — Qwen4 on NVIDIA RTX 30 series, Windows x64" width="100%"></p>
+# Basalt Ampere Next
+
+**[Download v0.2.0-rc1](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.2.0-rc1)** · Windows & Linux x64 · Python 3.12
+
+Run native Basalt, GGUF and Safetensors models from one local dashboard. Switch models without changing your OpenAI client’s endpoint.
 
 <p align="center">
-  <a href="https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.1.0/Basalt-Ampere-Next-v0.1.0-windows-x64-sm86.zip"><strong>Download for Windows x64</strong></a> &nbsp; · &nbsp;
+  <a href="docs/compatibility.md"><strong>Compatibility and verification</strong></a> &nbsp; · &nbsp;
   <a href="#quick-start">Quick start</a> &nbsp; · &nbsp;
   <a href="#benchmarks">Benchmarks</a> &nbsp; · &nbsp;
   <a href="#build-from-source">Build</a> &nbsp; · &nbsp;
   <a href="https://github.com/Nevern1y/Basalt-Ampere-Next/issues/new?template=hardware.yml">Report your GPU</a>
 </p>
 
-**Basalt Ampere Next** runs Qwen4 MoE models locally on Windows using one NVIDIA RTX 30 GPU and system RAM. It serves an OpenAI-compatible API for coding agents, tools and chat, even when the model is larger than VRAM.
+Basalt packs use the native CUDA engine. GGUF uses llama.cpp, and unquantized Safetensors causal models use Transformers on CPU. Both optional runtimes are installed separately. No cloud inference or remote model code.
 
-The goal is faster **single-user generation** on Ampere cards with up to 12 GB of VRAM, without giving up long conversations. Tested on an **RTX 3080 10 GB with 32 GB RAM**. Other RTX 30 configurations still need hardware reports.
+Upgrading from [v0.1.0](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.1.0)? Extract the release candidate into a **new folder** and keep the old installation for rollback.
 
 ## Quick start
 
-1. Install [Python 3.12 x64](https://www.python.org/downloads/windows/) with the `py` launcher, [Visual C++ Redistributable x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) and an NVIDIA driver compatible with CUDA 13.5. Use an x64 CPU with AVX2.
-2. Extract the **Windows ZIP** from [Releases](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.1.0) into a writable folder. The ZIP includes the engine, CUDA runtime libraries and Python packages. No CUDA Toolkit or `pip install` is needed for this build.
-3. Open **Command Prompt** in that folder. Replace the example path with your own `.basalt` file:
+Use CPython 3.12 x64. Extract a portable package in a new writable directory, or install the launcher dependencies from source with `python -m pip install -r requirements-windows.txt` in a clean 3.12 environment (Windows or Linux x64). You don't need CUDA, a native build or a Hugging Face account for this CPU example. On Windows use `py -3.12` instead of `python` if needed.
+
+```sh
+python launch.py --install llama
+python launch.py --repo bartowski/SmolLM2-135M-Instruct-GGUF --revision 09816acd5d99df7be770d85ea30822623dab342c --artifact SmolLM2-135M-Instruct-Q4_K_M.gguf
+python launch.py --repo bartowski/SmolLM2-135M-Instruct-GGUF --revision 09816acd5d99df7be770d85ea30822623dab342c --artifact SmolLM2-135M-Instruct-Q4_K_M.gguf --download
+python launch.py --model models/6bdf22c25143d3b495adf0c37450324c --gpu cpu --alias local --plan --json
+python launch.py --model models/6bdf22c25143d3b495adf0c37450324c --gpu cpu --alias local --library models
+```
+
+The first Hub command lists sizes, hashes and license. The second downloads **only** that variant (105,454,432 bytes, Apache-2.0 as reported by the Hub) and prints `local`, the verified snapshot path. To resume after Ctrl+C, repeat it with the same commit. Installation and download require a connection; serving a local model does not. Use `--examples` to list pinned examples offline.
+
+Open [Models](http://127.0.0.1:19940/library) to check, register and try a model. Point a client at **`http://127.0.0.1:19940/v1`**, model **`local`**. The first generation loads the model. Stop with Ctrl+C. In another terminal:
+
+```sh
+python tools/check_local.py --tokens 48
+curl http://127.0.0.1:19940/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"local","messages":[{"role":"user","content":"Name an ocean bordering Peru."}],"temperature":0,"max_tokens":48}'
+```
+
+### Use your own weights
+
+```sh
+python launch.py --model "my models" --artifact example.gguf --gpu 0 --plan --json
+python launch.py --model "my models/example.gguf" --alias local
+python launch.py --install transformers
+python launch.py --model "my models/checkpoint" --gpu cpu --alias local
+```
+
+Select the first shard of a split GGUF. For Safetensors keep the config, fast tokenizer, all shards and their index together. Use the index to disambiguate variants. `--inspect` checks registration while unloaded; `--plan` does not start a serving worker. `--backend auto` uses the container and installed implementation; `--backend basalt|llama|transformers` is binding. Invalid headers, unsupported options and memory failures are not reasons to silently switch backends. Without a chat template use `/v1/completions` with `prompt`, not `messages`.
+
+A second small example is the **base model** Pythia-14m (Apache-2.0, not an instruction model):
+
+```sh
+python launch.py --repo EleutherAI/pythia-14m --revision cf967c0a9a04383db6f7b1108d86b2962634b4ac --artifact model.safetensors --download
+python launch.py --model models/efbd927809d4db2f825cc389a748ed02 --alias local --gpu cpu
+curl http://127.0.0.1:19940/v1/completions -H 'Content-Type: application/json' -d '{"model":"local","prompt":"The Pacific Ocean is","temperature":0,"max_tokens":16}'
+```
+
+`python launch.py --library models --allow-downloads` starts the picker without a model. The dashboard can select artifacts in the specified folders and their immediate subdirectories. Hub operations are opt-in, restricted to Hugging Face and require explicit selection. For a gated repository accept its terms first and set `HF_TOKEN` outside the command line. Never share `state/`, private paths, keys or logs. The server listens only on loopback; do not expose it through a proxy.
+
+### Native Basalt
+
+Use the matching native binary and an NVIDIA driver for its CUDA runtime. Windows requires the VC++ x64 runtime. No optional backend is needed. The original command remains:
 
 ```bat
 Start-Basalt-Next.cmd --model "D:\Models\Swift.basalt" --alias local --scenario agent
 ```
 
-Open [the local dashboard](http://127.0.0.1:19940/) or point your client at **`http://127.0.0.1:19940/v1`**, model **`local`**. The first request loads the model. Stop with `Ctrl+C`.
+On Linux use `sh Start-Basalt-Next.sh --model /models/model.basalt --alias local`. See the [native dashboard](http://127.0.0.1:19940/native), `/health`, `/v1/status` and `/v1/models`. Registering a model is not proof of generation. A v2 launcher config accepts the same model settings: `python launch.py --config config.json --entry local --plan --json`. For server-specific options and native multi-model serving, continue to use `bin/basalt serve --config config.json`.
 
-```bat
-curl.exe http://127.0.0.1:19940/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"local\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 + 25? Answer with digits only.\"}],\"enable_thinking\":false,\"temperature\":0,\"max_tokens\":32}"
+```sh
+python launch.py --model model.basalt --gpu 0 --spec 0 --max-context 8192 --plan --json
+python launch.py --model model.basalt --gpu 1,0 --gpu-mode peer --gpu-share 3,1 --plan --json
+python launch.py --model model.basalt --gpu all --gpu-mode split --plan --json
 ```
 
-> **Bring your own weights.** This release targets `qwen4exp` packs, not raw GGUF, Safetensors or FITQ. Tested: Swift-Max-v3-Q4 (Q4_K experts, Q4_K/Q6_K down, Q6_K head) and Qwen3.8-Flash-Next with vision (Q8_0 head). See the [Flash-Next pack catalog](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) for available variants. A `.basalt` extension alone does not guarantee compatibility. The public [Swift NVFP4/MXFP8 files](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-Basalt) are **not** the Q4 test pack.
+The first physical index is primary. Respect `CUDA_VISIBLE_DEVICES`; choose only visible, compiled architectures. Remove `--plan --json` to serve. Shares are relative, not GiB. Check each card's budget, not the sum. The loader decides final placement. See [GPU modes](docs/configuration/gpus.md), [error codes and release checks](docs/compatibility.md).
 
 ## What changes in Next?
 
@@ -46,6 +92,8 @@ curl.exe http://127.0.0.1:19940/v1/chat/completions -H "Content-Type: applicatio
 Use `--max-context N` for an explicit limit, `--spec 0` for plain decode, or `--help` for all options. If a requested context cannot fit, the launcher can refuse it rather than silently shrink it. More clients do not automatically mean more GPU slots.
 
 ## Benchmarks
+
+Historical v0.1.0 measurements only. These are **not** results for the new launcher or other model families.
 
 **One RTX 3080 10 GB · Ryzen 7 5700X · 32 GB RAM · PCIe 3.0 ×16 · Windows 11 · Swift-Max-v3-Q4 · INT8 KV**
 
@@ -99,9 +147,25 @@ set "PATH=%CUDA_PATH%\bin\x64;%CUDA_PATH%\bin;%PATH%"
 Start-Basalt-Next.cmd --model "D:\Models\Swift.basalt" --alias local --scenario agent
 ```
 
-The script builds `bin\basalt.exe` for `sm_86` and `qwen4exp`. Run these commands in a source checkout, not inside the release ZIP. The source tree includes upstream code, reference docs and community test fixtures for other models and platforms; they are not part of the tested Windows release.
+The Windows script defaults to `BASALT_MODELS=all`, `86;89`, two workers and the validation targets. Set `BASALT_BUILD_DIR` and `BASALT_BIN_DIR` to separate staging paths to protect an existing installation. For converter tests also install `safetensors==0.8.0 pyyaml==6.0.3 tqdm==4.70.1`. This is a source build, not an archive upgrade.
+
+On Linux x64 use GCC 13, CUDA 13, CMake 3.24+, Ninja and Python 3.12:
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements-test.txt
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all -DCMAKE_CUDA_ARCHITECTURES=86 -DBUILD_TESTING=ON -DWERROR=ON
+cmake --build build -j2 --target basalt basalt-vision basalt-validation
+ctest --test-dir build -L cpu --output-on-failure
+bin/basalt --capabilities
+```
+
+Use `-DBASALT_MODELS=qwen4exp` for a selective build or `'-DCMAKE_CUDA_ARCHITECTURES=86;89'` for both targets. See [build checks](docs/building.md) and [packaging](docs/compatibility.md#packaging).
 
 ## Origin and license
+
+Thanks to [Clayton (@sacgsxr), PR #1](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) for the Linux CUDA 13 fix, Ampere parity and GPU selection cases, config migration, executable scripts, documentation and the 3080 + 3060 community report. No second-GPU speedup is implied.
 
 Independently maintained by [Nevern1y](https://github.com/Nevern1y). Based on [BasaltFit-Ampere v0.1.0](https://github.com/migk153/BasaltFit-Ampere/tree/24c93d645bda8424a81d4783cd6bd27a9692b0e2), derived from [Basalt-RTX40](https://github.com/FahadAlAlawi/basalt-RTX40) and [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo. Thanks to the upstream contributors and the [Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) community. This is not an official upstream release.
 

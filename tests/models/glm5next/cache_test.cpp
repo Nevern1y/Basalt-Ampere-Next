@@ -21,23 +21,9 @@ void check(bool ok, const char* what) {
     }
 }
 
-bool file_exists(const std::string& p) {
-    FILE* f = std::fopen(p.c_str(), "rb");
-    if (f) {
-        std::fclose(f);
-        return true;
-    }
-    return false;
-}
-
 std::string fixture() {
-    if (const char* e = std::getenv("GLM5NEXT_TINY_PACK"); e && *e && file_exists(e)) return e;
-#ifdef GLM_SRC_DIR
-    const std::string out = "/tmp/glm5next_tiny_test.basalt";
-    const std::string cmd = "python3 '" GLM_SRC_DIR "/tools/convert/glm5next_tiny_pack.py' '" + out + "' >/dev/null 2>&1";
-    if (std::system(cmd.c_str()) == 0 && file_exists(out)) return out;
-#endif
-    return "";
+    const char* path = std::getenv("GLM5NEXT_TINY_PACK");
+    return path ? path : "";
 }
 
 }  // namespace
@@ -45,8 +31,8 @@ std::string fixture() {
 int main() {
     const std::string path = fixture();
     if (path.empty()) {
-        std::printf("SKIP: no tiny pack\n");
-        return 0;
+        std::printf("SKIP: no tiny pack; configure a Python interpreter with NumPy or set GLM5NEXT_TINY_PACK\n");
+        return 77;
     }
     Pack p;
     std::string err;
