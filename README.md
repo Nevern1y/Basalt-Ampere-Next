@@ -15,19 +15,17 @@
 
 ## Why Basalt Ampere Next?
 
-We started with a question: **how much can we get out of a 10 GB RTX 3080 when the model is nearly twice that size?**
+**What can you run on the GPU you already own?**
 
 Basalt Ampere Next is an independent fork of [Basalt](https://github.com/jesdga95/basalt). We work inside the inference engine, from the CUDA kernels that multiply quantized weights to the scheduler that decides which parts of a model stay on the GPU. The goal is to make large models practical for local chat and coding agents on everyday PCs.
 
-A mixture-of-experts model uses only some of its experts for each token. That gives us a choice: keep frequently used experts in VRAM, put others in system RAM, and leave room for the conversation. With **Inkling 2 Mini**, that let us run a 19.6 GB model on the 10 GB card with a 4,096-token context.
+A mixture-of-experts model uses only some of its experts for each token. We keep frequently used experts in VRAM and move others to system RAM, leaving room for the conversation. On a single **RTX 3080 with 10 GB of VRAM**, we ran **Swift Q4**, **Qwen4-35B-A3B NVFP4** and **Inkling 2 Mini** through the native engine.
 
 ## Inside the engine
 
 - **[Memory placement](src/core/)** — measure how much VRAM is actually left after allocation. If the desktop takes more than expected, the Inkling loader can move more experts to RAM before reading the weights.
 - **[CUDA kernels](src/kernels/cuda/)** — work directly on quantized weights and check the results against CPU references. On compatible Qwen4 packs, DFlash2 proposes several tokens for the main model to verify together.
 - **[Conversation reuse](src/models/qwen4exp/)** — reuse matching prompt prefixes and saved model state so a coding agent can return to an earlier branch without processing the whole conversation again.
-
-**On our RTX 3080 10 GB:** Swift Q4 averaged **49.5 tokens/s** with **680 ms to first token** at a 16K context limit. [Test setup and results](docs/compatibility.md#controlled-native-comparison)
 
 ## Download
 
