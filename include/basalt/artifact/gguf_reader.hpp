@@ -652,7 +652,7 @@ private:
 };
 
 // Row-width-aware block geometry: lookup-table row types (EXL3R_<K>, FITQR_*) store one
-// variable-width row per shape[0] (e.g. 128 for Qwen4-35B-A3B, 160 for Flash-Next) rather
+// variable-width row per shape[0] (e.g. 128 or 160) rather
 // than a fixed 160-element block. All other types delegate to block_geometry().
 inline bool tensor_block_geometry(const TensorInfo& t, int& elems, int& bytes) {
     constexpr uint64_t kMaxInt = (uint64_t) (std::numeric_limits<int>::max)();
