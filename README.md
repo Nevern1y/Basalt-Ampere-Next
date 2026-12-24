@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  NVIDIA Ampere or Ada GPU &nbsp; · &nbsp;
+  NVIDIA Ampere GPU (SM 86; Ada SM 89 compiled on Windows, untested locally) &nbsp; · &nbsp;
   Windows 10+ or Linux x64 &nbsp; · &nbsp;
   Python 3.12 x64
 </p>
