@@ -7,10 +7,26 @@
 </p>
 
 <p align="center">
-  <a href="#download">Download</a> &nbsp; · &nbsp;
+  <a href="#download"><strong>Download</strong></a> &nbsp; · &nbsp;
   <a href="#quick-start">Quick start</a> &nbsp; · &nbsp;
   <a href="docs/compatibility.md">Supported models</a> &nbsp; · &nbsp;
   <a href="docs/building.md">Build from source</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Nevern1y/Basalt-Ampere-Next/releases/latest">
+    <img src="https://img.shields.io/badge/Windows%20x64-Download-F2662B?style=for-the-badge" alt="Download for Windows x64">
+  </a>
+  &nbsp;
+  <a href="https://github.com/Nevern1y/Basalt-Ampere-Next/releases/latest">
+    <img src="https://img.shields.io/badge/Linux%20x64-Download-F2662B?style=for-the-badge" alt="Download for Linux x64">
+  </a>
+</p>
+
+<p align="center">
+  NVIDIA Ampere or Ada GPU &nbsp; · &nbsp;
+  Windows 10+ or Linux x64 &nbsp; · &nbsp;
+  Python 3.12 x64
 </p>
 
 ## Why Basalt Ampere Next?
