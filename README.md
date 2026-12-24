@@ -35,7 +35,17 @@
 
 Basalt Ampere Next is an independent fork of [Basalt](https://github.com/jesdga95/basalt). We work inside the inference engine, from the CUDA kernels that multiply quantized weights to the scheduler that decides which parts of a model stay on the GPU. The goal is to make large models practical for local chat and coding agents on everyday PCs.
 
-A mixture-of-experts model uses only some of its experts for each token. We keep frequently used experts in VRAM and move others to system RAM, leaving room for the conversation. On a single **RTX 3080 with 10 GB of VRAM**, we ran **Swift Q4**, **Qwen4-35B-A3B NVFP4** and **Inkling 2 Mini** through the native engine.
+A mixture-of-experts model uses only some of its experts for each token. We keep frequently used experts in VRAM and move others to system RAM, leaving room for the conversation.
+
+### Native model status
+
+| Status | Models (`adapter`) |
+| :--- | :--- |
+| **Tested on full weights** (RTX 3080 10 GB) | **Qwen4-35B-A3B** (`qwen4exp` — Swift Q4, NVFP4, v3 sidecar, v8 mixed quants, DFlash2/MTP, vision), **Inkling-2-Mini** (`inkling2` — RAM spill, DSpark, vision, checkpoints) |
+| **Compiled, not yet verified on full weights** | **Qwen3.8-Flash-Next** (`qwen4exp`), **Qwen3.6-35B-A3B** (`qwen35moe`), **Qwen3.8-27B** (`qwen35`), **Gemma-4** 12B / 26B-A4B / 31B (`gemma4`), **DeepSeek-V4.1-Flash** (`deepseek41`), **Hy4-flash** (`hy4flash`), **ERNIE-5.5-Flash** (`ernie55`), **GLM-5.3-Flash** (`glm5next`) |
+| **Planned** (not yet native) | **Mistral 5 Nano**, **Muse Glimmer 1.5**; full-weight testing for **Qwen4 STQ** |
+
+See [docs/compatibility.md](docs/compatibility.md) for formats, KV modes and limits. Any other model can run through the shared gateway via GGUF (`llama.cpp`) or Safetensors (`Transformers` CPU).
 
 ## Inside the engine
 
