@@ -69,7 +69,7 @@ Basalt Ampere Next builds **9 native CUDA adapters** (`BASALT_MODELS=all`). Any 
 - **Mistral 5 Nano**, **Muse Glimmer 1.5**, and full-weight testing for **Qwen4 STQ**.
 
 > [!NOTE]
-> **Community test reports are welcome!** If you run any of the untested models above — or test on other Ampere cards (6–24 GB), Ada (`sm_89`), bare-metal Linux, or dual-GPU setups — please share what you verified (throughput, VRAM/RAM usage, placement, or failed loads) via [**Submit a model or hardware report**](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/new?template=hardware.yml).
+> **Community test reports are welcome!** If you run any of the untested models above — or test on other Ampere cards (4–24 GB), Ada (`sm_89`), bare-metal Linux, or dual-GPU setups — please share what you verified (throughput, VRAM/RAM usage, placement, or failed loads) via [**Submit a model or hardware report**](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/new?template=hardware.yml).
 
 See [docs/compatibility.md](docs/compatibility.md) for formats, KV modes, verification commands, and limits.
 
@@ -82,16 +82,14 @@ See [docs/compatibility.md](docs/compatibility.md) for formats, KV modes, verifi
 
 ## Download
 
-[**v0.2.0-rc1**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.2.0-rc1) · Latest prebuilt release candidate · Python 3.12 x64
-
-> `v0.2.0-rc1` is the latest prebuilt ZIP release. The `main` branch already includes newer verified engine speedups, Basalt v3 zero-copy sidecars, unified GPU budgeting across all 9 adapters, and Windows stability fixes — [build from source](docs/building.md) to run `main` ahead of the next release archive.
+[**v0.2.0-rc2**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.2.0-rc2) · Latest release candidate · Python 3.12 x64
 
 | Platform | Native CUDA target | Portable package | Checksum |
 | :--- | :--- | :--- | :--- |
-| **Windows x64** | SM 86 · 89 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc1/Basalt-Ampere-Next-v0.2.0-rc1-windows-x64.zip) · 561 MiB | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc1/Basalt-Ampere-Next-v0.2.0-rc1-windows-x64.zip.sha256) |
-| **Linux x64** | SM 86 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc1/Basalt-Ampere-Next-v0.2.0-rc1-linux-x64.zip) · 104 MiB | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc1/Basalt-Ampere-Next-v0.2.0-rc1-linux-x64.zip.sha256) |
+| **Windows x64** | SM 86 · 89 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc2/Basalt-Ampere-Next-v0.2.0-rc2-windows-x64.zip) · 561 MiB | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc2/Basalt-Ampere-Next-v0.2.0-rc2-windows-x64.zip.sha256) |
+| **Linux x64** | SM 86 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc2/Basalt-Ampere-Next-v0.2.0-rc2-linux-x64.zip) · 104 MiB | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc2/Basalt-Ampere-Next-v0.2.0-rc2-linux-x64.zip.sha256) |
 
-Extract the ZIP into a new folder. Model weights are separate. For native inference, check the [GPU and driver requirements](docs/platforms.md).
+Extract the ZIP into a new folder. Model weights are separate. For native inference, check the [GPU and driver requirements](docs/platforms.md). Previous releases ([v0.2.0-rc1](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.2.0-rc1), [v0.1.0](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.1.0)) remain available for rollback.
 
 ## Quick start
 
