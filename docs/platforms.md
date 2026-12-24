@@ -1,7 +1,6 @@
 # Platforms
 
-Linux x64 and Windows x64 with NVIDIA Ampere (`sm_86`, RTX 30-series) and Ada (`sm_89`, RTX 40-series) cards: this fork's supported
-capabilities when compiled in. [Clayton (@sacgsxr), PR #1](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) reported Linux
+Linux x64 and Windows x64 with NVIDIA Ampere (`sm_86`, RTX 30-series) as the primary locally verified architecture; Ada (`sm_89`, RTX 40-series) is compiled into dual-target builds (`86;89`) and accepted at runtime when compiled in, but untested locally on physical hardware. [Clayton (@sacgsxr), PR #1](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) reported Linux
 x64 generation with an RTX 3080 12 GB and an RTX 3060 12 GB ([two cards](configuration/gpus.md#two-rtx-30-cards)).
 The GPU tests and the quality suite need a card.
 
@@ -49,6 +48,7 @@ frames decode on the CPU.
 - A card that drives the desktop has VRAM that moves between starts, so greedy output can differ run to run. Pin `expert-cache` and raise
   `vram-reserve-mib` for reproducible output.
 - Results on Windows depend on available desktop VRAM; use the same settings and weights when comparing versions.
+- On `main`, all 9 native adapters and vision encoders share a unified DXGI local VRAM budget (`gpu_spendable_mem_info`), a soft host-RAM lock cap (leaving 2–4 GiB for OS/UI headroom), a WDDM auto prefill chunk ceiling (`4096` tokens on ≤12.5 GiB cards), and zero-abort MMQ scratch fallback to avoid shared-VRAM paging and startup cache shrinks.
 
 ## Building on Windows
 

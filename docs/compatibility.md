@@ -20,7 +20,7 @@ Example v2 config for `python launch.py --config local.json --entry local --plan
 
 | Input | Local path | Restrictions |
 |---|---|---|
-| Basalt v2 | Native, NVIDIA `sm_86` or `sm_89` when compiled in | Architecture, operator, quant, geometry, mode, template and section checks apply. CPU expert placement is not CPU-only inference. |
+| Basalt v2 / v3 | Native, NVIDIA `sm_86` (locally verified) or `sm_89` (compiled in dual-target Windows builds, untested locally) | Supports single-file v2, composite/zero-copy sidecar v3, and `experts.layout v8` mixed quants. Architecture, operator, quant, geometry, mode, template and section checks apply. CPU expert placement is not CPU-only inference. |
 | GGUF v2/v3, single or split | `--install llama`, llama.cpp b13368 (MIT) | CPython 3.12 x64 launcher, Windows or glibc Linux. CPU, or CUDA component when CUDA 13 libraries are detected. Native `peer`/`split` are not llama.cpp modes. No external projector, tool execution or remote schema references. |
 | Safetensors, single or indexed | `--install transformers`, Transformers 5.27.1 + PyTorch 2.16.0 CPU | Built-in causal LM, F16/BF16/F32, complete fast tokenizer, local text only, FP32 execution, one active generation. No remote model code or custom quantizers. See `serve/local/transformers.lock` for wheels. |
 
@@ -32,17 +32,17 @@ Run `bin/basalt --capabilities` (Windows: `bin\basalt.exe`) to see what is actua
 
 | ID | Pinned example / evidence | Important limit |
 |---|---|---|
-| `qwen4exp` | Swift Q4_K: local Windows generation; [public NVFP4 and MXFP8](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/tree/e986e975935d96b01f491dd9f9bf4ca9dce112d5); [legacy NVFP4](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/tree/48ac27498ea36dbcc56db55fe96eba6b4b05626a) | No DFlash2 across split. MXFP8 experts require one GPU. Legacy public generation on two cards is a community report. |
+| `qwen4exp` | Swift Q4_K: local Windows `sm_86` generation; [public NVFP4 and MXFP8](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/tree/e986e975935d96b01f491dd9f9bf4ca9dce112d5) (NVFP4 verified via v3 zero-copy sidecar, `experts.layout v8` mixed-quant kernel parity, DFlash2, MTP, and vision); [legacy NVFP4](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/tree/48ac27498ea36dbcc56db55fe96eba6b4b05626a) | No DFlash2 across split. MXFP8 experts require one GPU (verified on real expert blobs, not full-pack generation yet). Legacy public generation on two cards is a community report. |
 | `qwen35` | [27B dense](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt/tree/531b0d26ccfb8d144b46d81a4f6ed295e75098b9) · metadata | Resident stack; exceeds 10 GiB on one card. |
 | `qwen35moe` | [35B-A3B](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt/tree/e46bf8b2bb89e82f77b7de6782e1a262ecf45a15) · metadata | Shared dense implementation, resident experts, one GPU. |
 | `gemma4` | [12B dense and 26B-A4B](https://huggingface.co/jesdga/Gemma-4-Basalt/tree/7e2073bb9cfd8e5cc94765656d95c03668c3b676) · metadata | F8 row-scaled heads, sliding/full attention. The dense 12B exceeds 10 GiB. |
-| `inkling2` | [Mini NVFP4-MX8](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt/tree/98f097d09dc22378360ed83602ecf41d7cad417a) · generated on Windows sm_86 | Repeated layer visits have independent KV. Expert spill requires RAM. The native loader uses a Q8_0 execution copy of the BF16 output head. |
+| `inkling2` | [Mini NVFP4-MX8](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt/tree/98f097d09dc22378360ed83602ecf41d7cad417a) · generated on Windows `sm_86` (RAM spill, DSpark `spec=16`, vision with VRAM return, checkpoint round-trip) | Repeated layer visits have independent KV. Expert spill requires RAM. The native loader uses a Q8_0 execution copy of the BF16 output head. |
 | `deepseek41` | [Flash](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/tree/052bec6e9c4ce4382107ef4cee23de8f2c2989b5) · metadata | Compressed attention, Engram and tiered experts; very large file. |
 | `hy4flash` | [Hy4](https://huggingface.co/jesdga/Hy4-flash-Basalt/tree/fc0b6688915872ad3fbb1287372949061677f43c) · metadata | Also `hy_v4_flash`; latent experts, dense lead. Check license. |
 | `ernie55` | [Flash preview](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt/tree/0f668d8fea0577d08942dc6b38bb735ef336b5c3) · metadata | MXFP4 experts, no image adapter. |
 | `glm5next` | [Flash](https://huggingface.co/vwdubb/GLM-5.3-Flash-Basalt/tree/9ace52835cec1661f1b9b1bbb65782130cdd9d09) · metadata | Also `glm5-next`; KDA + MLA, no split. |
 
-Metadata here means bounded ranges of the published headers, tokenizer, indexes and layouts, **not** synthetic zero-filled weights being run. Different revisions can be incompatible. The old private model is not a requirement. [PR #1 by sacgsxr](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) reported a 3080 12 GB + 3060 12 GB on Ubuntu 24.04, CUDA 13.0 and GCC 13.3, `qwen4exp` only. Its 283 tests (8 skipped) and short generations are not local results or evidence of speedup.
+Metadata here means bounded ranges of the published headers, tokenizer, indexes and layouts, **not** synthetic zero-filled weights being run. Different revisions can be incompatible. The old private model is not a requirement. [PR #1 by sacgsxr](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) reported a 3080 12 GB + 3060 12 GB on Ubuntu 24.04, CUDA 13.0 and GCC 13.3, `qwen4exp` only. Its 283 tests (8 skipped) and short generations are not local results or evidence of speedup. Community reports for any `metadata`-only adapter, Ada (`sm_89`), bare-metal Linux, or dual-GPU setup are welcome via the [hardware & model test report template](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/new?template=hardware.yml).
 
 ### Public non-Qwen native example
 
@@ -57,7 +57,7 @@ In a separate run a competing CUDA process allocated 384 MiB after initial plann
 
 ### Modern packs
 
-On Windows x64 with a 10 GiB RTX 3080 the complete **public NVFP4** revision `e986e975` generated with `--spec 0 --max-context 4096` and `--spec 7 --max-context 16384`. The second run exercised accepted DFlash2 proposals, function calling, Responses, three images with a schema, cancellation and recovery. Of 8,235 input tokens, 8,230 were reused after an intervening request. This does not imply bit-identical logits to a different implementation. Download only if you have space for **both** files. Inspect the pinned license and size before adding `--download`:
+On Windows x64 with a 10 GiB RTX 3080 the complete **public NVFP4** revision `e986e975` generated with `--spec 0 --max-context 4096` and `--spec 7 --max-context 16384`. The second run exercised accepted DFlash2 proposals, function calling, Responses, three images with a schema, cancellation and recovery. Of 8,235 input tokens, 8,230 were reused after an intervening request. This does not imply bit-identical logits to a different implementation. On `main`, conversion creates a **Basalt v3 zero-copy sidecar** (~3.58 GiB for NVFP4 `e986e975`, ~11.2% of the 32.02 GiB source) instead of duplicating the experts as `v0.2.0-rc1` did. Inspect the pinned license and size before adding `--download`:
 
 ```sh
 python launch.py --repo jesdga/Qwen4-35B-A3B-Basalt --revision e986e975935d96b01f491dd9f9bf4ca9dce112d5 --artifact Qwen4-35B-A3B-NVFP4.basalt
@@ -77,13 +77,13 @@ build/moe_mxfp8_test --experts 2048 512 experts.bin
 
 Measured maximum errors on WSL2 sm_86: 0.0003905 and 0.00000007823. This does not exercise the full MXFP8 pack, its head or its drafter.
 
-The source of the v0.7.2 layout is [upstream c696074a](https://github.com/jesdga95/basalt/tree/c696074aa19b348df8efcdf2ce5da31f3a61293e); the later upstream surveyed was [b9aacfdb](https://github.com/jesdga95/basalt/tree/b9aacfdb5876042345dfce9b7ff4e742d659ba0b). Use the launcher, not a direct binary load, for modern rows. The plan gives `cache_bytes` **in addition** to the source. Conversion writes a separate atomic image: row INT8 codes retain FP32 scales, E4M3FN HC values multiply BF16 row scales and round once to BF16, Q8_0 draft blocks expand to BF16. Experts are copied, not requantized. This is not byte aliasing `hc_fp8` to `hc8`, nor a promise of the same logits as an upstream tensor-core implementation. Keep backups and free space. Only remove generated `state/next/converted` images when stopped; the original pack remains usable.
+The source of the v0.7.2 layout is [upstream c696074a](https://github.com/jesdga95/basalt/tree/c696074aa19b348df8efcdf2ce5da31f3a61293e); the later upstream surveyed was [b9aacfdb](https://github.com/jesdga95/basalt/tree/b9aacfdb5876042345dfce9b7ff4e742d659ba0b). Use the launcher, not a direct binary load, for modern rows. The plan gives `cache_bytes` **in addition** to the source. On `main`, `tools/convert/modern.py` writes a **Basalt v3 zero-copy sidecar** that references the original pack's `experts` section through a SHA-256 `parts` manifest instead of copying it (`check_conversion.py --full` checks `runtime_version=3` and every section digest). Row INT8 codes retain FP32 scales, E4M3FN HC values multiply BF16 row scales and round once to BF16, and Q8_0 draft blocks expand to BF16; experts stay in the original pack untouched. Earlier `v0.2.0-rc1` builds wrote a full v2 copy instead (shown below for comparison). This is not byte aliasing `hc_fp8` to `hc8`, nor a promise of the same logits as an upstream tensor-core implementation. Keep backups and free space. Only remove generated `state/next/converted` images when stopped; the original pack remains usable.
 
-| Source | Source bytes | First image, approximately |
-|---|---:|---:|
-| Legacy NVFP4 `48ac2749` | 45,373,384,493 | none |
-| NVFP4 `e986e975` | 34,384,266,513 | 35.2 GB |
-| MXFP8 `e986e975` | 61,871,688,510 | 62.2 GB |
+| Source | Source bytes | v0.2.0-rc1 (v2 copy) | `main` (v3 zero-copy sidecar) |
+|---|---:|---:|---:|
+| Legacy NVFP4 `48ac2749` | 45,373,384,493 | none | none |
+| NVFP4 `e986e975` | 34,384,266,513 | ~35.2 GB | ~3.58 GiB (~11.2%) |
+| MXFP8 `e986e975` | 61,871,688,510 | ~62.2 GB | sidecar only (experts referenced, not copied) |
 
 ## Failures before loading
 
@@ -143,6 +143,13 @@ v0.1.0 vs v0.2.0-rc1, one client, the fixed-tier command above. Two fresh proces
 Decode was 0.92% lower in this series. The sample does not establish a cause or general speed change. This is **not** a comparison of launcher overhead. A separate run through the default launchers completed and unloaded but failed the equality gate: free VRAM changed, resulting in 2,009–2,416 GPU slots and different continuations. Even a fixed request for 1,900 slots let the desktop reserve shrink one cache from 2,035 to 1,973 slots after placement. The tool now flags such resizing; keep headroom rather than disabling the reserve.
 
 For Swift, 32 greedy IDs per fixture (`conv,struct,prose`) agreed with v0.1.0 at `--spec 0 --diag-fixed-experts` and 6 GiB resident budget. All 96 top-five ID lists and reported log probabilities agreed within 1e-5. The old binary does not emit row hashes in solo mode. Two runs of the new binary matched on 157 rows, including prompt processing. This proves repeatability on this path, **not** cross-version full logit identity. A trace without valid hashes is an unavailable diagnostic rather than a numeric mismatch.
+
+### Local result: `main` vs `v0.2.0-rc1` (Windows, RTX 3080 10 GiB, Swift Q4_K)
+
+After the unified GPU budget, SM-adaptive staging, SSD/RAM-aware `LayerCost` scheduler, and WDDM bugfix work on `main`:
+
+- **Fixed-placement `ABBA`** (`paired_native.py`, identical placement): decode **53.59 → 54.71 tok/s (+2.09%)**, median TTFT **−2.82%**, `vram_after` **1.000×**, with 100% parity (`ok`, `effective_match`, `quality_match`, `repeat_match`, `cache_reuse_match`, `process_clean`).
+- **Auto placement `ABBABAAB`** (4 fresh runs per arm, `core` 128, `agent`, DFlash2, INT8 KV): decode **82.21 → 84.41 tok/s (+2.67%)**, wall **53.97 → 55.32 tok/s (+2.50%)**, prefill **229.52 → 235.87 tok/s (+2.77%)**, median TTFT **475.48 → 464.47 ms (−2.32%)**, WDDM startup cache shrink **4/4 → 0/4**, stable `7/7` CPU pool calibration on **4/4** runs, and clean VRAM unload on every run.
 
 ## Packaging
 

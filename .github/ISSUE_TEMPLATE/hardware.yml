@@ -1,6 +1,6 @@
-name: RTX 30 hardware report
-description: Share a working configuration, benchmark, or memory limit. Failed loads count too.
-title: "[Hardware] RTX ... / ... GB / ..."
+name: Hardware & model test report
+description: Share a working configuration, model test result, benchmark, or memory limit. Failed loads count too.
+title: "[Report] GPU / VRAM / Model"
 body:
   - type: markdown
     attributes:

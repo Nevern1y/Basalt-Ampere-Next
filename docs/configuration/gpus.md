@@ -19,7 +19,7 @@ in `basalt` itself, in `basalt-bench` and in `basalt-probe`. The server also sup
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
-- **On this fork** the capabilities are Ampere (`sm_86`, RTX 30-series) and Ada (`sm_89`, RTX 40-series): a card of either is a
+- **On this fork** Ampere (`sm_86`, RTX 30-series) is locally verified; Ada (`sm_89`, RTX 40-series) is compiled into dual-target builds (`86;89`) and accepted at runtime, but untested locally. A card of either is a
   main card, a peer and a split card alike, and the two may be mixed. The build holds device code for the architectures in
   `-DCMAKE_CUDA_ARCHITECTURES` (default `86`), and the engine refuses at start a card the build holds no code for. Blackwell
   (`sm_120`/`sm_121`, served by upstream) and older cards such as an RTX 20-series (`sm_75`) are refused with the reason
@@ -203,8 +203,7 @@ read through MMQ and the byte-permute E2M1 decode, and prompt kernels use `cp.as
 - A mixed `sm_86` + `sm_89` pair is accepted by selection (`gpu_select_test` covers it); only the `sm_86` pair has been run.
 - Frozen decode hashes in `gqa_attn_parity` are per architecture (`sm_86` and `sm_89` compile to other SASS, the same on every card
   of one architecture).
-- Hy4-flash, DeepSeek, Inkling, ERNIE-5.5, GLM-5.3-Flash and the 27B are selected by the same rules, but have not been run on Ampere
-  here.
+- Hy4-flash, DeepSeek, ERNIE-5.5, GLM-5.3-Flash, Gemma 4, Qwen3.6, Qwen3.8-Flash-Next and the 27B are selected by the same rules, but have not been run on full weights on Ampere here (`qwen4exp` Qwen4-35B-A3B and `inkling2` Inkling 2 Mini are verified on Windows RTX 3080 `sm_86`).
 
 ## Other architectures
 

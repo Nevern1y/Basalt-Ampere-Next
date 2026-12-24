@@ -1,11 +1,18 @@
 # `.basalt` file format changelog
 
-The version is the `u32` after the magic in the file's header. The engine reads one version; the
-[model file](model-file.md) page describes the current one.
+The version is the `u32` after the magic in the file's header. The engine reads versions 2 and 3; the
+[model file](model-file.md) page describes the layout.
+
+## Version 3
+
+Composite / multi-part container supported alongside version 2 (backwards-compatible with existing single-file v2 packs).
+
+- **Multi-part & zero-copy sidecars:** adds `part_index`, `part_count`, a 128-bit `pack_id`, `kV3FlagPartsManifest` with a local SHA-256 `parts` manifest section, and external section entries (`part_index >= 2`). Used by `tools/convert/modern.py` for zero-copy sidecar packs (referencing the source pack's `experts` section instead of duplicating tens of GiB) and by `--max-part-gib` split packs.
+- **`experts.layout` v8:** per-expert mixed quantization type, offset, and byte size under an `# experts v8` header, validated by `builtin::check_pack`.
 
 ## Version 2
 
-The current version. The engine refuses version 1 files and names
+Single-file format (supported alongside Version 3). The engine refuses version 1 files and names
 [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), which writes a version 2 file from a version 1 file without a
 download or any re-quantizing.
 
