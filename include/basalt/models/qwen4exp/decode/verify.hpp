@@ -373,6 +373,12 @@ public:
     bool warm_session(SessionState* s, std::string& err);
     /// The rate (GB/s) the staged copies reach while windows run: the device tail's staged share is planned for it.
     void set_staged_link(double gbps);
+    /// Apply the resolved serve-time staging/timing policy without reading env vars during graph capture.
+    void set_stage_policy(bool overlap, int blocks, bool queue_cost_timed) {
+        host_stage_overlap_ = overlap;
+        host_stage_blocks_ = blocks > 0 ? blocks : 8;
+        queue_cost_timed_ = queue_cost_timed;
+    }
     /// The last timed host window's staged-copy stamps (ns, two per layer). Ignore layers with no transfers.
     bool link_stamps(std::vector<unsigned long long>& out);
 
@@ -618,6 +624,12 @@ private:
     cudaEvent_t qev_[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     cudaStream_t ring_hi_ = nullptr;   // the MoE ring's stream at the greatest priority
     cudaEvent_t ev_ring_ = nullptr, ev_ring_join_ = nullptr;
+    cudaStream_t stage_s_ = nullptr;   // host-planned PCIe staging overlapped with VRAM hit GEMV
+    cudaEvent_t ev_stage_fork_ = nullptr, ev_stage_join_ = nullptr;
+    int sm_count_ = 0;
+    bool host_stage_overlap_ = true;
+    int host_stage_blocks_ = 8;
+    bool queue_cost_timed_ = false;
     cudaStream_t ple_s_ = nullptr;   // layer 1's PLE projections, from the window's start
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr;
     bool ple_side_ = false;          // the window's graph computes them there (the host raises h_flag_[8] with the rows)

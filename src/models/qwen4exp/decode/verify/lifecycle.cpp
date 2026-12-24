@@ -3,6 +3,7 @@
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/decode/expert_balance.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -52,6 +53,7 @@ Verifier::~Verifier() {
     if (sh_hi_) cudaStreamSynchronize(sh_hi_);
     if (sh_hi2_) cudaStreamSynchronize(sh_hi2_);
     if (ring_hi_) cudaStreamSynchronize(ring_hi_);
+    if (stage_s_) cudaStreamSynchronize(stage_s_);
     for (cudaStream_t q : qs_)
         if (q) cudaStreamSynchronize(q);
     dm_free();
@@ -93,6 +95,9 @@ Verifier::~Verifier() {
     if (sh_hi2_) cudaStreamDestroy(sh_hi2_);
     if (ev_sh2_) cudaEventDestroy(ev_sh2_);
     if (ring_hi_) cudaStreamDestroy(ring_hi_);
+    if (stage_s_) cudaStreamDestroy(stage_s_);
+    if (ev_stage_fork_) cudaEventDestroy(ev_stage_fork_);
+    if (ev_stage_join_) cudaEventDestroy(ev_stage_join_);
     if (ple_s_) cudaStreamDestroy(ple_s_);
     if (ev_ple_fork_) cudaEventDestroy(ev_ple_fork_);
     if (ev_ple_join_) cudaEventDestroy(ev_ple_join_);
@@ -128,6 +133,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     release_gpu_fn().store(&release_live_verifiers);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+    if (cudaDeviceGetAttribute(&sm_count_, cudaDevAttrMultiProcessorCount, device_) != cudaSuccess) {
+        sm_count_ = 0;
+        (void) cudaGetLastError();
+    }
+    host_stage_overlap_ = exp_flag("host_stage_overlap", 1) != 0;
+    const int stage_blocks_ov = (int) exp_flag("host_stage_blocks", 0);
+    host_stage_blocks_ = stage_blocks_ov > 0 ? stage_blocks_ov : basalt::core::balance::default_stage_blocks(sm_count_);
+    queue_cost_timed_ = exp_flag("queue_cost", 0) != 0;
     basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     basalt::kernels::hc_fused_init();
     basalt::kernels::wait_abort_init();
@@ -334,6 +347,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             cudaStreamCreateWithPriority(&ring_hi_, cudaStreamNonBlocking, greatest) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_ring_, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_ring_join_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&stage_s_, cudaStreamNonBlocking, greatest) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_stage_fork_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_stage_join_, cudaEventDisableTiming) != cudaSuccess ||
             cudaStreamCreateWithFlags(&ple_s_, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_ple_fork_, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_ple_join_, cudaEventDisableTiming) != cudaSuccess) {

@@ -216,6 +216,9 @@ class Service:
         self.last_timings = None                         # last request's timings
         self.last_request_at = None                      # last request start or finish
         self.started_at = time.time()
+        self.requested_slots: int | None = getattr(engine, "requested_slots", None)
+        self.requested: dict | None = None
+        self.launch_plan: dict | None = None
         self.status_lock = threading.Lock()
         self.monitor = Monitor(self)
         self.accounting = self
@@ -1241,9 +1244,23 @@ class Service:
 
         busy, ctx = bool(s.get("busy")), self.engine.max_context
         images = self.vision is not None
+        loaded = self.loaded()
+        serving = max(1, int(getattr(self.engine, "batch", 0) or 0))
+        info = getattr(self.engine, "info", {}) or {}
+        actual = None
+        if loaded:
+            # The suffix lookup can widen a verifier beyond the requested draft window.
+            # A one-row verifier means plain decode, not a one-token drafter.
+            width = info.get("spec")
+            actual = {k: info.get(k) for k in ("kv", "kv_resident", "drafter", "expert_slots", "ram_experts_mib", "pool_workers")}
+            if actual.get("drafter") in ("off", ""):
+                actual["drafter"] = None
+            actual.update(context=ctx, slots=serving, vision=images, gpu_pci=info.get("gpus"),
+                          spec=0 if width == 1 else width, draft_window=info.get("mtp_max"))
         return {
             "service": "basalt", "model": self.model,
-            "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
+            "loaded": loaded, "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
+            "requested": self.requested, "launch_plan": self.launch_plan, "actual": actual,
             "auto_load": hasattr(self.engine, "restart") and not self.external_sleep,
             "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
@@ -1254,8 +1271,7 @@ class Service:
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)
             "context": {"native": ctx, "max_positions": ctx,
                         "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling")},
-            "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
-                            "requested": max(1, int(getattr(self.engine, "batch", 0) or 0)),
+            "concurrency": {"serving": serving, "requested": self.requested_slots,
                             **self.scheduler()},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},

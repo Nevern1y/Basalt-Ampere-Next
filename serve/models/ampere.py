@@ -105,7 +105,7 @@ def plan(meta: dict, sizes: dict[str, int], total_mib: int, free_mib: int, avail
     file_floor = min(4096 * MIB, sizes.get('experts', 0))
     host = (4096 + 512) * MIB + file_floor + embed + (sizes['vision/mmproj'] if use_vision else 0)
     if scenario != 'benchmark':
-        host += (256 if scenario == 'low-ram' else 512) * MIB
+        host += (384 if scenario == 'low-ram' else 512) * MIB
     mtp = ('mtp/dense', 'mtp/dense.index', 'mtp/experts')
     draft = ''
     draft_bytes = 0

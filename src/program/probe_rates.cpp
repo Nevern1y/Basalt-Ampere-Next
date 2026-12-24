@@ -501,25 +501,44 @@ void calibrate_pool(const ProbeEnv& env, const std::string& key) {
     collect_resident(p);
     if (p.blobs.size() < 128) return;
     ColdExperts cold(p);
-    struct Trial { int workers; double elapsed[2]; };
+    // Warm up once before timing to avoid cold-frequency / thread-parking spikes skewing the first trial.
+    pool.set_active_workers(n);
+    size_t warm_pick = 0;
+    (void) cold.time(3, 3, warm_pick);
+    if (us_since(start) > 250000) { pool.set_active_workers(n); return; }
+    struct Trial { int workers; double elapsed[5]; };
     Trial trials[] = {{n, {}}, {(3 * n + 2) / 4, {}}, {(n + 1) / 2, {}}};
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 5; ++pass) {
+        const bool reverse = (pass % 2) == 1;
         for (int i = 0; i < 3; ++i) {
-            auto& t = trials[pass ? 2 - i : i];
+            auto& t = trials[reverse ? 2 - i : i];
             pool.set_active_workers(t.workers);
-            size_t pick = pass * 128;
+            size_t pick = (size_t) (pass % 2) * 128;
             const double small = cold.time(3, 9, pick);
             const double wide = cold.time(8, 9, pick);
             t.elapsed[pass] = small + wide;
             if (us_since(start) > 250000) { pool.set_active_workers(n); return; }
         }
     }
+    const auto med5 = [](const double e[5]) -> double {
+        double s[5] = {e[0], e[1], e[2], e[3], e[4]};
+        std::sort(s, s + 5);
+        return s[2];
+    };
+    const double base_med = med5(trials[0].elapsed);
     int selected = n;
-    for (const auto& t : trials) {
-        if (t.elapsed[0] <= 1.02 * trials[0].elapsed[0] && t.elapsed[1] <= 1.02 * trials[0].elapsed[1])
+    double best_med = base_med;
+    for (size_t i = 0; i < 3; ++i) {
+        const auto& t = trials[i];
+        const double m = med5(t.elapsed);
+        // Require a clear 10% median win across 5 alternating passes before cutting worker threads;
+        // avoids noisy 4/5/7 flips from Windows scheduler jitter.
+        if (i > 0 && m <= 0.90 * base_med && m < best_med) {
             selected = t.workers;
-        basalt::log::info("basalt serve", "pool trial: %d workers, 3+8 cold experts %.1f / %.1f us",
-                          t.workers, t.elapsed[0], t.elapsed[1]);
+            best_med = m;
+        }
+        basalt::log::info("basalt serve", "pool trial: %d workers, 3+8 cold experts %.1f / %.1f / %.1f / %.1f / %.1f us (med %.1f)",
+                          t.workers, t.elapsed[0], t.elapsed[1], t.elapsed[2], t.elapsed[3], t.elapsed[4], m);
     }
     pool.set_active_workers(selected);
     basalt::log::info("basalt serve", "pool profile: selected %d/%d workers in %.1f ms", selected, n, us_since(start) / 1000);

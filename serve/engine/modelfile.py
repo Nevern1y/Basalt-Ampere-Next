@@ -122,12 +122,12 @@ def tokenizer_files(mf: ModelFile) -> dict[str, bytes]:
     return files
 
 
-def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True) -> dict:
+def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True, has_embedded: bool = False) -> dict:
     """The vision sidecar's config, which names the model file (the sidecar opens `vision/mmproj` inside it);
     ValueError names what is missing."""
     engine = Path(engine_bin).resolve()
     side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: basalt-vision.exe on Windows
-    if "vision/mmproj" not in mf.sections:
+    if "vision/mmproj" not in mf.sections and (sidecar or not has_embedded):
         raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
     if sidecar and not side.is_file():
         raise ValueError(f"{side} not found (build the vision sidecar), or drop --vision")
@@ -187,15 +187,16 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
+    has_embedded_vision = any(name.startswith("v.") for name in (meta.get("tensors") or {}))
     if vision and dialect_for(cfg["arch"]).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
-        if "vision/mmproj" not in mf.sections:
+        if "vision/mmproj" not in mf.sections and not has_embedded_vision:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}
         return cfg
-    v = vision_config(mf, engine_bin, sidecar=vision != "dynamic") if vision else None
+    v = vision_config(mf, engine_bin, sidecar=vision != "dynamic", has_embedded=has_embedded_vision) if vision else None
     if v:
         v["mode"] = vision
         v["gpu"] = vision != "cpu"

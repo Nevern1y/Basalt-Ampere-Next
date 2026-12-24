@@ -185,7 +185,8 @@ std::string capabilities_json(const PackCheck* pack) {
              ",\"quant\":" + json_quote(pack->identity.quant) + ",\"prefix\":" + json_quote(pack->prefix) +
              ",\"layers\":" + std::to_string(pack->layers) + ",\"width\":" + std::to_string(pack->width) +
              ",\"experts\":" + std::to_string(pack->experts) + ",\"single_gpu\":" + yes(pack->single_gpu) +
-             ",\"mtp\":" + yes(pack->mtp) + ",\"dflash2\":" + yes(pack->dflash2) + "}";
+             ",\"mtp\":" + yes(pack->mtp) + ",\"dflash2\":" + yes(pack->dflash2) +
+             ",\"vision\":" + yes(pack->vision) + ",\"drafter\":" + json_quote(pack->drafter) + "}";
     }
     return s + '}';
 }
@@ -199,37 +200,12 @@ bool refuse(PackCheck& p, const std::string& message, const char* code = "incomp
 }
 
 // Validate the complete layout, not just the type winning the benchmark label. All offsets are relative to
-// the experts section. The stored size is for one expert, not one layer. v7 has a separate up type.
+// the experts section. The stored size is for one expert, not one layer. v7 has a separate up type; v8 adds
+// per-expert `e layer expert gu_type d_type up_type blob_bytes` lines with running-sum offsets.
 bool experts(PackCheck& p, const std::string& text, uint64_t size, int64_t first, int64_t end, int64_t hidden, int64_t ff) {
     if (first < 0 || end <= first || end > p.layers + 1 || hidden <= 0 || ff <= 0 || p.experts <= 0)
         return refuse(p, "invalid routed expert dimensions");
-    std::istringstream in(text);
-    int version = 0;
-    int64_t next = first;
-    uint64_t at = 0;
-    for (std::string line; std::getline(in, line);) {
-        if (line.empty()) continue;
-        if (line.front() == '#') {
-            if (line.starts_with("# experts v")) {
-                std::istringstream h(line.substr(11));
-                if (!(h >> version) || version < 1 || version > 7 || next != first)
-                    return refuse(p, "unknown experts.layout version; update the engine or convert the pack again");
-                const auto pos = line.find("(n_expert ");
-                if (pos != std::string::npos) {
-                    int64_t count;
-                    std::istringstream count_text(line.substr(pos + 10));
-                    if (!(count_text >> count) || count != p.experts) return refuse(p, "experts.layout disagrees with expert_count");
-                }
-            }
-            continue;
-        }
-        std::istringstream row(line);
-        int layer, gate, down, up = -1;
-        uint64_t offset, bytes;
-        if (!(row >> layer >> gate >> down >> offset >> bytes) || (version >= 7 && !(row >> up)) ||
-            !(row >> std::ws).eof() || layer != next || next >= end || offset != at)
-            return refuse(p, "experts.layout: expected contiguous layer " + std::to_string(next));
-        if (version < 7) up = gate;
+    auto check_one_format = [&](int64_t layer, int gate, int up, int down, uint64_t& expected) -> bool {
         if (gate < 0 || gate > 255 || up < 0 || up > 255 || down < 0 || down > 255)
             return refuse(p, "invalid expert type at layer " + std::to_string(layer), "unsupported_quant");
         const bool q4 = p.arch == "qwen4exp";
@@ -252,14 +228,120 @@ bool experts(PackCheck& p, const std::string& text, uint64_t size, int64_t first
             if (!kernels::cpu::native_fmt(gate, down, hidden, ff, cpu, err, 0, up)) return refuse(p, err, "unsupported_quant");
         }
 #endif
-        const uint64_t expected = p.arch == "qwen35moe" ? kernels::moe::blob_bytes((int) hidden, (int) ff)
+        expected = p.arch == "qwen35moe" ? kernels::moe::blob_bytes((int) hidden, (int) ff)
             : kernels::native_expert_layout(gate, down, hidden, ff, 0, up).bytes;
-        if (bytes == 0 || bytes != expected || bytes > (size - at) / (uint64_t) p.experts)
-            return refuse(p, "experts.layout: wrong expert size or truncated layer " + std::to_string(layer));
-        at += bytes * (uint64_t) p.experts;
-        ++next;
+        return true;
+    };
+    struct LayerRec {
+        bool seen = false;
+        int gate = 0, up = 0, down = 0;
+        uint64_t offset = 0, max_blob = 0;
+        uint64_t expected_uniform = 0;
+        std::vector<uint8_t> e_seen;
+        std::vector<uint64_t> e_bytes;
+        uint64_t e_max = 0;
+        uint64_t e_total = 0;
+        bool has_e = false;
+    };
+    const size_t n_span = (size_t) (end - first);
+    std::vector<LayerRec> layers(n_span);
+    std::istringstream in(text);
+    int version = 0;
+    int64_t seen_layers = 0;
+    for (std::string line; std::getline(in, line);) {
+        if (line.empty()) continue;
+        if (line.front() == '#') {
+            if (line.starts_with("# experts v")) {
+                std::istringstream h(line.substr(11));
+                if (!(h >> version) || version < 1 || version > 8 || seen_layers != 0)
+                    return refuse(p, "unknown experts.layout version; update the engine or convert the pack again");
+                const auto pos = line.find("(n_expert ");
+                if (pos != std::string::npos) {
+                    int64_t count;
+                    std::istringstream count_text(line.substr(pos + 10));
+                    if (!(count_text >> count) || count != p.experts) return refuse(p, "experts.layout disagrees with expert_count");
+                }
+            }
+            continue;
+        }
+        std::istringstream row(line);
+        if (line.size() > 1 && line[0] == 'e' && (line[1] == ' ' || line[1] == '\t')) {
+            if (version < 8)
+                return refuse(p, "experts.layout: per-expert line requires '# experts v8'");
+            char tag = 0;
+            int64_t layer = -1, expert = -1;
+            int gate = -1, down = -1, up = -1;
+            uint64_t bytes = 0;
+            if (!(row >> tag >> layer >> expert >> gate >> down >> up >> bytes) || !(row >> std::ws).eof() ||
+                tag != 'e' || layer < first || layer >= end || expert < 0 || expert >= p.experts)
+                return refuse(p, "experts.layout: malformed per-expert line");
+            LayerRec& lr = layers[(size_t) (layer - first)];
+            if (!lr.seen) return refuse(p, "experts.layout: per-expert line before its layer line");
+            if (!lr.has_e) {
+                lr.has_e = true;
+                lr.e_seen.assign((size_t) p.experts, 0);
+                lr.e_bytes.assign((size_t) p.experts, 0);
+            }
+            if (lr.e_seen[(size_t) expert])
+                return refuse(p, "experts.layout: duplicate expert " + std::to_string(expert) + " in layer " + std::to_string(layer));
+            uint64_t expected = 0;
+            if (!check_one_format(layer, gate, up, down, expected)) return false;
+            if (bytes == 0 || bytes != expected || bytes > lr.max_blob)
+                return refuse(p, "experts.layout: wrong expert size at layer " + std::to_string(layer) + " expert " + std::to_string(expert));
+            if (bytes > UINT64_MAX - lr.e_total) return refuse(p, "experts.layout: layer size overflow");
+            lr.e_seen[(size_t) expert] = 1;
+            lr.e_bytes[(size_t) expert] = bytes;
+            lr.e_total += bytes;
+            if (bytes > lr.e_max) lr.e_max = bytes;
+            continue;
+        }
+        int64_t layer = -1;
+        int gate = -1, down = -1, up = -1;
+        uint64_t offset = 0, bytes = 0;
+        if (!(row >> layer >> gate >> down >> offset >> bytes) || (version >= 7 && !(row >> up)) ||
+            !(row >> std::ws).eof() || layer < first || layer >= end)
+            return refuse(p, "experts.layout: malformed layer line");
+        if (version < 7) up = gate;
+        LayerRec& lr = layers[(size_t) (layer - first)];
+        if (lr.seen) return refuse(p, "experts.layout: duplicate layer " + std::to_string(layer));
+        uint64_t expected = 0;
+        if (!check_one_format(layer, gate, up, down, expected)) return false;
+        lr.seen = true;
+        lr.gate = gate;
+        lr.up = up;
+        lr.down = down;
+        lr.offset = offset;
+        lr.max_blob = bytes;
+        lr.expected_uniform = expected;
+        ++seen_layers;
     }
-    if (next != end || at != size) return refuse(p, "experts.layout does not cover the expected layers and bytes");
+    if (seen_layers != (int64_t) n_span) return refuse(p, "experts.layout does not cover the expected layers and bytes");
+    uint64_t at = 0;
+    for (size_t i = 0; i < n_span; ++i) {
+        const int64_t layer = first + (int64_t) i;
+        const LayerRec& lr = layers[i];
+        if (!lr.seen || lr.offset != at)
+            return refuse(p, "experts.layout: expected contiguous layer " + std::to_string(layer));
+        uint64_t layer_bytes = 0;
+        if (lr.has_e) {
+            for (int64_t e = 0; e < p.experts; ++e)
+                if (!lr.e_seen[(size_t) e])
+                    return refuse(p, "experts.layout: missing expert " + std::to_string(e) + " in layer " + std::to_string(layer));
+            if (lr.e_max != lr.max_blob)
+                return refuse(p, "experts.layout: layer max_blob mismatch at layer " + std::to_string(layer));
+            layer_bytes = lr.e_total;
+            if (p.arch == "qwen4exp") p.single_gpu = true;
+        } else {
+            if (lr.max_blob == 0 || lr.max_blob != lr.expected_uniform ||
+                lr.max_blob > (size - at) / (uint64_t) p.experts)
+                return refuse(p, "experts.layout: wrong expert size or truncated layer " + std::to_string(layer));
+            layer_bytes = lr.max_blob * (uint64_t) p.experts;
+        }
+        if (layer_bytes > size - at)
+            return refuse(p, "experts.layout: truncated layer " + std::to_string(layer));
+        at += layer_bytes;
+    }
+    if (at != size) return refuse(p, "experts.layout does not cover the expected layers and bytes");
     return true;
 }
 
@@ -283,7 +365,7 @@ bool tensors(PackCheck& p, const GgufFile& g, const Json& table) {
     if (head && ((p.arch == "qwen4exp" && !kernels::native_mmvq_supported((int) head->type)) ||
                  ((p.arch == "inkling2" || p.arch == "hy4flash") && head->type != 30) || (gemma && head->type != 44)))
         return refuse(p, "unsupported output.weight type", "unsupported_quant");
-    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    std::vector<std::tuple<uint32_t, uint64_t, uint64_t>> ranges;
     ranges.reserve(g.tensors().size());
     for (const auto& t : g.tensors()) {
         const Json& item = *table.get(t.name);
@@ -300,7 +382,7 @@ bool tensors(PackCheck& p, const GgufFile& g, const Json& table) {
             if (p.arch == "deepseek41") bytes = t.shape[0] % 32 || bytes / 32 > UINT64_MAX / 33 ? 0 : bytes / 32 * 33;
         }
         if (!nb || !bytes || nb->u64() != bytes) return refuse(p, "invalid shape or payload byte count for " + t.name);
-        ranges.emplace_back(t.offset, t.offset + bytes);
+        ranges.emplace_back(t.part, t.offset, t.offset + bytes);
         if ((p.arch == "glm5next" && &t != emb && t.type && !kernels::native_mmvq_supported((int) t.type)) ||
             ((p.arch == "inkling2" || p.arch == "ernie55") && t.type != 0 && t.type != 30 && t.type != 8) ||
             ((p.arch == "deepseek41" || p.arch == "hy4flash") && &t != emb && t.name != "per_layer_token_embd.weight" &&
@@ -326,7 +408,9 @@ bool tensors(PackCheck& p, const GgufFile& g, const Json& table) {
     }
     std::sort(ranges.begin(), ranges.end());
     for (size_t i = 1; i < ranges.size(); ++i)
-        if (ranges[i].first < ranges[i - 1].second) return refuse(p, "overlapping tensor payloads");
+        if (std::get<0>(ranges[i]) == std::get<0>(ranges[i - 1]) &&
+            std::get<1>(ranges[i]) < std::get<2>(ranges[i - 1]))
+            return refuse(p, "overlapping tensor payloads");
     return true;
 }
 
@@ -533,6 +617,24 @@ bool inspect(const std::string& path, PackCheck& p) {
     const auto has = [&](const char* name) { return !file.range(name).empty(); };
     p.mtp = has("mtp/dense") && has("mtp/dense.index") && has("mtp/experts");
     p.dflash2 = has("dflash2");
+    p.vision = policy(p.arch)->vision && has("vision/mmproj");
+    const auto* tensors_meta = file.meta().get("tensors");
+    if (p.arch == "qwen4exp") {
+        p.drafter = p.dflash2 ? "dflash2" : p.mtp ? "mtp" : "";
+    } else if (p.arch == "qwen35" || p.arch == "qwen35moe") {
+        if (tensors_meta->get("dflash.fc.0.weight")) p.drafter = "dflash2";
+        else if (tensors_meta->get("mtp.fc.weight")) p.drafter = "mtp";
+    } else if (p.arch == "inkling2" && (kv->get("inkling2.dspark.block_count") || kv->get("inkling2.dflash2.block_count"))) {
+        p.drafter = "dspark";
+    } else if (p.arch == "gemma4" && kv->get("gemma4.assistant.draft_tokens")) {
+        p.drafter = "assistant";
+    } else if (p.arch == "deepseek41" || p.arch == "ernie55") {
+        p.drafter = has(p.arch == "deepseek41" ? "dspark/gguf" : "dspark") ? "dspark" : "";
+    } else if (p.arch == "hy4flash") {
+        p.drafter = has("dfly") ? "dfly" : "";
+    } else if (p.arch == "glm5next" && has("mtp/experts")) {
+        p.drafter = "next-n";
+    }
     if (p.arch == "qwen4exp") {
         p.single_gpu = !p.experts;
         const auto* hc = file.meta().get("ampere_hc");
@@ -576,21 +678,32 @@ PackCheck check_pack(const std::string& path) {
 
 std::string check_pack_flags(const PackCheck& pack, program::CommonOptions& options) {
     if (options.vision && !policy(pack.arch)->vision) return "this adapter has no vision path";
+    if (options.vision && !pack.vision) return "this pack has no vision projector";
+    // Adapters with a different default (DeepSeek and ERNIE) resolve it in finish_flags.
+    if (options.kv.empty() && *policy(pack.arch)->kv) options.kv = "fp16";
 #ifdef BASALT_MODEL_QWEN4EXP
     if (pack.arch == "qwen4exp") {
         const auto& o = static_cast<const qwen4exp::Options&>(options);
         program::GpuMode mode;
         std::string err;
         if (!program::parse_gpu_mode(o.gpu_mode, mode, err)) return {};   // diagnosed by select_gpus
-        const bool block = pack.dflash2 && mode != program::GpuMode::Split;
+        const bool one_card = mode == program::GpuMode::One;
+        const bool block = pack.dflash2 && mode != program::GpuMode::Split &&
+                           (o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !pack.mtp)));
         if (o.drafter == "dflash2" && !block) return "DFlash2 requires its section and cannot use a layer split";
         if (o.drafter == "mtp" && !pack.mtp) return "the pack has no MTP drafter";
         if (!block && !pack.mtp) {
             if (o.spec_given && o.spec >= 2) return "no compatible drafter; use --spec 0";
             options.plan_spec = 0;
         }
+        options.plan_drafter = options.plan_spec < 2 ? "" : block ? "dflash2" : pack.mtp ? "mtp" : "";
+        return {};
     }
 #endif
+    if (options.plan_spec >= 2)
+        options.plan_drafter = !pack.drafter.empty() ? pack.drafter : (options.suffix_draft > 0 ? "lookup" : "");
+    else
+        options.plan_drafter.clear();
     return {};
 }
 }  // namespace basalt::models

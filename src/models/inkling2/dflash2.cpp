@@ -898,11 +898,9 @@ bool Dflash2Hook::usable() const {
     return true;
 }
 
-size_t Dflash2Hook::running_bytes() const {
+size_t Dflash2Hook::running_bytes(int64_t pos) const {
     if (!w_) return 0;
-    size_t n = kRunHeadBytes;
-    for (const Cache& c : cache_) n += 2 * (size_t) c.cap * kDf2KV * 2;
-    return n;
+    return kRunHeadBytes + cache_.size() * 2 * (size_t) ring_cells_for(pos) * kDf2KV * 2;
 }
 
 // All 5 DFlash 2 layers are sliding-window rings (cell p at p % cap) with intra-block 2-tap convolutions, so

@@ -109,6 +109,7 @@ struct CommonOptions {
     std::string community_kv;          ///< the model registry's KV format for community rows, for --gpu-plan
     int quality_window = 1;            ///< the widest window the gate scores on this model (0: as the request asks)
     int plan_spec = 0;                 ///< the verify window this start would run, for --gpu-plan (0: plain decode)
+    std::string plan_drafter;          ///< the drafter this start would run, for --gpu-plan and INFO (empty: none)
     /// Speculative decoding with a verify window of this many tokens (the last accepted token and spec-1 drafts);
     /// 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for the exactness test).
     int spec = 0;

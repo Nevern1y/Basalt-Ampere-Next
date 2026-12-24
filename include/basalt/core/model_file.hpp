@@ -83,17 +83,23 @@ class ModelFile {
 public:
     struct Section {
         std::string name;
+        std::string path;        ///< backing file path (path_ for local, external part path for v3)
         uint64_t offset = 0;
         uint64_t bytes = 0;
+        uint32_t part = 1;       ///< 1-based part index (1 = master)
+        uint8_t sha256[32] = {};
     };
 
-    /// Opens `path`: checks the magic, the version, the size and every section's bounds, and reads the table.
+    /// Opens `path`: checks the magic, the version (v2 or v3), the size, sibling/manifest parts, and every section's
+    /// bounds.
     bool open(const std::string& path, std::string& err);
     const std::string& path() const { return path_; }
+    uint32_t version() const { return version_; }
     uint64_t file_bytes() const { return file_bytes_; }
+    const std::vector<std::string>& part_paths() const { return part_paths_; }
     const std::vector<Section>& sections() const { return sections_; }
     const Section* find(const std::string& name) const;
-    /// The section as a range of the file; an empty range when there is no such section.
+    /// The section as a range of its backing file; an empty range when there is no such section.
     FileRange range(const std::string& name) const;
     bool read(const std::string& name, std::vector<uint8_t>& out, std::string& err) const;
 
@@ -101,12 +107,15 @@ public:
     bool load_meta(std::string& err);
     const Json& meta() const { return meta_; }
 
-    /// After load_meta: makes `GgufFile(path())` serve meta.gguf_kv and the tensors of the `gguf` section.
+    /// After load_meta: makes `GgufFile(path())` serve meta.gguf_kv and the tensors of `meta.tensors` across their
+    /// backing files.
     bool register_gguf_view(std::string& err) const;
 
 private:
     std::string path_;
+    uint32_t version_ = 0;
     uint64_t file_bytes_ = 0;
+    std::vector<std::string> part_paths_;
     std::vector<Section> sections_;
     Json meta_;
     bool meta_loaded_ = false;

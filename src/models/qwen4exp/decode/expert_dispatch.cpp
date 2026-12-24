@@ -113,6 +113,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (n_tok * k));
     if ((int64_t) d.fetch_groups.size() <= d.layers) d.fetch_groups.resize((size_t) d.layers + 1, 0);
     d.fetch_groups[(size_t) d.layers] = 0;
+    const bool per_expert = lay.has_per_expert(d.layers);
+    const auto same_fmt = [](const NativeFmt& a, const NativeFmt& b) {
+        return a.gu_type == b.gu_type && a.d_type == b.d_type && a.up_type == b.up_type &&
+               a.swiglu_limit == b.swiglu_limit && a.gate_softcap == b.gate_softcap &&
+               a.up_softcap == b.up_softcap && a.gelu == b.gelu;
+    };
+    const auto gpu_fmt_ok = [&](int32_t e) {
+        return !per_expert || e < 0 || e >= d.n_expert ||
+               same_fmt(lay.fmt_of(d.layers, e), lay.fmt[(size_t) d.layers]);
+    };
     const auto c0 = std::chrono::steady_clock::now();
     auto* cost = d.costs.empty() ? nullptr : &d.costs[(size_t) d.layers];
     const auto entry_start = d.multi_entries;
@@ -180,17 +190,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // ---- the bus's share (core::ExpertTier::bus_by_rows): the experts with the most rows go over the bus, the pool keeps the thin ones
         uint8_t to_bus[kMaxWindowEntries] = {};
         if (pcie_ok) {
-            int mq[kMaxWindowEntries], mrows[kMaxWindowEntries], nm = 0;
+            int mq[kMaxWindowEntries], mrows[kMaxWindowEntries], nm = 0, disk_misses = 0;
             uint8_t mcopy[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) {
                 const int64_t i0 = distinct[q];
                 const int32_t e = ids[i0];
-                if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ||
+                if (e < 0 || e >= d.n_expert || !gpu_fmt_ok(e) ||
+                    d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ||
                     (d.peer != nullptr && d.peer->has(d.layers, e)))
                     continue;
                 mq[nm] = q;
                 mrows[nm] = (int) group_count[q];
                 mcopy[nm] = d.src->pinned(d.layers, e) && d.src->device_alias(d.layers, e) != nullptr;
+                if (d.src->resident_blob(d.layers, e) == nullptr) ++disk_misses;
                 ++nm;
             }
             const double bus_us = (double) expert_layout().blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
@@ -206,9 +218,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (live || trace) {
                 uint8_t alternate[kMaxWindowEntries];
                 const double pool_us = calibrated ? prediction->us : d.cpu_us_expert;
+                const double extra_cpu_us = (cost->disk.stable() && disk_misses > 0) ? (double) disk_misses * cost->disk.us : 0.0;
                 const auto f = balance::choose(mrows, mcopy, nm, groups_cap, pool_us, bus_us,
                                                14.0 + 2.5 * resident_rows, alternate, cost->prep((int) n_tok).us,
-                                               baseline, calibrated ? std::clamp(prediction->deviation / pool_us, .04, .16) : 0);
+                                               baseline, calibrated ? std::clamp(prediction->deviation / pool_us, .04, .16) : 0,
+                                               extra_cpu_us);
                 if (live && f.transfers != baseline) std::copy_n(alternate, nm, sel);
                 if (trace) {
                     if (auto* row = window_trace::layer(d.layers)) {
@@ -228,7 +242,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int32_t e = ids[i0];
             int kd = -1;
             unsigned long long ptr = 0;
-            if (e >= 0 && e < d.n_expert) {
+            if (e >= 0 && e < d.n_expert && gpu_fmt_ok(e)) {
                 const int32_t slot = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
                 if (slot >= 0) {
                     kd = 0;
@@ -278,9 +292,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     } else {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
-            kind[i] = (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
+            kind[i] = (e >= 0 && e < d.n_expert && gpu_fmt_ok(e) && d.host_res != nullptr &&
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0
-                    : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
+                    : (e >= 0 && e < d.n_expert && gpu_fmt_ok(e) && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
     }
     const bool peer_ok = d.peer != nullptr && n <= basalt::core::PeerExperts::capacity();
@@ -318,7 +332,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
-    int njobs = 0;
+    int njobs = 0, disk_jobs = 0;
+    std::vector<int32_t> job_expert;
+    if (per_expert) job_expert.reserve((size_t) n);
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
@@ -352,6 +368,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int16_t& jo = d.job_of[(size_t) e];
             if (jo >= 0 && d.jobs_multi[(size_t) jo].nt == MAXT) jo = -1;   // a full job: the next entries of the expert start another
             if (jo < 0) {
+                if (d.src->resident_blob(d.layers, e) == nullptr) ++disk_jobs;
                 const uint8_t* b = d.src->blob(d.layers, e);
                 if (b == nullptr) {
                     d.failed = true;
@@ -362,6 +379,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     return;
                 }
                 jo = (int16_t) njobs++;
+                if (per_expert) job_expert.push_back((int32_t) e);
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
                 nj.nt = 0;
@@ -374,10 +392,53 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.multi_entries;
         }
     const auto c3 = std::chrono::steady_clock::now();
-    // the pool takes at most kMaxSplitMulti jobs a batch
-    for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
-        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
-                                       std::min(ExpertPool::kMaxSplitMulti, njobs - j0));
+    // the pool takes at most kMaxSplitMulti jobs a batch; v8 per-expert layers run each distinct format with its own
+    // activation encoding so mixed quant experts always compute exact results.
+    if (!per_expert) {
+        for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
+            d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
+                                           std::min(ExpertPool::kMaxSplitMulti, njobs - j0));
+    } else if (njobs > 0) {
+        struct JobGroup {
+            NativeFmt fmt;
+            std::vector<ExpertJobMulti> jobs;
+            std::vector<uint8_t> act_buf;
+            std::vector<ActQ> q2_buf;
+        };
+        std::vector<JobGroup> groups_cpu;
+        for (int j = 0; j < njobs; ++j) {
+            const NativeFmt& jf = lay.fmt_of(d.layers, job_expert[(size_t) j]);
+            size_t gi = 0;
+            while (gi < groups_cpu.size() && !same_fmt(groups_cpu[gi].fmt, jf)) ++gi;
+            if (gi == groups_cpu.size()) {
+                JobGroup g;
+                g.fmt = jf;
+                g.act_buf.resize((size_t) n_tok * act_stride);
+                g.q2_buf.resize((size_t) n_tok);
+                const bool is_q2 = basalt::kernels::cpu::q2_native_kernels(jf.gu_type);
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    if (is_q2) act_quant_any(x_f + (size_t) t * H, H, g.q2_buf[(size_t) t]);
+                    else native_quant_act(jf, x_f + (size_t) t * H, g.act_buf.data() + (size_t) t * act_stride);
+                }
+                groups_cpu.push_back(std::move(g));
+            }
+            ExpertJobMulti copy = d.jobs_multi[(size_t) j];
+            auto& grp = groups_cpu[gi];
+            const bool is_q2 = basalt::kernels::cpu::q2_native_kernels(grp.fmt.gu_type);
+            for (int ti = 0; ti < copy.nt; ++ti) {
+                const ptrdiff_t t_idx = (const uint8_t*) copy.nact[ti] - d.nact_multi.data();
+                const int64_t t = act_stride ? (int64_t) (t_idx / (ptrdiff_t) act_stride) : 0;
+                if (is_q2) copy.act[ti] = &grp.q2_buf[(size_t) t];
+                else copy.nact[ti] = grp.act_buf.data() + (size_t) t * act_stride;
+            }
+            grp.jobs.push_back(copy);
+        }
+        for (auto& grp : groups_cpu) {
+            for (size_t j0 = 0; j0 < grp.jobs.size(); j0 += ExpertPool::kMaxSplitMulti)
+                d.pool->run_split_multi_native(grp.fmt, grp.jobs.data() + j0,
+                                               (int) std::min<size_t>(ExpertPool::kMaxSplitMulti, grp.jobs.size() - j0));
+        }
+    }
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {
@@ -428,7 +489,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (cost && host_plan && n_tok <= kGroupMaxEntries && d.bus_gbps > 0) {
         if (njobs) cost->prep((int) n_tok).update(1e3 * ms(c1, c3));
         cost->observe((int) n_tok, njobs, (int) (d.multi_entries - entry_start), 1e3 * ms(c3, c4),
-                      d.fetch_groups[(size_t) d.layers], lay.blob_bytes(d.layers) / (d.bus_gbps * 1e3));
+                      d.fetch_groups[(size_t) d.layers], lay.blob_bytes(d.layers) / (d.bus_gbps * 1e3), disk_jobs);
     }
     if (njobs > 0 && n_tok > 12 && !d.fixed_costs) d.cpu_us_expert += 0.02 * (1e3 * ms(c3, c4) / (double) njobs - d.cpu_us_expert);
     if (njobs > 0 && !d.layer_misses.empty() && (size_t) d.layers < d.layer_misses.size())
@@ -470,7 +531,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 // count of distinct experts moved rather than of looks.
                 const uint8_t* b = d.src->blob(d.layers, e);
                 std::string ferr;
-                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(d.layers))) {
+                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) basalt::kernels::cpu::expert_layout().blob_size(d.layers, e))) {
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;

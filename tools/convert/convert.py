@@ -160,7 +160,7 @@ import arch as A  # noqa: E402
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
-from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream, append_section, undo_append  # noqa: E402
+from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, MultiPartModelWriter, Stream, append_section, undo_append  # noqa: E402
 
 FINGERPRINT_BYTES = 64 << 20
 
@@ -360,7 +360,12 @@ class Job:
 
     def chunks(self, name, chunks, size=None):
         t = time.time()
-        n = self.w.add_size(name, size) if size is not None and self.dry else self.w.add_chunks(name, chunks)
+        if size is not None and self.dry:
+            n = self.w.add_size(name, size)
+        elif isinstance(self.w, MultiPartModelWriter):
+            n = self.w.add_chunks(name, chunks, size_hint=size or 0)
+        else:
+            n = self.w.add_chunks(name, chunks)
         self._report(name, n, time.time() - t)
 
     def hc8(self):
@@ -373,17 +378,39 @@ class Job:
                 raise S.ConvertError(f"hc8: {e}")
             self._report("hc8", n, time.time() - t)
             return
-        self.w.f.flush()
-        at = {e[0]: (e[1], e[2]) for e in self.w.entries}
-        with open(self.w.path, "rb") as f:
-            def read(name, off, size):
-                f.seek(at[name][0] + off)
-                return f.read(size)
-            whole = lambda n: read(n, 0, at[n][1]) if n in at else None
+        if isinstance(self.w, MultiPartModelWriter):
+            for pf in self.w.part_files:
+                pf.flush()
+            at = {e[0]: (self.w._part_path(e[4]), e[1], e[2]) for e in self.w.entries}
+            handles: dict[str, object] = {}
             try:
-                data = H.section(read, whole("dense.index"), whole("mtp/dense.index"))
-            except H.Hc8Error as e:
-                raise S.ConvertError(f"hc8: {e}")
+                def read(name, off, size):
+                    p, base, _ = at[name]
+                    if p not in handles:
+                        handles[p] = open(p, "rb")
+                    f = handles[p]
+                    f.seek(base + off)
+                    return f.read(size)
+                whole = lambda n: read(n, 0, at[n][2]) if n in at else None
+                try:
+                    data = H.section(read, whole("dense.index"), whole("mtp/dense.index"))
+                except H.Hc8Error as e:
+                    raise S.ConvertError(f"hc8: {e}")
+            finally:
+                for f in handles.values():
+                    f.close()
+        else:
+            self.w.f.flush()
+            at = {e[0]: (e[1], e[2]) for e in self.w.entries}
+            with open(self.w.path, "rb") as f:
+                def read(name, off, size):
+                    f.seek(at[name][0] + off)
+                    return f.read(size)
+                whole = lambda n: read(n, 0, at[n][1]) if n in at else None
+                try:
+                    data = H.section(read, whole("dense.index"), whole("mtp/dense.index"))
+                except H.Hc8Error as e:
+                    raise S.ConvertError(f"hc8: {e}")
         self.w.add_bytes("hc8", data)
         self._report("hc8", len(data), time.time() - t)
 
@@ -460,6 +487,28 @@ def convert(a) -> None:
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
         mtp_ids = arch.mtp_layers(kv)
+        dropped_mtp: list[int] = []
+        if arch.name == "qwen4exp" and not mtp_ids:
+            bc = int(kv.get("qwen4exp.block_count", 0) or 0)
+            extra = sorted({int(m.group(1)) for n in model.where
+                            if (m := re.match(r"blk\.(\d+)\.", n)) is not None and bc > 0 and int(m.group(1)) >= bc})
+            if extra:
+                mtp_ids = extra
+        if arch.name == "qwen4exp" and mtp_ids and (a.mtp_source or a.sections_from):
+            dropped_mtp = list(mtp_ids)
+            mtp_ids = []
+        elif arch.name == "qwen4exp" and mtp_ids:
+            # Verify embedded qwen4exp MTP blocks have complete expert sets; drop partial/unrecognized ones cleanly.
+            complete = [l for l in mtp_ids if all(f"blk.{l}.ffn_{r}_exps.weight" in model.where for r in S.ROLES)]
+            dropped_mtp = [l for l in mtp_ids if l not in complete]
+            if dropped_mtp:
+                print(f"note: dropping incomplete embedded MTP block(s) {dropped_mtp} from {arch.name} GGUF", flush=True)
+            mtp_ids = complete
+        if dropped_mtp:
+            drop_set = set(dropped_mtp)
+            is_drop = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in drop_set
+            tensors = [x for x in tensors if not is_drop(x[0])]
+            model.where = {n: v for n, v in model.where.items() if not is_drop(n)}
         in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
         mtp_gguf = None
         if mtp_ids:
@@ -498,7 +547,17 @@ def convert(a) -> None:
 
     if out.parent and not out.parent.exists():
         die(f"{out.parent} does not exist")
-    partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
+    max_part_gib = float(getattr(a, "max_part_gib", 0.0) or 0.0)
+    multipart = max_part_gib > 0 and not dry
+    if multipart:
+        max_part_bytes = int(max_part_gib * (1 << 30))
+        partial = None
+        try:
+            w = MultiPartModelWriter(str(out), max_part_bytes, exclusive=not a.force)
+        except (ValueError, OSError) as e:
+            die(str(e))
+    else:
+        partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
@@ -606,8 +665,10 @@ def convert(a) -> None:
                 job.file("dspark/gguf", dspark)
 
             sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else []) + ([dspark] if dspark else [])]
+            name = a.name or (arch.default_name(a.gguf[0], kv, bool(a.sections_from))
+                              if arch.side_sections else arch.default_name(a.gguf[0], kv))
             meta = {
-                "format": "basalt", "version": 2, "name": a.name,
+                "format": "basalt", "version": 2, "name": name,
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": sources,
                 "gguf_kv": kv,
@@ -653,11 +714,20 @@ def convert(a) -> None:
         err = str(e)
     finally:
         if not ok and not dry:
-            try:
-                w.f.close()
-            except OSError:
-                pass
-            partial.unlink(missing_ok=True)
+            if multipart:
+                for pf in getattr(w, "part_files", ()):
+                    try:
+                        pf.close()
+                    except OSError:
+                        pass
+                for pp in getattr(w, "part_paths", ()):
+                    Path(pp).unlink(missing_ok=True)
+            else:
+                try:
+                    w.f.close()
+                except OSError:
+                    pass
+                partial.unlink(missing_ok=True)
     if err is not None:
         model = dense = experts = mtp = job = None
         gc.collect()
@@ -669,9 +739,14 @@ def convert(a) -> None:
             print(f"         {name:<28} {off:>16} {size:>16}")
         print(f"dry run: {len(w.entries)} sections, {end} bytes ({end / (1 << 30):.3f} GiB) -> {out}")
         return
-    S.publish_pack(partial, out, a.force)
-    total = out.stat().st_size
-    print(f"done: {len(job.rows)} sections, {total / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+    if multipart:
+        total = sum(Path(pp).stat().st_size for pp in w.part_paths)
+        print(f"done: {len(job.rows)} sections across {len(w.part_paths)} v3 parts, {total / (1 << 30):.3f} GiB, "
+              f"{time.time() - job.t0:.1f} s -> {out}")
+    else:
+        S.publish_pack(partial, out, a.force)
+        total = out.stat().st_size
+        print(f"done: {len(job.rows)} sections, {total / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
 def convert_bf16(a) -> None:
@@ -839,7 +914,7 @@ def from_checkpoint(a) -> None:
                 vision_meta = {"mmproj": "vision/mmproj", "mmproj_bytes": mp.stat().st_size, "extra": ["vision/text_vocab"],
                                "from": "checkpoint model.visual.* (projector qwen3vl_merger)"}
             job.hc8()
-            for name, _, _, digest in w.entries:
+            for name, _, _, digest, *_ in w.entries:
                 if base is not None and name in base.sections and name.startswith(("mtp/", "vision/")) \
                         and not (name == "mtp/dense" and a.mtp_dense) \
                         and digest != base.sections[name][2]:
@@ -1044,7 +1119,7 @@ def from_exl3(a) -> None:
             job.hc8()   # from the dense sections written above, whatever order BASE lists them in
             if w.entries[[e[0] for e in w.entries].index("experts")][2] != experts.total:
                 die("the experts section is not the size its layout says")
-            for name, _, _, digest in w.entries:
+            for name, _, _, digest, *_ in w.entries:
                 if name in copied and digest != base.sections[name][2]:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tensors = {n: {"type": i.type_name, "type_id": i.type_id, "shape": [int(d) for d in i.ne],
@@ -1211,6 +1286,8 @@ def main():
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--max-part-gib", type=float, default=0.0,
+                    help="write a multi-part Basalt v3 pack (NAME-01.basalt, NAME-02.basalt, ...) targeting this GiB per part")
     ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"), default="q8_0",
                     help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
                          "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way)")

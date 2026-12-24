@@ -6,7 +6,12 @@ const fields = form => Object.fromEntries(new FormData(form));
 const showError = message => { $("error").textContent = message; $("error").hidden = !message; };
 const mib = n => n == null ? "unknown" : `${n.toLocaleString()} MiB`;
 const options = (sel, values) => values.forEach(v => sel.add(new Option(v, v)));
-const config = () => ({...fields(picker), max_context: Number(picker.elements.max_context.value)});
+function config() {
+  const values = fields(picker);
+  values.max_context = Number(values.max_context);
+  for (const key of ["max_running", "spec"]) values[key] = values[key] === "" ? null : Number(values[key]);
+  return values;
+}
 
 async function api(path, body, signal) {
   const r = await fetch(path, {method: body ? "POST" : "GET", cache: "no-store", signal,
@@ -36,6 +41,14 @@ function act(id, fn) {
     finally { button.disabled = false; refresh(); }
   });
 }
+function execution(info) {
+  const parts = [`${info.context.toLocaleString()} tokens`, `slots ${info.slots}`];
+  if (info.kv) parts.push(`KV ${info.kv}`);
+  if (info.spec != null) parts.push(info.spec > 1 ? `${info.drafter || "verify"} ×${info.spec}` : "draft off");
+  if (info.vision != null) parts.push(`vision ${info.vision ? "on" : "off"}`);
+  if (info.expert_slots != null) parts.push(`${info.expert_slots} GPU expert slots`);
+  return parts.join(" · ");
+}
 function details(plan, title) {
   $("title").textContent = title;
   $("summary").hidden = false;
@@ -43,14 +56,22 @@ function details(plan, title) {
   const rows = [["Architecture", `${plan.architecture} · ${plan.format}`], ["Backend", `${plan.backend} ${plan.version}`],
     ["Artifact", `${plan.shards} part(s) · ${mib(Math.ceil(plan.size_bytes / 1048576))}`],
     ...(plan.cache_bytes ? [["Additional disk", mib(Math.ceil(plan.cache_bytes / 1048576))]] : []),
-    ["Context", plan.context.toLocaleString()], ["Host budget", mib(plan.host_mib)],
+    ["Requested", `${plan.requested.context ?? "auto"} tokens · slots ${plan.requested.slots ?? "auto"} · draft ${plan.requested.spec ?? "auto"} · vision ${plan.requested.vision}`],
+    ["Planned", execution(plan)], ["Host budget", mib(plan.host_mib)],
+    ...(plan.context_limit ? [["Model limit", `${plan.context_limit.toLocaleString()} tokens`]] : []),
+    ...(plan.gpu_layers != null ? [["GPU layers", `${plan.gpu_layers} / ${plan.geometry.block_count + 1}`]] : []),
     ...plan.devices.map(d => [d.name, `${mib(d.load_mib)}${d.free_mib ? ` / ${mib(d.free_mib)} free` : ""}`]),
     ["Placement", plan.placement || plan.gpu_mode || "CPU"], ["Features", plan.features.join(", ")]];
   $("facts").replaceChildren(...rows.flatMap(([label, value]) => {
     const dt = document.createElement("dt"), dd = document.createElement("dd");
     dt.textContent = label; dd.textContent = value; return [dt, dd];
   }));
-  $("warnings").textContent = plan.warnings.join("\n");
+  const warnings = [...plan.warnings];
+  if (!plan.devices.length) warnings.push("CPU execution: no weights run on a GPU.");
+  else if (plan.gpu_layers <= plan.geometry?.block_count) warnings.push("CPU layers can limit decode speed. Check available GPU memory and context size.");
+  if (plan.flags?.includes("--kv-resident") && Number(plan.flags[plan.flags.indexOf("--kv-resident") + 1]) > 0)
+    warnings.push("KV streaming uses host memory and transfers attention data over PCIe.");
+  $("warnings").textContent = warnings.join("\n");
   $("json").textContent = JSON.stringify(plan, null, 2);
 }
 function update(s) {
@@ -78,6 +99,8 @@ function update(s) {
   $("active").textContent = p ? `${p.alias} · ${p.backend} · ${p.context.toLocaleString()} tokens · ${s.active} active` : "No registered model";
   $("native").hidden = p?.backend !== "basalt";
   $("try").hidden = !p;
+  $("loadedFacts").hidden = !s.actual_at_load;
+  $("loadedFacts").textContent = s.actual_at_load ? `At load: ${execution(s.actual_at_load)}` : "";
   $("load").disabled = !p || s.changing || s.active || s.state === "ready";
   $("unload").disabled = !p || s.changing || s.active || s.state === "registered";
   $("switch").disabled = !checked || s.changing || !!s.active;

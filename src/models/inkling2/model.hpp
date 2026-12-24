@@ -124,8 +124,8 @@ public:
     const std::vector<size_t>& loaned_pairs() const { return loan_list_; }
     bool has_spill() const { return has_spill_; }
     /// The elastic spill: the experts the asked context sent to RAM come back to the card as copies while it has room beyond
-    /// its spare and the caches back only the positions in use. On with any spill the context made (not --expert-cache).
-    bool copies() const { return has_spill_ && flags_.expert_cache <= 0; }
+    /// its spare and the caches back only the positions in use. A fixed tier also excludes temporary prompt loans.
+    bool copies() const { return has_spill_ && flags_.expert_cache <= 0 && !flags_.diag_tier_frozen; }
     /// Copies RAM experts to the card, the highest ranked first (copy_heat.hpp), while `keep_free` bytes stay free; their
     /// blob table entries point at the copies. A map the card refuses reads the card again, and copies go back, the lowest
     /// ranked first, until `keep_free` is free. Bytes copied.

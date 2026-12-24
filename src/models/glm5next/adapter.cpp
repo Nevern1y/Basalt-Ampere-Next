@@ -18,6 +18,8 @@
 #include "models/glm5next/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
@@ -25,6 +27,7 @@
 #include "models/glm5next/meta.hpp"
 #include "models/glm5next/model.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
 
@@ -57,6 +60,31 @@ public:
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
         else return false;
         return true;
+    }
+
+    int planned_spec(const program::CommonOptions& o) const override {
+        return o.spec >= 2 ? std::min(o.spec, 2) : 0;
+    }
+
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (o.spec_given) {
+            if (o.spec < 0) {
+                basalt::log::error("basalt glm5next", "--spec %d: must be >= 0", o.spec);
+                return 2;
+            }
+            if (o.spec >= 2) {
+                core::ModelFile file;
+                std::string err;
+                const bool has_mtp = !o.model.empty() && file.open(o.model, err) && file.find("mtp/experts") != nullptr;
+                if (!has_mtp && o.spec_oracle.empty()) {
+                    basalt::log::warn("basalt glm5next", "--spec %d off: the pack has no mtp/experts section", o.spec);
+                    o.spec = 0;
+                } else if (o.spec > 2) {
+                    o.spec = 2;
+                }
+            }
+        }
+        return std::nullopt;
     }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "glm5next"}; }

@@ -2133,6 +2133,46 @@ int main(int argc, char** argv) {
             }
             failures += check_blob(f, synthetic_blob(f, i), i, "synthetic", gpu());
         }
+    } else if (mode == "--v8-mixed") {
+        // One v8 layer holding 3 experts of distinct quant formats (Q6_K/Q8_0, Q4_K/Q5_1, IQ4_XS/Q4_K).
+        constexpr int64_t VH = 2048, VFF = 512;
+        cpu::NativeFmt f0, f1, f2;
+        std::string err;
+        if (!cpu::native_fmt(14, 8, VH, VFF, f0, err) ||
+            !cpu::native_fmt(12, 7, VH, VFF, f1, err) ||
+            !cpu::native_fmt(23, 12, VH, VFF, f2, err)) {
+            std::printf("--v8-mixed native_fmt failed: %s\n", err.c_str());
+            return 1;
+        }
+        const uint64_t total = f0.bytes + f1.bytes + f2.bytes;
+        const uint64_t max_b = (std::max)({f0.bytes, f1.bytes, f2.bytes});
+        std::string text = "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 3, total " +
+                           std::to_string(total) + ")\n" +
+                           "0 14 8 0 " + std::to_string(max_b) + " 14\n" +
+                           "e 0 2 23 12 23 " + std::to_string(f2.bytes) + "\n" +
+                           "e 0 0 14 8 14 " + std::to_string(f0.bytes) + "\n" +
+                           "e 0 1 12 7 12 " + std::to_string(f1.bytes) + "\n";
+        if (!cpu::expert_layout_load_text(text, 1, 3, err, VH, VFF)) {
+            std::printf("--v8-mixed expert_layout_load_text failed: %s\n", err.c_str());
+            return 1;
+        }
+        const cpu::ExpertLayout& L = cpu::expert_layout();
+        std::vector<uint8_t> sec((size_t) total);
+        for (int e = 0; e < 3; ++e) {
+            const auto b = synthetic_blob(L.fmt_of(0, e), 500 + e);
+            if (b.size() != L.blob_size(0, e)) {
+                std::printf("--v8-mixed expert %d size mismatch\n", e);
+                return 1;
+            }
+            std::memcpy(sec.data() + L.blob_offset(0, e), b.data(), b.size());
+        }
+        for (int e = 0; e < 3; ++e) {
+            std::vector<uint8_t> b(L.blob_size(0, e));
+            std::memcpy(b.data(), sec.data() + L.blob_offset(0, e), b.size());
+            failures += check_blob(L.fmt_of(0, e), b, 600 + e, "v8-mixed-e" + std::to_string(e), gpu());
+        }
+        std::printf("native_expert_parity --v8-mixed: %d failures\n", failures);
+        return failures ? 1 : 0;
     } else if (mode == "--experts") {
         if (argc < 3) { std::fprintf(stderr, "--experts FILE [layer ...]\n"); return 2; }
         cpu::NativeFmt f;

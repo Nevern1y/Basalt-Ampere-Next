@@ -13,6 +13,7 @@ from serve.local import Problem
 
 RUNNERS = {'basalt': 'basalt', 'gguf': 'llama', 'safetensors': 'transformers'}
 SPLIT = re.compile(r'-(\d{5})-of-\d{5}\.gguf$', re.I)
+BASALT_PART = re.compile(r'^(.*-)(\d{2,5})(\.basalt)$', re.I)
 
 
 def runner(name):
@@ -26,6 +27,8 @@ def variants(folder: Path) -> list[Path]:
     out = []
     safe = []
     indexes = []
+    files = {p.name.lower() for p in folder.iterdir()
+             if not p.is_symlink() and not p.is_junction() and p.is_file()}
     for path in folder.iterdir():
         if path.is_symlink() or path.is_junction() or not path.is_file():
             continue
@@ -34,10 +37,17 @@ def variants(folder: Path) -> list[Path]:
             indexes.append(path)
         elif suffix == '.safetensors' and not re.search(r'-\d{5}-of-\d{5}', path.name):
             safe.append(path)
-        elif suffix in ('.basalt', '.gguf'):
+        elif suffix == '.gguf':
             match = SPLIT.search(path.name)
             if not match or int(match[1]) == 1:
                 out.append(path)
+        elif suffix == '.basalt':
+            pm = BASALT_PART.match(path.name)
+            if pm and int(pm.group(2)) > 1:
+                p1 = f"{pm.group(1)}{'1'.zfill(len(pm.group(2)))}{pm.group(3)}".lower()
+                if p1 in files:
+                    continue
+            out.append(path)
     if len(safe) + len(indexes) == 1:
         out.append(folder)
     else:
@@ -130,6 +140,7 @@ class Selection:
             raise Problem('invalid_artifact', 'Artifact changed since registration; check and select it again')
         if [d.get('uuid') for d in self.facts['devices']] != [d.get('uuid') for d in other.facts['devices']]:
             raise Problem('unsupported_gpu', 'Available devices changed since registration; check and select the model again')
+        other.facts['requested'] = self.facts['requested']
         return Selection(self.path, self.args, other.facts)
 
 
@@ -153,10 +164,21 @@ def plan(path: Path, options) -> Selection:
     if args.vision == 'on' and 'vision' not in facts['features']:
         raise Problem('unsupported_feature', 'Vision requires a supported processor/projector and backend')
     if fmt == 'basalt':
-        facts.update(size_bytes=path.stat().st_size, shards=1, topology='moe' if facts['experts'] else 'dense')
+        from tools.model_file import ModelFile
+        try:
+            mf = ModelFile(str(path))
+            size_b = mf.total_bytes
+            n_parts = 1 if mf.is_manifest else mf.part_count
+        except (OSError, ValueError):
+            size_b = path.stat().st_size
+            n_parts = 1
+        facts.update(size_bytes=size_b, shards=n_parts, topology='moe' if facts['experts'] else 'dense')
     elif fmt == 'safetensors':
         facts.update(size_bytes=facts['weight_bytes'])
-    facts.update(schema=1, estimate=True, slots=args.max_running or 1)
+    facts.setdefault('slots', args.max_running or 1)
+    facts.update(schema=1, estimate=True, requested=dict(context=args.max_context or None, slots=args.max_running,
+                 spec=args.spec, kv_resident=args.kv_resident, vision=args.vision, gpu=args.gpu,
+                 gpu_mode=args.gpu_mode, gpu_share=args.gpu_share))
     facts.update(alias=args.alias, scenario=args.scenario, selection='explicit' if args.backend != 'auto' else 'auto',
                  reason=f'{fmt} container; {backend} implements its local execution path', alternatives=[])
     return Selection(path, args, facts)

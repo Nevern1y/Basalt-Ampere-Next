@@ -905,6 +905,25 @@ int main() {
     basalt::platform::unlock_resident(p, bytes);
     std::free(p);
     std::printf("platform_memory_test: %s\n", fail ? "FAILED" : "OK");
+    // win_soft_lock_cap pure tests: tight RAM, tight commit, ample RAM, small buffer.
+    {
+        constexpr uint64_t GiB = 1ull << 30, MiB = 1ull << 20;
+        const bool ok_tight_ram = basalt::platform::win_soft_lock_cap(4 * GiB, 3 * GiB, 32 * GiB, 16 * GiB) == 0;
+        const bool ok_tight_commit = basalt::platform::win_soft_lock_cap(4 * GiB, 16 * GiB, 32 * GiB, 3 * GiB) == 0;
+        const bool ok_ample = basalt::platform::win_soft_lock_cap(8 * GiB, 20 * GiB, 32 * GiB, 20 * GiB) == 8 * GiB;
+        const uint64_t partial = basalt::platform::win_soft_lock_cap(10 * GiB, 10 * GiB, 32 * GiB, 10 * GiB);
+        // floor = clamp(3.2 GiB, 2 GiB, 4 GiB) = 3.2 GiB; headroom = 6.8 GiB -> rounded down to 256 MiB = 6.75 GiB
+        const bool ok_partial = partial == (6 * GiB + 768 * MiB);
+        const uint64_t small = basalt::platform::win_soft_lock_cap(64 * MiB, 3 * GiB + 320 * MiB, 32 * GiB, 3 * GiB + 320 * MiB);
+        const bool ok_small = small == 64 * MiB;
+        const bool ok_tiny_floor = basalt::platform::win_soft_lock_cap(64 * MiB, 1 * GiB, 8 * GiB, 8 * GiB) == 0;
+        if (!(ok_tight_ram && ok_tight_commit && ok_ample && ok_partial && ok_small && ok_tiny_floor)) {
+            std::printf("win_soft_lock_cap: FAILED (%d %d %d %d %d %d, partial=%llu, small=%llu)\n",
+                        ok_tight_ram, ok_tight_commit, ok_ample, ok_partial, ok_small, ok_tiny_floor,
+                        (unsigned long long) partial, (unsigned long long) small);
+            fail = 1;
+        }
+    }
     // Watchdog rapid start/stop/restart cycling must join cleanly without racing or leaking threads.
     for (int i = 0; i < 5; ++i) {
         basalt::platform::start_memory_watchdog(1);

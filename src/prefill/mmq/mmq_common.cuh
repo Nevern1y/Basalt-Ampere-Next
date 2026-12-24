@@ -241,6 +241,11 @@ struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
+    virtual void * alloc_on_stream(size_t size, size_t * actual_size, cudaStream_t stream) {
+        (void) stream;
+        return alloc(size, actual_size);
+    }
+    virtual bool reserve(size_t size) { (void) size; return false; }
     virtual void free(void * ptr, size_t size) = 0;
 };
 

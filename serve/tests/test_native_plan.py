@@ -40,6 +40,42 @@ class NativePlan(unittest.TestCase):
             with self.assertRaisesRegex(Problem, 'duplicate'):
                 basalt._profile(args, facts)
 
+    def test_low_ram_checkpoint_pool_fits_inkling_and_restart_skips_oom(self):
+        from unittest import mock
+        from serve.config import scenario_flags
+        from serve.engine.process import EngineStartError, ProcessEngine
+        flags = scenario_flags('low-ram', 16384, 8192)
+        self.assertEqual(flags['checkpoint-pool-mib'], 384)
+        self.assertEqual(flags['conversation-cache-mib'], 0)
+        self.assertGreaterEqual(flags['checkpoint-pool-mib'], 2 * 186)
+        # Deterministic OOM / reserve refusal must fail fast without retrying or sleeping.
+        self.assertTrue(ProcessEngine.is_non_retryable_start_error(
+            EngineStartError('inkling2: --vram-reserve-mib 9500 MiB cannot be met after loading')))
+        self.assertTrue(ProcessEngine.is_non_retryable_start_error(
+            EngineStartError('out of device memory')))
+        self.assertTrue(ProcessEngine.is_non_retryable_start_error(
+            EngineStartError('inkling2: spill plan: even with every expert in RAM the card is 4917 MiB short (--max-context 4096)')))
+        self.assertFalse(ProcessEngine.is_non_retryable_start_error(
+            EngineStartError('engine exited before READY')))
+        eng = object.__new__(ProcessEngine)
+        eng.info, eng.spawn, eng.slot_cv = {}, ('basalt', []), mock.MagicMock()
+        eng.slot_cv.__enter__.return_value = None
+        eng.slot_cv.__exit__.return_value = False
+        eng.proc = mock.MagicMock()
+        eng.close = mock.MagicMock()
+        calls = []
+
+        def fake_init(*_a):
+            calls.append(1)
+            raise EngineStartError('CUDA out of memory while allocating arena')
+
+        with mock.patch.object(ProcessEngine, '__init__', fake_init), \
+             mock.patch('serve.engine.process.time.sleep') as m_sleep:
+            with self.assertRaises(EngineStartError):
+                ProcessEngine.restart(eng, tries=3)
+        self.assertEqual(len(calls), 1)
+        m_sleep.assert_not_called()
+
     def test_missing_template_only_permits_raw_unless_dialect_builds_it(self):
         kv = {'general.architecture': 'qwen35'}
         self.assertEqual(protocol({'gguf_kv': kv}, {})[2], ['completion'])
@@ -47,6 +83,42 @@ class NativePlan(unittest.TestCase):
             protocol({'gguf_kv': kv}, {'chat_template.jinja': b'{% if %}'})
         kv = {'general.architecture': 'qwen4exp', 'tokenizer.ggml.pre': 'qwen4'}
         self.assertIn('chat', protocol({'gguf_kv': kv}, {'tokenizer.json': b'{"pre":"qwen4"}'})[2])
+        self.assertIn('chat', protocol({'gguf_kv': {'general.architecture': 'deepseek41'}}, {})[2])
+        self.assertIn('chat', protocol({'gguf_kv': {'general.architecture': 'ernie55'}}, {})[2])
+        self.assertEqual(protocol({'gguf_kv': {'general.architecture': 'gemma4'}}, {})[2], ['completion'])
+
+    def test_embedded_vision_budget_without_mmproj_section(self):
+        args = Namespace(spec=0, kv_resident=None, max_context=4096, max_running=1, vision='on',
+                         scenario='agent', vram_reserve_mib=768, expert_profile='', gpu_mode=None, short_read=None,
+                         adapt_swaps=None, queue_cost=None, vram_value=False, dm_a3b=False, q8_index=False,
+                         ampere_top8=False, no_branch_cache=False, pool_workers=None, reproducible=True,
+                         min_free_ram_gib=0, min_free_vram_mib=0)
+        g = {'context_length': 65536, 'attention.sliding_window_pattern': [True, False],
+             'attention.sliding_window': 512, 'attention.head_count_kv': 4, 'attention.key_length': 256}
+        pack = dict(arch='gemma4', prefix='gemma4', layers=2, experts=0, vision=True)
+        meta = dict(gguf_kv={}, geometry=g, tensors={'blk.0.ffn_down.weight': {'bytes': 1 << 28}, 'v.proj': {'bytes': 1 << 20}})
+        adapter = dict(max_slots=8, vision=True, kv=['fp16'])
+        defaults = dict(kv='fp16', spec=0, drafter='')
+        card = dict(share=1., free_mib=8000, capacity_mib=10000)
+        result = budget(args, pack, meta, {}, [card], 32000, None, adapter, defaults)
+        self.assertTrue(result['vision'])
+
+    def test_launch_config_v2_and_cli_override(self):
+        import json
+        from launch import arguments
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / 'v2.json'
+            cfg.write_text(json.dumps({
+                'version': 2,
+                'server': {'port': 19950},
+                'engine': {'scenario': 'interactive', 'vision': 'dynamic'},
+                'models': [{'model': 'm.basalt', 'alias': 'demo', 'max-running': 2, 'max-context': 4096}],
+            }), encoding='utf-8')
+            parsed = arguments(['--config', str(cfg), '--entry', 'demo'])
+            self.assertEqual((parsed.port, parsed.scenario, parsed.vision, parsed.alias, parsed.max_running, parsed.max_context),
+                             (19950, 'interactive', 'on', 'demo', 2, 4096))
+            over = arguments(['--config', str(cfg), '--entry', 'demo', '--max-context', '8192', '--vision', 'off', '--spec', '0'])
+            self.assertEqual((over.max_context, over.vision, over.spec), (8192, 'off', 0))
 
     def test_loop_passes_own_their_kv_and_convolution_state(self):
         from serve.models.admission import _cache
@@ -68,17 +140,97 @@ class NativePlan(unittest.TestCase):
              'attention.sliding_window': 512, 'attention.head_count_kv': 4, 'attention.key_length': 256}
         pack = dict(arch='gemma4', prefix='gemma4', layers=2, experts=0)
         meta = dict(gguf_kv={}, geometry=g, tensors={'blk.0.ffn_down.weight': {'bytes': 1 << 28}})
-        adapter = dict(max_slots=8, vision=True, kv=['fp16', 'fp8'])
+        adapter = dict(max_slots=8, vision=True, kv=['fp8', 'fp16'])
+        defaults = dict(kv='fp16', spec=0)
         card = dict(share=1., free_mib=8000, capacity_mib=10000)
-        result = budget(args, pack, meta, {}, [card], 32000, None, adapter)
+        result = budget(args, pack, meta, {}, [card], 32000, None, adapter, defaults)
         self.assertEqual(result['kv'], 'fp16')
         for flag in ('--kv', '--exp', '--adapt-swaps', '--prefill', '--short-read'):
             self.assertNotIn(flag, result['flags'])
         first = card['load_mib']
         args.max_context += 4096
-        budget(args, pack, meta, {}, [card], 32000, None, adapter)
+        budget(args, pack, meta, {}, [card], 32000, None, adapter, defaults)
         # The ring stays 512 positions. Only one layer grows: 4096 * 4 heads * 256 * 4 bytes.
         self.assertEqual(card['load_mib'] - first, 16)
+        args.spec = None
+        auto = budget(args, dict(pack, drafter='assistant'), meta, {}, [card], 32000, None, adapter,
+                      dict(defaults, spec=5))
+        self.assertEqual((auto['spec'], auto['drafter']), (5, 'assistant'))
+        self.assertNotIn('--spec', auto['flags'])
         args.kv_resident = 512
         with self.assertRaisesRegex(Problem, 'kv-resident'):
-            budget(args, pack, meta, {}, [card], 32000, None, adapter)
+            budget(args, pack, meta, {}, [card], 32000, None, adapter, defaults)
+
+    def test_v8_expert_layout_validation_and_multipart_grouping(self):
+        import json
+        from serve.local import catalog
+        from tools.model_file import ModelFile, ModelWriter, MultiPartModelWriter
+        with tempfile.TemporaryDirectory() as d:
+            td = Path(d)
+            # Multi-part grouping in catalog.variants()
+            p1, p2 = td / 'BigModel-01.basalt', td / 'BigModel-02.basalt'
+            mw = MultiPartModelWriter(str(p1), max_part_bytes=(64 << 10) + (2 << 20))
+            mw.add_bytes('meta', b'{"gguf_kv":{},"tensors":{}}')
+            mw.add_bytes('experts', b'x' * (3 << 20))
+            mw.close()
+            self.assertEqual([p.name for p in catalog.variants(td)], ['BigModel-01.basalt'])
+            mf = ModelFile(str(p1))
+            self.assertEqual((mf.version, mf.part_count), (3, 2))
+            self.assertEqual(mf.read('experts'), b'x' * (3 << 20))
+
+            # v8 per-expert layout accepted, malformed rejected
+            v8 = (
+                '# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 2, total 300)\n'
+                '0 14 8 0 200 14\n'
+                'e 0 1 12 7 12 100\n'
+                'e 0 0 14 8 14 200\n'
+            ).encode()
+            vp = td / 'v8.basalt'
+            w = ModelWriter(str(vp))
+            w.add_bytes('meta', json.dumps({
+                'gguf_kv': {}, 'tensors': {'w': {'type': 'F32', 'offset': 0, 'bytes': 16, 'shape': [4]}}
+            }).encode())
+            w.add_bytes('gguf', bytes(16))
+            w.add_bytes('experts', bytes(300))
+            w.add_bytes('experts.layout', v8)
+            w.close()
+            mv = ModelFile(str(vp))
+            meta = json.loads(mv.read('meta'))
+            pack = {'layers': 1, 'experts': 2}
+            sizes = {k: v[1] for k, v in mv.sections.items()}
+            _, quants, largest = basalt._layout(mv, meta, pack, sizes)
+            self.assertEqual((quants, largest), ([7, 8, 12, 14], 300))
+
+            # Missing expert line rejected
+            bad_p = td / 'v8_bad.basalt'
+            w = ModelWriter(str(bad_p))
+            w.add_bytes('meta', mv.read('meta'))
+            w.add_bytes('gguf', bytes(16))
+            w.add_bytes('experts', bytes(300))
+            w.add_bytes('experts.layout', (
+                '# experts v8: x (n_expert 2, total 300)\n'
+                '0 14 8 0 200 14\n'
+                'e 0 0 14 8 14 200\n'
+            ).encode())
+            w.close()
+            with self.assertRaisesRegex(ValueError, 'missing per-expert'):
+                basalt._layout(ModelFile(str(bad_p)), meta, pack, sizes)
+
+    def test_explicit_spec_keeps_queue_cost_decoupled_from_draft_auto(self):
+        from serve.models.admission import _optimized
+        result = Namespace(kv_resident=4096, drafter='dflash2', spec=8)
+        base_args = dict(short_read=None, adapt_swaps=None, no_branch_cache=False,
+                         reproducible=False, scenario='agent', gpu_mode=None,
+                         pool_workers=7, inspect=False, dm_a3b=False, q8_index=False,
+                         max_running=1, vram_value=False, ampere_top8=False)
+        flags_fixed = _optimized(Namespace(spec=8, queue_cost=None, **base_args), result, profile=True, modern=True)
+        exp_fixed = flags_fixed[flags_fixed.index('--exp') + 1].split(',')
+        self.assertNotIn('draft_auto=1', exp_fixed)
+        self.assertIn('queue_cost=1', exp_fixed)
+        self.assertIn('swap_auto=1', exp_fixed)
+
+        flags_no_qc = _optimized(Namespace(spec=8, queue_cost=False, **base_args), result, profile=True, modern=True)
+        exp_no_qc = flags_no_qc[flags_no_qc.index('--exp') + 1].split(',')
+        self.assertNotIn('queue_cost=1', exp_no_qc)
+        self.assertNotIn('draft_auto=1', exp_no_qc)
+        self.assertIn('swap_auto=1', exp_no_qc)

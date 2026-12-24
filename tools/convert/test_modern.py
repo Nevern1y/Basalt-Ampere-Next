@@ -45,6 +45,7 @@ class ModernPackTest(unittest.TestCase):
         return ModelFile(str(self.path)), meta
 
     def test_exact_head_logits_draft_and_expert_payloads(self):
+        from tools.check_conversion import verify as check_conv
         for quant in (40, 46):
             source, meta = self.pack(quant)
             plan = inspect_pack(source, meta, self.cache)
@@ -53,11 +54,19 @@ class ModernPackTest(unittest.TestCase):
             self.assertEqual(inspect_pack(source, meta, self.cache)['cache_bytes'], 0)
             self.assertEqual(prepare(self.path, self.cache), path)
             image = ModelFile(str(path))
+            self.assertEqual(image.version, 3)
+            self.assertTrue(image.is_manifest)
+            # Zero-copy: unchanged experts and gguf stay in source pack (part 2).
+            self.assertEqual(Path(image.section_location('experts')[0]).resolve(), self.path.resolve())
+            self.assertEqual(Path(image.section_location('gguf')[0]).resolve(), self.path.resolve())
             self.assertTrue(all(image.verify(k) for k in image.names()))
             self.assertEqual(source.read('experts'), image.read('experts'))
             self.assertTrue(source.verify('head_i8'))
+            report = check_conv(self.path, path, full=True)
+            self.assertEqual(report['runtime_version'], 3)
             output = json.loads(image.read('meta'))['tensors']['output.weight']
-            data = image.read('gguf')[output['offset']:]
+            self.assertEqual(output['section'], 'gguf_ampere')
+            data = image.read('gguf_ampere')[output['offset']:]
             x = np.linspace(-1, 1, 128)
             ref = (self.codes.astype(float) @ x) * self.scales
             logits = np.zeros(2)

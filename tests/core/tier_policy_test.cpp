@@ -1,6 +1,7 @@
 // tests/core/tier_policy_test.cpp - the tier admission and placement rules on synthetic id streams.
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/models/qwen4exp/decode/expert_balance.hpp"
+#include "basalt/models/qwen4exp/serve/runtime_policy.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -658,6 +659,9 @@ int main() {
         CHECK(!layer.bucket(2).stable() && !layer.prediction(2, 2).stable());
         CHECK(b::choose(rows, mapped, 1, 1, 100, 90, 0, selected, 0, 0, .08).transfers == 0);
         CHECK(b::choose(rows, mapped, 1, 1, 100, 90, 0, selected, 25, 0, .08).transfers == 1);
+        // Overlapped staging: resident hit work (gpu_start_us=90) hides copy_us=80, leaving only launch+row cost.
+        const auto ov = b::choose(rows, mapped, 1, 1, 100, 80, 90, selected);
+        CHECK(ov.transfers == 1 && ov.gpu == 96.0);
         CHECK(b::value(5, 0, 1) > b::value(6, 5, 1));
         CHECK(b::value(4, 0, 1.5f) > b::value(6, 0, 0.75f));
     }
@@ -722,6 +726,68 @@ int main() {
         // Busy-guard: never evict a busy item, and return -1 if every resident item is busy
         const int64_t none_vic = s3.pick_victim_and_admit(cls, 650, [](size_t) { return true; });
         CHECK(none_vic == -1);
+    }
+
+    {
+        // Hardware-adaptive staging block scaling for small laptop GPUs through high-SM cards
+        using basalt::core::balance::default_stage_blocks;
+        CHECK(default_stage_blocks(0) == 8);
+        CHECK(default_stage_blocks(-1) == 8);
+        CHECK(default_stage_blocks(12) == 4);
+        CHECK(default_stage_blocks(28) == 7);
+        CHECK(default_stage_blocks(30) == 7);
+        CHECK(default_stage_blocks(46) == 11);
+        CHECK(default_stage_blocks(68) == 16);
+        CHECK(default_stage_blocks(128) == 16);
+
+        // Pure RuntimePolicy resolution and summary formatting (no env var mutation)
+        using basalt::models::qwen4exp::serve::RuntimePolicy;
+        using basalt::models::qwen4exp::serve::RuntimePolicyInput;
+        RuntimePolicyInput in;
+        in.local = true;
+        in.xq_across = true;
+        in.batch_adapt = true;
+        in.df_on = true;
+        in.complement_ready = true;
+        in.batch = 1;
+        in.sm_count = 30;
+        const auto all_on = RuntimePolicy::resolve(in, [](const char*, double def) { return def > 0 ? def : 1.0; });
+        CHECK(all_on.pool_auto && all_on.completion_planner && all_on.queue_shadow && all_on.swap_auto && all_on.vram_value);
+        CHECK(all_on.host_stage_overlap && all_on.host_stage_blocks == 1);  // flag_fn returned 1.0 override
+        const auto auto_blocks = RuntimePolicy::resolve(in, [](const char* k, double def) {
+            return std::string(k) == "host_stage_blocks" ? 0.0 : (def > 0 ? def : 1.0);
+        });
+        CHECK(auto_blocks.host_stage_blocks == 7);
+        in.sm_count = 68;
+        const auto big_gpu = RuntimePolicy::resolve(in, [](const char* k, double def) {
+            return std::string(k) == "host_stage_blocks" ? 0.0 : (def > 0 ? def : 1.0);
+        });
+        CHECK(big_gpu.host_stage_blocks == 16);
+        in.reproducible = true;
+        const auto repro = RuntimePolicy::resolve(in, [](const char*, double def) { return def > 0 ? def : 1.0; });
+        CHECK(!repro.pool_auto && !repro.completion_planner && !repro.swap_auto && !repro.vram_value);
+        const std::string sum = big_gpu.summary();
+        CHECK(sum.find("sm=68") != std::string::npos && sum.find("stage_overlap=1(16blk)") != std::string::npos);
+
+        // LayerCost separates RAM compute from SSD I/O so disk stalls do not inflate RAM CPU estimates
+        using basalt::core::balance::LayerCost;
+        using basalt::core::balance::choose;
+        LayerCost lc;
+        lc.select_pool(7);
+        lc.observe(4, 2, 2, 100.0, 0, 100.0, /*disk_jobs=*/0);
+        lc.observe(4, 2, 2, 100.0, 0, 100.0, /*disk_jobs=*/0);
+        const double ram_before = lc.bucket(4).us;
+        for (int i = 0; i < 4; ++i)
+            lc.observe(4, 2, 2, 400.0, 0, 100.0, /*disk_jobs=*/1);
+        CHECK(lc.bucket(4).us == ram_before);
+        CHECK(lc.disk.stable() && lc.disk.us > 200.0);
+        const int rows2[2] = {2, 2};
+        const uint8_t mapped2[2] = {1, 1};
+        uint8_t sel2[2] = {};
+        const auto f_no_disk = choose(rows2, mapped2, 2, 2, 50.0, 80.0, 20.0, sel2, 0.0, -1, 0.0, 0.0);
+        const auto f_with_disk = choose(rows2, mapped2, 2, 2, 50.0, 80.0, 20.0, sel2, 0.0, -1, 0.0, 250.0);
+        CHECK(f_no_disk.transfers == 1 && f_with_disk.transfers == 2 && f_with_disk.cpu == 250.0);
+        CHECK(f_with_disk.finish() > f_no_disk.finish() && f_with_disk.gpu < f_with_disk.cpu);
     }
 
     if (g_fail) return 1;

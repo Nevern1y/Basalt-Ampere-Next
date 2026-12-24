@@ -284,7 +284,7 @@ def scenario_flags(name: str, physical_mib: int, available_mib: int) -> dict[str
         return {"prompt-cache": 0, "checkpoint-pool-mib": 0, "conversation-cache-mib": 0,
                 "conversation-cache-slots": 0, "conversation-cache-disk-mib": 0}
     if name == "low-ram":
-        return {"prompt-cache": 2, "checkpoint-pool-mib": 256, "prompt-cache-root": 2048,
+        return {"prompt-cache": 2, "checkpoint-pool-mib": 384, "prompt-cache-root": 2048,
                 "conversation-cache-mib": 0, "conversation-cache-slots": 0}
     agent = name == "agent"
     # Preserve the core's own RAM floor. Keep room for the incoming image while

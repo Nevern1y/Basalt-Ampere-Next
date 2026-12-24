@@ -2,6 +2,7 @@
 // and aligner output are fp32; the inputs of the products are bf16. Attention runs one head at a time as two products
 // around a row softmax. The graph follows llama.cpp's mtmd deepseek4v encoder (MIT).
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
 #include <cublas_v2.h>
@@ -151,8 +152,7 @@ __global__ void k_assemble(const float* aligned, const float* start, const float
 // there instead of refusing. The free memory is asked first, which gives the same refusal Linux's allocator already
 // produces. A query that fails leaves the decision to the allocator: never refuse what could not be measured.
 static bool room_for(size_t bytes) {
-    size_t free_b = 0, total_b = 0;
-    return cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b >= bytes;
+    return basalt::core::gpu_room_for(bytes);
 }
 
 }  // namespace

@@ -252,6 +252,31 @@ class Tail(unittest.TestCase):
             self.wait_for(b, 1)
             self.assertEqual([x["msg"] for x in b.since(0)[0]], ["basalt: system: Linux"])
 
+    def test_tail_file_stops_when_event_set(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "stop.log"
+            log.write_text("", encoding="utf-8")
+            b = LogBuffer()
+            stop = threading.Event()
+            t = threading.Thread(target=tail_file, args=(b, str(log), "eng", 0.5),
+                                 kwargs={"stop": stop}, daemon=True)
+            t.start()
+            stop.set()
+            t.join(timeout=1.0)
+            self.assertFalse(t.is_alive())
+
+    def test_telemetry_stop_joins_thread(self):
+        from serve.util.telemetry import Telemetry
+
+        class FakeGpu:
+            def ok(self):
+                return False
+
+        tel = Telemetry(gpu_indices=[0], gpu_factory=lambda _i: FakeGpu())
+        self.assertTrue(tel._thread.is_alive())
+        tel.stop(timeout=2.0)
+        self.assertFalse(tel._thread.is_alive())
+
 
 class Tty(io.StringIO):
     def isatty(self):

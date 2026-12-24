@@ -189,35 +189,43 @@ void QfnEngine::rank_swaps(std::vector<Swap>& swaps, bool across) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const bool ssd_gate = srcp == &src && src.complement_ready() && src.ssd_market_active();
     if (across) {
-        if (drive.d.repeats.empty() && layer_miss_ewma.size() == (size_t) g.n_layers && drive.d.layer_misses.size() == (size_t) g.n_layers) {
-            double sum = 0.0;
+        // A promoted expert saves service time on the incoming layer; an eviction costs
+        // service time on the outgoing layer. Price both from the measured LayerCost
+        // pressure when populated, falling back to miss-rate EWMA before warm-up or
+        // when completion timing is disabled.
+        const auto& repeats = drive.d.repeats;
+        if (layer_miss_ewma.size() == (size_t) g.n_layers && drive.d.layer_misses.size() == (size_t) g.n_layers) {
             for (int64_t l = 0; l < g.n_layers; ++l) {
                 const size_t li = (size_t) l;
                 const uint64_t cur = drive.d.layer_misses[li];
                 const uint64_t delta = cur >= prev_layer_misses[li] ? cur - prev_layer_misses[li] : 0;
                 prev_layer_misses[li] = cur;
                 layer_miss_ewma[li] = 0.8f * layer_miss_ewma[li] + 0.2f * (float) delta;
-                sum += (double) layer_miss_ewma[li];
             }
+        }
+        bool used_pressure = false;
+        if (drive.d.costs.size() == (size_t) g.n_layers && layer_rho.size() == (size_t) g.n_layers) {
+            double total = 0.0;
+            int count = 0;
+            for (const auto& c : drive.d.costs)
+                if (c.pressure.samples >= 3) { total += c.pressure.us; ++count; }
+            if (count > 0 && total > 0.0 && (!repeats.empty() || count * 2 >= (int) g.n_layers)) {
+                for (size_t l = 0; l < layer_rho.size(); ++l) {
+                    const auto& p = drive.d.costs[l].pressure;
+                    layer_rho[l] = p.samples < 3 ? 1.0f : (float) std::clamp(p.us * count / total, 0.75, 1.50);
+                }
+                used_pressure = true;
+            }
+        }
+        if (!used_pressure && layer_miss_ewma.size() == (size_t) g.n_layers && layer_rho.size() == (size_t) g.n_layers) {
+            double sum = 0.0;
+            for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) layer_miss_ewma[(size_t) l];
             const double mean = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
             if (mean > 0.0) {
                 for (int64_t l = 0; l < g.n_layers; ++l) {
                     const double ratio = (double) layer_miss_ewma[(size_t) l] / mean;
                     layer_rho[(size_t) l] = (float) std::clamp(ratio, 0.75, 1.50);
                 }
-            }
-        }
-        // A promoted expert saves service time on the incoming layer; an eviction costs
-        // service time on the outgoing layer. Price both before choosing the pair.
-        const auto& repeats = drive.d.repeats;
-        if (!repeats.empty()) {
-            double total = 0;
-            int count = 0;
-            for (const auto& c : drive.d.costs)
-                if (c.pressure.samples >= 3) { total += c.pressure.us; ++count; }
-            for (size_t l = 0; l < layer_rho.size(); ++l) {
-                const auto& p = drive.d.costs[l].pressure;
-                layer_rho[l] = p.samples < 3 ? 1.0f : (float) std::clamp(p.us * count / total, 0.75, 1.50);
             }
         }
         // Group layers by exact blob_bytes size class so heterogeneous FITQ layers trade slots safely across
@@ -279,13 +287,15 @@ void QfnEngine::rank_swaps(std::vector<Swap>& swaps, bool across) {
         const float* u = drive.d.usage.data() + l * g.n_expert;
         const int32_t* r = host_res.data() + l * g.n_expert;
         float margin = promote_margin;
-        if (promote_load > 0.0f && peer.valid()) {
-            float all = 0.0f, on = 0.0f;
-            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                all += u[e];
-                if (r[e] < 0 && peer.has(l, e)) on += u[e];
+        if constexpr (promote_load > 0.0f) {
+            if (peer.valid()) {
+                float all = 0.0f, on = 0.0f;
+                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                    all += u[e];
+                    if (r[e] < 0 && peer.has(l, e)) on += u[e];
+                }
+                if (all > 0.0f && on * 10.0f > promote_load * all) margin = 0.0f;
             }
-            if (all > 0.0f && on * 10.0f > promote_load * all) margin = 0.0f;
         }
         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
             if (r[e] < 0) {
@@ -401,7 +411,7 @@ bool QfnEngine::adapt() {
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
         if (slot < 0 || b == nullptr ||
             cudaMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
-                            (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(s.layer),
+                            (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in),
                             cudaMemcpyHostToDevice, gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
             basalt::log::error("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
                          (int) s.layer, (int) slot, cudaGetErrorString(cudaGetLastError()));

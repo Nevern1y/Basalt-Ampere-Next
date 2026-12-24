@@ -217,7 +217,7 @@ void QfnEngine::measure_link(int rows) {
     if (bytes < 24e6 || ns <= 0.0) return;   // a few blobs: the copy's launch is most of its time
     double rate = bytes / ns;           // bytes a ns = GB/s
     if (drive.d.completion && main_link_gbps > 0)
-        rate = std::clamp(rate, 0.4 * main_link_gbps, 1.1 * main_link_gbps);
+        rate = std::clamp(rate, 0.4 * main_link_gbps, 1.5 * main_link_gbps);
     link_gbps_ = link_n_ == 0 ? rate : link_gbps_ + 0.05 * (rate - link_gbps_);
     ++link_n_;
     drive.d.bus_gbps = link_gbps_;

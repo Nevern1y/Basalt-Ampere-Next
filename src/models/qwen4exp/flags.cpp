@@ -47,12 +47,13 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         const std::string v = args.next("--prefill");
         o.prefill_given = true;
         o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
-        // auto:N (N = 16384, 32768, or 65536) lets auto take chunks above 8192
+        // auto:N (512..65536) caps auto chunks; bare auto lets auto fit up to 65536
         const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5) : 8192;
         o.prefill_auto_fit = v == "auto";
         o.prefill_auto_max = o.prefill_auto_fit || want_max >= 65536 ? 65536
                              : want_max >= 32768                     ? 32768
                              : want_max >= 16384                     ? 16384
+                             : want_max >= 512 && want_max < 8192    ? (want_max / 256 * 256)
                                                                      : 8192;
         o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
     }
@@ -175,6 +176,16 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 }
 
 std::optional<int> finish_flags(Options& o) {
+    if (o.kv.empty()) o.kv = "fp16";
+    if (o.kv == "q4") o.kv = "q4_0";
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
+        basalt::log::error("basalt", "--kv must be fp16, int8, q4_0, nvfp4, k8v4 or k8v5");
+        return 2;
+    }
+    if (o.spec_given && (o.spec < 0 || o.spec > 8)) {
+        basalt::log::error("basalt", "--spec %d: 0 (off) to 8", o.spec);
+        return 2;
+    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;

@@ -29,7 +29,8 @@
           <div class="grid"><label>Backend<select name="backend"></select></label><label>API alias<input name="alias" placeholder="Model name"></label></div>
           <div class="grid"><label>Device order<input name="gpu" placeholder="Auto · 0,1 · all · cpu"></label><label>Native GPU mode<select name="gpu_mode"><option value="">Default</option><option>peer</option><option>split</option></select></label></div>
           <div class="grid"><label>GPU shares<input name="gpu_share" placeholder="Auto · 3,1"></label><label>Context<input name="max_context" type="number" min="0" max="2147483647" placeholder="Auto"></label></div>
-          <label>Scenario<select name="scenario"></select></label>
+          <div class="grid"><label>Running slots<input name="max_running" type="number" min="1" max="64" placeholder="Auto"></label><label>Draft window<input name="spec" type="number" min="0" max="2147483647" placeholder="Auto · 0 to disable"></label></div>
+          <div class="grid"><label>Scenario<select name="scenario"></select></label><label>Vision<select name="vision"><option>auto</option><option>on</option><option>off</option></select></label></div>
           <div class="actions"><button class="primary" id="plan">Check model</button><button type="button" id="switch" disabled>Register</button></div>
         </form>
       </section>
@@ -54,6 +55,7 @@
       <section id="try" hidden>
         <h2>Try the registered model</h2>
         <p id="endpoint"></p>
+        <p id="loadedFacts" hidden></p>
         <form id="generate"><label>Prompt<textarea name="prompt" rows="3" required></textarea></label>
           <div class="actions"><button class="primary" id="send">Generate</button><button type="button" id="stop" hidden>Stop</button></div>
         </form>

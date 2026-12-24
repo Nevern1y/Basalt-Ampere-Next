@@ -130,7 +130,7 @@ public:
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream);
 
     static constexpr size_t kRunHeadBytes = 2 * sizeof(int64_t);
-    size_t running_bytes() const;
+    size_t running_bytes(int64_t pos) const;
     void running_state(int64_t pos, bool save, core::RunningState& st) const;
     bool running_restored(int64_t pos, const uint8_t* head);
     bool save_cells(int64_t positions, void* stream) const;

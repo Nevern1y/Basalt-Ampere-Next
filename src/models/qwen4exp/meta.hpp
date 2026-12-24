@@ -170,6 +170,10 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     d.n_expert_used = geometry.dense() ? 0 : geometry.n_expert_used;
     d.n_ff_exp = geometry.n_ff;
     d.n_vocab = 248320;
+    if (const TensorInfo* emb = g.find("token_embd.weight"); emb && emb->shape.size() == 2 && emb->shape[1] > 0)
+        d.n_vocab = (int64_t) emb->shape[1];
+    else if (const MetaValue* tok = g.get("tokenizer.ggml.tokens"); tok && tok->count > 0)
+        d.n_vocab = (int64_t) tok->count;
     return d;
 }
 

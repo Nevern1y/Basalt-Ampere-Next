@@ -31,6 +31,7 @@ def runtime_files():
                  'assets/ampere-next.png', 'README.md', 'docs/models/models.json',
                  'tools/model_file.py', 'tools/gguf_reader.py', 'tools/tokenizer.py', 'tools/convert/modern.py',
                  'tools/migrations/config_v1_to_v2.py', 'tools/check_local.py', 'tools/check_native.py', 'tools/paired_native.py',
+                 'tools/paired_gguf.py', 'tools/field_metrics.py',
                  'tools/check_conversion.py', 'tools/gpu_identity.py', 'tools/greedy_identity.py', 'requirements-windows.txt'):
         yield ROOT / name
     for glob in ('docs/*.md', 'docs/*/*.md', 'serve/*.py', 'serve/chat_template.jinja',
@@ -41,6 +42,20 @@ def runtime_files():
         yield from ROOT.glob(glob)
     for module in ('api', 'engine', 'local', 'models', 'util'):
         yield from (ROOT / 'serve' / module).glob('*.py')
+
+
+def _check_inventory(caps, metadata):
+    shapes = {shape['model']: (model, shape) for model in caps['models'] for shape in model['shapes']}
+    if set(shapes) != {entry['id'] for entry in metadata} or len(metadata) != len(shapes):
+        raise ValueError('Published model IDs differ from the native inventory')
+    for entry in metadata:
+        model, shape = shapes[entry['id']]
+        if not model['registered']:
+            continue
+        if (entry['maxGpus'] > max(1, *model['max_cards'].values())
+                or ('image' in entry['input'] and not model['vision'])
+                or (entry['type'] == 'moe') != (shape['experts'] != 0)):
+            raise ValueError(f"Published capabilities exceed the adapter for {entry['id']}")
 
 
 def compiler(build, lang):
@@ -77,6 +92,7 @@ def stage(args, dest, version):
         shutil.copyfile(toolkit / 'EULA.txt', dest / 'CUDA-EULA.txt')
     binary = dest / 'bin' / ('basalt' + EXT)
     caps = json.loads(subprocess.check_output([binary, '--capabilities']))
+    _check_inventory(caps, json.loads((dest / 'docs/models/models.json').read_text(encoding='utf-8'))['models'])
     expected = (build / 'generated/builtin_models.inc').read_text()
     ids = re.findall(r'BASALT_BUILT_MODEL\((\w+)\)', expected)
     if not ids or sorted(ids) != sorted(m['arch'] for m in caps['models'] if m['registered'] and m['compiled']):

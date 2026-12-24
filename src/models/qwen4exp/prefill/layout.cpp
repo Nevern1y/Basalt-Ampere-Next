@@ -376,7 +376,12 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.grp_d = o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
         // (written at every run's start, not here: when serving, these are live expert-cache slots until a request
         // lends them - a write now would corrupt a resident expert)
-        if (!m.mmq_ctx && mp.gu_max > 0) m.mmq_ctx = std::make_unique<mmq::Context>();
+        if (!m.mmq_ctx && mp.gu_max > 0) {
+            m.mmq_ctx = std::make_unique<mmq::Context>();
+            std::string rerr;
+            if (!m.mmq_ctx->reserve(&rerr) && !rerr.empty())
+                basalt::log::warn("basalt prefill", "%s", rerr.c_str());
+        }
     }
     m.ring = ring_slots(T);
     for (int i = 0; i < m.ring; ++i) {

@@ -428,7 +428,10 @@ class ParallelService(unittest.TestCase):
     def test_engine_reports_fewer_slots(self):
         self.start(4, fit=2)
         self.assertEqual(self.engine.batch, 2)
-        self.assertEqual(self.get("/v1/status")["concurrency"]["serving"], 2)
+        status = self.get("/v1/status")
+        self.assertEqual(status["concurrency"]["requested"], 4)
+        self.assertEqual(status["concurrency"]["serving"], 2)
+        self.assertEqual(status["actual"]["slots"], 2)
 
     def test_engine_turns_batching_off(self):
         self.start(4, fit=0)

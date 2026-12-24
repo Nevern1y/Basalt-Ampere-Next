@@ -37,25 +37,33 @@ namespace basalt::core {
 
 constexpr char kModelMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'M', 'F'};
 constexpr uint32_t kModelVersion = 2;
+constexpr uint32_t kModelVersionV3 = 3;
+constexpr uint32_t kV3FlagPartsManifest = 1u << 0;
 constexpr uint64_t kSectionAlign = 2ull << 20;
 constexpr uint64_t kHeaderBytes = 64ull << 10;
 constexpr uint64_t kTensorAlign = 4096;
 
 struct FileHeader {
     char magic[8];           ///< kModelMagic
-    uint32_t version;        ///< kModelVersion
+    uint32_t version;        ///< 2 (single-file) or 3 (composite / multi-part)
     uint32_t n_sections;
-    uint64_t file_bytes;     ///< the whole file, for a truncation check
-    uint8_t reserved[40];
+    uint64_t file_bytes;     ///< THIS file's byte size, for a truncation check
+    uint32_t part_index;     ///< v2: 0; v3: 1-based part number (1 = master, 2..N = continuation)
+    uint32_t part_count;     ///< v2: 0; v3: total parts (>= 1)
+    uint8_t pack_id[16];     ///< v2: 0; v3: 128-bit pack identity shared across sibling parts
+    uint32_t flags;          ///< v2: 0; v3: bit 0 = has local `parts` manifest section
+    uint8_t reserved[12];    ///< must be zero
 };
 static_assert(sizeof(FileHeader) == 64);
 
 struct SectionEntry {
     char name[64];           ///< NUL-padded
-    uint64_t offset;         ///< from the start of the file, a multiple of kSectionAlign
+    uint64_t offset;         ///< byte offset in its backing file, a multiple of kSectionAlign
     uint64_t bytes;
     uint8_t sha256[32];
-    uint8_t reserved[16];
+    uint32_t part_index;     ///< v2: 0; v3: 0 or 1 = local (this file), >= 2 = external part number
+    uint32_t flags;          ///< must be zero
+    uint8_t reserved[8];     ///< must be zero
 };
 static_assert(sizeof(SectionEntry) == 128);
 

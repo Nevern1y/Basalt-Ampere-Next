@@ -1,4 +1,5 @@
 """Admission policies for the native loaders. Model recognition and validation belong to the binary."""
+import os
 from math import ceil
 
 from serve.local import Problem
@@ -18,7 +19,7 @@ def protocol(meta, files):
         raise ValueError('tokenizer preprocessor disagrees with the pack metadata')
     source = files.get('chat_template.jinja', b'').decode()
     dialect = dialect_for(kv['general.architecture'], source, chat_protocol(kv))
-    chat = bool(source.strip()) or dialect.name in ('deepseek41', 'ernie55', 'qwen4')
+    chat = bool(source.strip()) or dialect.has_builtin_template
     features = ['completion']
     if chat:
         try:
@@ -33,8 +34,9 @@ def protocol(meta, files):
     return dialect.name, pre, features
 
 
-def _optimized(args, result, profile, modern):
-    flags = ['--kv', 'int8', '--kv-resident', str(result.kv_resident), '--prefill', 'auto']
+def _optimized(args, result, profile, modern, win_small_wddm: bool = False):
+    prefill = 'auto:2048' if (win_small_wddm and args.scenario in ('interactive', 'low-ram')) else 'auto'
+    flags = ['--kv', 'int8', '--kv-resident', str(result.kv_resident), '--prefill', prefill]
     if result.drafter:
         flags += ['--drafter', result.drafter]
         if modern and result.drafter == 'dflash2':
@@ -65,7 +67,7 @@ def _optimized(args, result, profile, modern):
             exp.append('own_prefill=1')
     balance = (local and not args.reproducible and interactive and profile and not args.dm_a3b
                and not args.q8_index and (args.max_running or 1) == 1 and args.adapt_swaps != 0
-               and (result.spec < 2 or (result.drafter == 'dflash2' and args.spec is None)))
+               and (result.spec < 2 or result.drafter == 'dflash2'))
     if args.queue_cost or (args.queue_cost is None and balance):
         exp.append('queue_cost=1')
     for key in ('vram_value', 'q8_index', 'dm_a3b', 'ampere_top8'):
@@ -167,11 +169,11 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
     if dense_stack:
         weights += experts
         tier = 0
-    host = (4096 + (0 if args.scenario == 'benchmark' else 256 if args.scenario == 'low-ram' else 512)) * MIB + embed
+    host = (4096 + (0 if args.scenario == 'benchmark' else 384 if args.scenario == 'low-ram' else 512)) * MIB + embed
     if not dense_stack and not spill_to_ram:
         host += min(4096 * MIB, experts)
     if vision:
-        host += sizes['vision/mmproj']
+        host += sizes.get('vision/mmproj', 0)
     draft = sum(v for k, v in sizes.items() if k.startswith(('mtp/', 'dspark', 'dfly'))) if spec >= 2 else 0
     fixed = (reserve + 1024 + 16 * slots) * MIB + tier
     split = args.gpu_mode == 'split'
@@ -210,7 +212,7 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
     return context, reserve, costs, ram, flags
 
 
-def budget(args, pack, meta, sizes, cards, available, modern, adapter):
+def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults):
     arch, layers, experts = pack['arch'], pack['layers'], pack['experts']
     prefix = pack['prefix'] + '.'
     g = {k[len(prefix):]: v for k, v in meta['gguf_kv'].items() if k.startswith(prefix)}
@@ -226,7 +228,7 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter):
         raise Problem('unsupported_feature', 'Invalid speculation window')
     if (args.max_running or 1) > adapter['max_slots']:
         raise Problem('unsupported_feature', f"This adapter accepts at most {adapter['max_slots']} running slots")
-    vision = bool(sizes.get('vision/mmproj')) and args.vision != 'off' and adapter['vision']
+    vision = args.vision != 'off' and pack.get('vision', bool(sizes.get('vision/mmproj')) and adapter['vision'])
     if args.vision == 'on' and not vision:
         raise Problem('unsupported_feature', 'Dynamic vision requires an image adapter and a projector')
     free = tuple(min(c['free_mib'], c['capacity_mib']) for c in cards)
@@ -245,10 +247,11 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter):
             raise Problem('unsupported_feature', 'This expert layout requires a single GPU')
         result = ampere.plan(meta, sizes, cards[0]['capacity_mib'], free[0], available, scenario=args.scenario,
                              context=args.max_context, kv_resident=args.kv_resident, spec=args.spec,
-                             reserve_mib=args.vram_reserve_mib, vision=args.vision, q8_index=args.q8_index,
+                             reserve_mib=args.vram_reserve_mib, vision='on' if vision else 'off', q8_index=args.q8_index,
                              slots=args.max_running or 1, mode=args.gpu_mode or '', fractions=fractions, device_free=free,
                              modern=modern)
-        flags = _optimized(args, result, profile, modern)
+        flags = _optimized(args, result, profile, modern,
+                           win_small_wddm=(os.name == 'nt' and cards[0]['capacity_mib'] <= 12800))
         if args.max_running:
             flags += ['--max-running', str(args.max_running)]
         context, reserve, costs, ram = result.context, result.reserve_mib, result.device_mib, result.host_mib
@@ -257,12 +260,17 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter):
         if (args.short_read is not None or args.adapt_swaps is not None or args.queue_cost or args.vram_value
                 or args.dm_a3b or args.q8_index or args.ampere_top8 or args.no_branch_cache):
             raise Problem('unsupported_feature', 'This adapter has no local expert scheduler, verify reads or branch cache controls')
-        spec = args.spec or 0
+        spec = defaults['spec'] if args.spec is None else args.spec
         context, reserve, costs, ram, flags = _generic(args, arch, g, layers, sizes, meta['tensors'], free,
                                                       fractions, available, vision, spec, adapter)
-        kv = adapter['kv'][0] if adapter['kv'] else 'adapter'
-        drafter = 'adapter' if spec >= 2 else ''
-    flags += ['--max-context', str(context), '--spec', str(spec), '--vram-reserve-mib', str(reserve)]
+        kv = defaults['kv'] or 'adapter'
+        drafter = (defaults.get('drafter') or pack.get('drafter') or 'adapter') if spec >= 2 else ''
+    flags += ['--max-context', str(context)]
+    if args.spec is not None or arch == 'qwen4exp':
+        flags += ['--spec', str(spec)]
+    flags += ['--vram-reserve-mib', str(reserve)]
+    if spec < 2:
+        spec = 0
     if args.pool_workers is not None:
         flags += ['--pool-workers', str(args.pool_workers)]
     if args.reproducible:
@@ -279,4 +287,15 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter):
         ranked -= g['first_k_dense_replace']
     return dict(context=context, context_limit=limit, host_mib=max(ram, (args.min_free_ram_gib or 0) * 1024),
                 profile=profile, profile_layers=ranked,
-                vision=vision, kv=kv, drafter=drafter, spec=spec, flags=flags)
+                vision=vision, kv=kv, drafter=drafter, spec=spec, flags=flags,
+                phases=dict(
+                    devices=[dict(index=c.get('index', i), reserve_mib=reserve, total_mib=cost)
+                             for i, (c, cost) in enumerate(zip(cards, costs))],
+                    host=dict(
+                        os_floor_mib=4096,
+                        checkpoint_pool_mib=0 if args.scenario == 'benchmark' else 384 if args.scenario == 'low-ram' else 512,
+                        embed_mib=(meta.get('tensors', {}).get('token_embd.weight', {}).get('bytes', 0) + (1 << 20) - 1) >> 20,
+                        vision_mib=(sizes.get('vision/mmproj', 0) + (1 << 20) - 1) >> 20 if vision else 0,
+                        total_mib=max(ram, (args.min_free_ram_gib or 0) * 1024),
+                    ),
+                ))

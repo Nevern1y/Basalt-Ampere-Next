@@ -171,7 +171,7 @@ bool QfnEngine::cache_regrow(std::string& e) {
         if (pick < 0) continue;
         const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
         if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
-                (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                (int64_t) basalt::kernels::cpu::expert_layout().blob_size(layer, pick % g.n_expert))) {
             e = "elastic KV: refilling the cache failed: " + ferr;
             return false;
         }

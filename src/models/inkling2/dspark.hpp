@@ -203,7 +203,7 @@ public:
     const int32_t* q_ids_dev() const { return q_ids_d_; }
     const float* q_p_dev() const { return q_p_d_; }
     /// Conversations: the sliding-window layers' rings and the Markov feature ring are running state, the full layers' cells go with the target's.
-    size_t running_bytes() const;
+    size_t running_bytes(int64_t pos) const;
     void running_state(int64_t pos, bool save, core::RunningState& st) const;
     bool running_restored(int64_t pos, const uint8_t* head);
     size_t cells_bytes(int64_t positions) const;

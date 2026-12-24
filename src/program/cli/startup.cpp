@@ -145,7 +145,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     }
     CommonOptions& o = *out;
     if (adapter != nullptr) {
-        if (o.gpu_plan) o.plan_spec = adapter->planned_spec(o);
+        o.plan_spec = adapter->planned_spec(o);
         pack.error = models::check_pack_flags(pack, o);
         if (!pack.error.empty()) {
             pack.code = "unsupported_feature";

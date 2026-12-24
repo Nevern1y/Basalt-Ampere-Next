@@ -102,6 +102,7 @@ int cache_size(Context& context) {
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = (size_t) basalt::core::gpu_spendable_room(free_b);
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
@@ -169,6 +170,7 @@ int cache_size(Context& context) {
             size_t fresh = 0;
             if (basalt::core::gpu_mem_info(&fresh, &total_b) != cudaSuccess)
                 return fatal_start_error("safe start: cannot measure available VRAM");
+            fresh = (size_t) basalt::core::gpu_spendable_room(fresh);
             const uint64_t fixed = *context.cuda0_fixed_bytes + slot_kv_cuda0 +
                 basalt::core::session_bytes(g, o.max_context, K, 0, -1) +
                 context.mrope_host->size() * sizeof(int32_t);
@@ -271,6 +273,7 @@ int cache_size(Context& context) {
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = (size_t) basalt::core::gpu_spendable_room(free_b);
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
@@ -289,13 +292,21 @@ int cache_size(Context& context) {
     if (o.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = (size_t) basalt::core::gpu_spendable_room(free_b);
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const uint64_t budget = (uint64_t) o.expert_cache * cache_slot_bytes;   // what the uniform sizing granted
-        const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        const uint64_t effective_reserve = (safe_start && commit_floor > 0)
+            ? (uint64_t) commit_floor
+            : ((uint64_t) o.vram_reserve_mib << 20);
+        const uint64_t align_slack = (auto_cache && safe_start)
+            ? (uint64_t) std::max<uint64_t>(64ull << 20, o.vram_elastic ? ((uint64_t) std::max<int64_t>(o.vram_segment_mib, 64) << 20) / 2 : 0)
+            : 0;
+        const size_t free_room = free_b > effective_reserve + align_slack ? free_b - (size_t) (effective_reserve + align_slack) : 0;
         std::vector<int64_t> blobs;
         blobs.reserve(profile.size());
         for (const auto& pr : profile) blobs.push_back((int64_t) lay.blob_bytes(pr.first));
-        const int64_t n_sized = basalt::core::blobs_within(blobs, std::min<uint64_t>(budget, (uint64_t) free_room));
+        const uint64_t budget_room = (auto_cache && safe_start && budget > align_slack) ? budget - align_slack : budget;
+        const int64_t n_sized = basalt::core::blobs_within(blobs, std::min<uint64_t>(budget_room, (uint64_t) free_room));
         // An exact count is never trimmed to the room: it is honoured, or the start stops. (A count above the
         // profile's size is clamped to it.)
         const int64_t asked = std::min<int64_t>(o.expert_cache, (int64_t) profile.size());

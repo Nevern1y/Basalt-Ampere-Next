@@ -119,6 +119,26 @@ class Derivation(Tmp):
         with self.assertRaises(ValueError):
             modelfile.model_config(modelfile.ModelSpec(str(self.dir / "junk")), str(self.engine_bin))
 
+    def test_v3_composite_sidecar_reads_external_tokenizer(self):
+        import hashlib
+        from model_file import HEADER_BYTES, V3_FLAG_PARTS_MANIFEST, VERSION_V3
+        src = Path(self.build())
+        smf = ModelFile(str(src))
+        with src.open("rb") as f:
+            head_sha = hashlib.sha256(f.read(HEADER_BYTES)).hexdigest()
+        sidecar = self.dir / "sidecar.basalt"
+        w = ModelWriter(str(sidecar), version=VERSION_V3, part_index=1, part_count=2, flags=V3_FLAG_PARTS_MANIFEST)
+        w.set_parts_manifest([{"part": 2, "path": src.name, "file_bytes": src.stat().st_size, "header_sha256": head_sha}])
+        for name, (off, size, digest) in smf.sections.items():
+            if name == "meta":
+                w.add_bytes("meta", smf.read("meta"))
+            else:
+                w.add_external_section(name, 2, off, size, digest)
+        w.close()
+        cfg = modelfile.model_config(modelfile.ModelSpec(str(sidecar)), str(self.engine_bin))
+        self.assertEqual(cfg["tokenizer"], TOKENIZER)
+        self.assertEqual(cfg["model_name"], "tiny-basalt")
+
 
 class Peer(Tmp):
     def test_no_gpu_flag_is_added(self):

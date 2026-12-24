@@ -1,3 +1,4 @@
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "context.hpp"
@@ -31,7 +32,8 @@ int resident_plan(Context& context) {
         auto no_share = []() {};
         int64_t no_pct = 90;
         int64_t max_chunk = 16384;
-        int64_t ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+        int64_t min_chunk = 8192;
+        int64_t ceiling = std::max<int64_t>(min_chunk, std::min<int64_t>(o.prefill_auto_max, o.max_context));
         bool no_adapt = false;
         basalt::core::FileCache no_file_cache;
         int64_t no_lend = -1;
@@ -44,6 +46,7 @@ int resident_plan(Context& context) {
         context.lend_pct_for_share = []() -> int64_t { return 90; };
         context.auto_lend_pct = &no_pct;
         context.kMaxAutoChunk = &max_chunk;
+        context.min_auto_chunk = &min_chunk;
         context.auto_ceiling = &ceiling;
         context.open_peer = no_peer;
         context.adapt_fast_on = &no_adapt;
@@ -98,14 +101,25 @@ int resident_plan(Context& context) {
     // fund, and again to the fewest-equal-chunks cap when a prompt is read; without the resident RAM mode there is no
     // complement to size it from, so it stays at 8192.
     const int64_t kMaxAutoChunk = basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
-    int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
-    if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
+    int64_t min_auto_chunk = 8192;
+    int64_t auto_ceiling = std::max<int64_t>(min_auto_chunk, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+    if (o.serve && o.prefill_auto && basalt::platform::kBoundHostRegistration) {
+        size_t fb = 0, tb = 0;
+        if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess && tb > 0 && tb <= (12800ull << 20)) {
+            const int64_t wddm_cap = o.prefill_auto_fit ? 4096 : std::min<int64_t>(4096, std::max<int64_t>(512, o.prefill_auto_max));
+            min_auto_chunk = std::min<int64_t>(min_auto_chunk, wddm_cap);
+            auto_ceiling = std::min<int64_t>(auto_ceiling, std::min<int64_t>(wddm_cap, o.max_context));
+            basalt::log::info("basalt generate", "WDDM <=12.5 GiB: capping auto prefill chunk ceiling at %lld tokens for desktop responsiveness",
+                              (long long) auto_ceiling);
+        }
+    }
+    if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = min_auto_chunk;
     if (o.serve && o.prefill_auto_fit && d_res && stages.empty() && !profile.empty()) {
         // Even a fully pinned complement cannot lend over 90%. Don't pin staging
         // for a 64K read on a card whose cache can only lend a few thousand rows.
         int64_t ceiling = auto_ceiling;
         if (serve_loans::plan_lend(ceiling, xcache, g, ss, true, auto_ceiling, 90) > 0)
-            auto_ceiling = std::max<int64_t>(8192, ceiling);
+            auto_ceiling = std::max<int64_t>(min_auto_chunk, ceiling);
     }
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
@@ -145,7 +159,7 @@ int resident_plan(Context& context) {
     basalt::core::FileCache file_cache;
     for (int64_t l = 0; l < g.n_layers; ++l)
         file_cache.layer_bytes = std::max<uint64_t>(file_cache.layer_bytes,
-                                                    (uint64_t) g.n_expert * basalt::kernels::cpu::expert_layout().blob_bytes(l));
+                                                    basalt::kernels::cpu::expert_layout().layer_total_bytes(l));
     // --serve: free places in the RAM copy take the evicted experts (no exchange buffers)
     const bool adapt_fast_on = o.serve && o.adapt_every > 0 && o.adapt_swaps > 0;
     // ---- the host buffers serving takes at its peak, before the RAM copy reads the free memory: RAM held for the prompt
@@ -303,6 +317,7 @@ int resident_plan(Context& context) {
     context.lend_pct_for_share = lend_pct_for_share;
     context.auto_lend_pct = &auto_lend_pct;
     context.kMaxAutoChunk = &kMaxAutoChunk;
+    context.min_auto_chunk = &min_auto_chunk;
     context.auto_ceiling = &auto_ceiling;
     context.open_peer = open_peer;
     context.adapt_fast_on = &adapt_fast_on;

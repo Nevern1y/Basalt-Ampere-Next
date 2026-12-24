@@ -2912,6 +2912,10 @@ class SharingTheGpu(unittest.TestCase):
         self.assertEqual(self.req("/unload", {}), (200, {"status": "unloaded"}))
         self.assertFalse(self.engine.alive())
         self.assertEqual(self.req("/health")[1]["loaded"], False)
+        unloaded_status = self.req("/v1/status")[1]
+        self.assertIsNone(unloaded_status["actual"])
+        self.assertIn("requested", unloaded_status)
+        self.assertIn("launch_plan", unloaded_status)
         self.assertEqual(self.req("/v1/models")[1]["data"][0]["status"]["value"], "unloaded")
         self.assertEqual(self.req("/unload", {}), (200, {"status": "not loaded"}))
         s, b = self.chat()
@@ -2919,6 +2923,9 @@ class SharingTheGpu(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["content"], "ok")
         self.assertEqual(self.engine.starts, 1)
         self.assertEqual(self.req("/health")[1]["loaded"], True)
+        loaded_status = self.req("/v1/status")[1]
+        self.assertIsInstance(loaded_status["actual"], dict)
+        self.assertEqual(loaded_status["actual"]["slots"], loaded_status["concurrency"]["serving"])
 
     def test_load_endpoint(self):
         self.svc.unload()

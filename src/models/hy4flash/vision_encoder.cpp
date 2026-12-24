@@ -1,6 +1,7 @@
 // src/models/hy4flash/vision_encoder.cpp - see vision_encoder.hpp.
 #include "models/hy4flash/vision_encoder.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/vision/mmproj.hpp"
 
@@ -43,8 +44,7 @@ static int region_tokens(const ImagePlan& plan) { return std::min(std::max(plan.
 // first, giving the same refusal Linux's allocator produces. A query that fails leaves the decision to the
 // allocator: never refuse what could not be measured.
 static bool room_for(size_t bytes) {
-    size_t free_b = 0, total_b = 0;
-    return cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b >= bytes;
+    return basalt::core::gpu_room_for(bytes);
 }
 
 size_t ImageEncoder::region_bytes(const ImagePlan& plan) const { return enc_ ? enc_->arena_bytes(region_tokens(plan)) : 0; }

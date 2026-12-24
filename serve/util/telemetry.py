@@ -296,11 +296,15 @@ class Telemetry:
         }
         self._disk_prev = None
         self._stopped = threading.Event()
-        threading.Thread(target=self._loop, daemon=True).start()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
 
-    def stop(self) -> None:
-        """End the sampling thread; the readings taken so far stay readable."""
+    def stop(self, timeout: float = 2.0) -> None:
+        """End the sampling thread and wait briefly so NVML is not touched during teardown."""
         self._stopped.set()
+        t = getattr(self, "_thread", None)
+        if t is not None and t.is_alive() and threading.current_thread() is not t:
+            t.join(timeout=timeout)
 
     def stopped(self) -> bool:
         return self._stopped.is_set()

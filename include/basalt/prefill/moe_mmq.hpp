@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace basalt::prefill::mmq {
 
@@ -85,6 +86,9 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 /// the card.
 void load(int ggml_type, int64_t w_rows);
 
+/// Upper bound of the stream-k fixup scratch buffer on `device` (-1: current device).
+size_t max_fixup_bytes(int device = -1);
+
 /// The launch context (llama.cpp's MMQ keeps a small scratch pool for its stream-k fixup).  One per prompt path.
 class Context {
 public:
@@ -92,6 +96,11 @@ public:
     ~Context();
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
+    /// Pre-allocate the stream-k fixup scratch buffer so first prefill never calls late cudaMalloc.
+    /// Returns false on OOM without aborting (launches fall back to zero-scratch xy-tiling).
+    bool reserve(std::string* err = nullptr);
+    /// Expose raw pool allocation test hook (returns nullptr on failure without aborting).
+    bool try_alloc_scratch_for_test(size_t bytes);
     void run(const Product& p, void* stream);
 
 private:

@@ -44,7 +44,13 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
     }
-    if (!o.adapt_every_given && o.serve && !multi_gpu) o.adapt_every = 1;
+    if (o.diag_tier_frozen) {
+        // A fixed cache alone still lets the host planner send misses to the GPU over PCIe.
+        o.adapt_every = 0;
+        o.pcie_frac = 0.0;
+    } else if (!o.adapt_every_given && o.serve && !multi_gpu) {
+        o.adapt_every = 1;
+    }
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
         basalt::log::error("basalt generate", "--shared-expert-arena backs the resident arena and cannot be used with --mmap-experts");
         return 2;

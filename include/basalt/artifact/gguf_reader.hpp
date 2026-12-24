@@ -345,6 +345,7 @@ struct TensorInfo {
     std::vector<uint64_t> shape; // GGUF order: dim 0 varies fastest
     uint32_t type = 0;
     uint64_t offset = 0;
+    uint32_t part = 0;           // virtual GGUF backing-file index (0 for real GGUF files)
     uint64_t elements() const {
         uint64_t n = 1;
         for (auto d : shape) n *= d;
@@ -509,7 +510,8 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
 // file's path, so everything that opens `GgufFile(path)` reads the tensors in place from it.
 struct VirtualGguf {
     std::map<std::string, MetaValue> meta;
-    std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the file
+    std::vector<TensorInfo> tensors;       // offset: absolute, from the start of part_paths[t.part]
+    std::vector<std::string> part_paths;   // backing file paths indexed by TensorInfo::part
 };
 
 inline std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry() {
@@ -561,7 +563,16 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    const std::string& tensor_path(const TensorInfo& t) const {
+        return t.part < part_paths_.size() ? part_paths_[t.part] : path_;
+    }
+    uint64_t tensor_file_size(const TensorInfo& t) const {
+        return t.part < part_sizes_.size() ? part_sizes_[t.part] : size_;
+    }
+    const uint8_t* tensor_data(const TensorInfo& t) const {
+        const uint8_t* b = t.part < part_bases_.size() ? part_bases_[t.part] : base_;
+        return b + data_start_ + t.offset;
+    }
 
 private:
     void open() {
@@ -589,11 +600,33 @@ private:
             version_ = 3;
             data_start_ = 0;
             alignment_ = 1;
+            if (!it->second->part_paths.empty()) {
+                part_paths_ = it->second->part_paths;
+                part_bases_.reserve(part_paths_.size());
+                part_sizes_.reserve(part_paths_.size());
+                for (const std::string& p : part_paths_) {
+                    if (p == path_) {
+                        part_bases_.push_back(base_);
+                        part_sizes_.push_back(size_);
+                    } else {
+                        std::string pwhy;
+                        auto pm = platform::MappedFile::open_ro(p, &pwhy);
+                        if (!pm) throw std::runtime_error(pwhy);
+                        part_bases_.push_back(pm->data());
+                        part_sizes_.push_back(pm->size());
+                        extra_maps_.push_back(std::move(*pm));
+                    }
+                }
+            }
             return;
         }
         parse();
     }
     void close() {
+        extra_maps_.clear();
+        part_paths_.clear();
+        part_bases_.clear();
+        part_sizes_.clear();
         map_.reset();
         base_ = nullptr;
     }
@@ -656,6 +689,10 @@ private:
     uint64_t range_off_ = 0, range_bytes_ = 0;
     uint32_t version_ = 0;
     platform::MappedFile map_;
+    std::vector<std::string> part_paths_;
+    std::vector<platform::MappedFile> extra_maps_;
+    std::vector<const uint8_t*> part_bases_;
+    std::vector<uint64_t> part_sizes_;
     bool virtual_ = false;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
@@ -752,7 +789,7 @@ public:
     bool in_bounds(const TensorInfo& t, size_t s) const {
         const GgufFile& g = *shards_[s];
         const uint64_t bytes = tensor_payload_bytes(t);
-        const uint64_t payload = g.file_size() - g.data_start();
+        const uint64_t payload = g.tensor_file_size(t) - g.data_start();
         return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
     }
 

@@ -1038,8 +1038,8 @@ model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n
     return {};
 }
 
-size_t DsparkHook::running_bytes() const {
-    if (df2_) return df2_->running_bytes();
+size_t DsparkHook::running_bytes(int64_t pos) const {
+    if (df2_) return df2_->running_bytes(pos);
     size_t n = fr_ ? (size_t) kFrRing * kE * sizeof(float) : 0;
     for (const Cache& c : cache_)
         if (c.ring) n += 2 * (size_t) c.cap * kKV * 2;

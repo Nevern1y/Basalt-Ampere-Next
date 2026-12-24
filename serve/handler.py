@@ -1583,6 +1583,8 @@ class Server(ThreadingHTTPServer):
 
     def shutdown(self):
         self.log_stop.set()
+        if self.router is not None:
+            self.router.stop_telemetry()
         if getattr(self, "ui_state", None) is not None:
             self.ui_state.close()
         super().shutdown()

@@ -319,12 +319,13 @@ public:
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
     /// images too; its VRAM use is resized to that now. The slots it holds now.
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots) { (void) mib; (void) expert_slots; return {Status::NotImplemented, "this model cannot give VRAM back"}; }
-    /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
-    /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's
-    /// bytes, the same list whatever the position) with the stream the session works on: the shared engine copies them
+    /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it. The pool
+    /// reserves running_bytes() per checkpoint. A compact snapshot uses running_bytes_at(pos) bytes, packed in
+    /// region order on the session's stream. The shared engine copies them
     /// (basalt/core/checkpoint_transfer.hpp).  `save`: a checkpoint is about to be taken at `pos`; the session brings its
     /// state to `pos` first, or refuses.
     virtual size_t running_bytes() const { return 0; }
+    virtual size_t running_bytes_at(int64_t /*pos*/) const { return running_bytes(); }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s) { (void) pos; (void) save; (void) s; return {Status::NotImplemented, "this model keeps no checkpoint"}; }
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.

@@ -218,9 +218,12 @@ def plan_of(a, file_engine: list[str], cli_engine: list[str]):
     if not pack_model(a) or a.mock_engine:
         return None
     try:
+        words = ["--serve", *file_engine, *cli_engine]
+        if a.vision and a.vision != "off":
+            words.append("--vision" if a.vision == "dynamic" else "--vision-external")
         if gpu_text(a.gpu_mode) == "pool":
-            return pool_plans(a.engine_bin, a.model, a.gpu, file_engine + cli_engine)
-        return model_plan(a.engine_bin, a.model, a.gpu, file_engine + cli_engine, a.gpu_mode, a.gpu_share)
+            return pool_plans(a.engine_bin, a.model, a.gpu, words)
+        return model_plan(a.engine_bin, a.model, a.gpu, words, a.gpu_mode, a.gpu_share)
     except ValueError as e:
         return e
 
@@ -263,6 +266,31 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 lines.append(f"[server] warning: {plan['warning']}")
             cfg["gpu"] = plan["devices"]
             cfg["spec"] = plan.get("spec")
+            raw_words = file_engine + cli_engine
+            raw_ctx = flag_value(raw_words, "--max-context")
+            raw_spec = flag_value(raw_words, "--spec")
+            cfg["requested"] = {
+                "context": int(raw_ctx) if raw_ctx and raw_ctx.lstrip("-").isdigit() else None,
+                "slots": a.max_running,
+                "kv": flag_value(raw_words, "--kv"),
+                "spec": int(raw_spec) if raw_spec and raw_spec.lstrip("-").isdigit() else None,
+                "drafter": flag_value(raw_words, "--drafter"),
+                "vision": a.vision,
+                "gpu": a.gpu,
+                "gpu_mode": a.gpu_mode,
+                "gpu_share": a.gpu_share,
+            }
+            cfg["launch_plan"] = {
+                "context": plan.get("max_context"),
+                "max_context": plan.get("max_context"),
+                "slots": plan.get("slots", 1),
+                "kv": plan.get("kv") or None,
+                "spec": plan.get("spec"),
+                "drafter": plan.get("drafter") or None,
+                "vision": plan.get("vision"),
+                "gpu_mode": plan.get("mode") or "single",
+                "devices": plan.get("devices"),
+            }
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
             if "pool_plans" not in cfg:
                 cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
@@ -437,6 +465,14 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
+    if a.mock_engine:
+        svc.requested_slots = a.max_running or None
+        svc.requested = {"context": None, "slots": a.max_running, "kv": None, "spec": None,
+                         "drafter": None, "vision": a.vision, "gpu": a.gpu,
+                         "gpu_mode": a.gpu_mode, "gpu_share": a.gpu_share}
+    else:
+        svc.requested = cfg.get("requested")
+    svc.launch_plan = cfg.get("launch_plan")
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0

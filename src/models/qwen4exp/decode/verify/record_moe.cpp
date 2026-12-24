@@ -152,19 +152,37 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             wait_flag_ge(v_.m_flagA_, ring, cs);                  // the pool published this group's GPU plan
             copy_i32_from_mapped(pl, v_.m_plan_, v_.plan_i32_, cs);
         }
-        stamp(l, 19);
-        grouped(p_ptr, p_start, p_counts, 0, hit_out);
-        stamp(l, 20);
-        if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
-        else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
-        {   // Measure only the copy and rebase, not the later grouped computation.
-            const int64_t per = kStagingBlobs;
-            uint8_t* stage = v_.staging_;
-            const bool timed = v_.link_st_ != nullptr && !v_.prof_on_ && (v_.batch_rec_ || exp_flag("queue_cost") != 0);
-            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 0, cs);
-            fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
-            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 1, cs);
+        const int64_t per = kStagingBlobs;
+        uint8_t* stage = v_.staging_;
+        const bool timed = v_.link_st_ != nullptr && !v_.prof_on_ && (v_.batch_rec_ || v_.queue_cost_timed_);
+        const bool stage_overlap = !v_.device_plan_ && v_.stage_s_ != nullptr && v_.ev_stage_fork_ != nullptr &&
+                                   v_.ev_stage_join_ != nullptr && v_.host_stage_overlap_;
+        const int stage_blocks = v_.host_stage_blocks_;
+        if (stage_overlap) {
+            // Host already published ptr2/start2/counts[2] before m_flagA_. Stage on stage_s_ beside resident GEMV.
+            cudaEventRecord(v_.ev_stage_fork_, cs);
+            cudaStreamWaitEvent(v_.stage_s_, v_.ev_stage_fork_, 0);
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 0, v_.stage_s_);
+            fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, v_.stage_s_, stage_blocks);
+            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), v_.stage_s_);
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 1, v_.stage_s_);
+            cudaEventRecord(v_.ev_stage_join_, v_.stage_s_);
+            stamp(l, 19);
+            grouped(p_ptr, p_start, p_counts, 0, hit_out);
+            stamp(l, 20);
+            cudaStreamWaitEvent(cs, v_.ev_stage_join_, 0);
+        } else {
+            stamp(l, 19);
+            grouped(p_ptr, p_start, p_counts, 0, hit_out);
+            stamp(l, 20);
+            if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
+            else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
+            {   // Measure only the copy and rebase, not the later grouped computation.
+                if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 0, cs);
+                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, stage_blocks);
+                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+                if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 1, cs);
+            }
         }
         stamp(l, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the

@@ -72,6 +72,7 @@ bool Verifier::dm_init(std::string& err) {
     const bool peers = peer_ != nullptr || !xpeers_.empty();
     const int rows = peers ? (int) kVerifyDmMaxT : std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
     if (!lay.native) why = "the experts are not a native pack";
+    else if (lay.any_per_expert()) why = "the pack has per-expert mixed quant formats (v8)";
     else if (all_resident_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)

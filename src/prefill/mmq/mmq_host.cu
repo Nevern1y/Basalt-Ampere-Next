@@ -70,19 +70,64 @@ namespace {
 struct CachingPool : ggml_cuda_pool {
     int device;
     explicit CachingPool(int dev) : device(dev) {}
-    struct Buf { void * p; size_t size; bool used; };
+    struct Buf { void * p; size_t size; bool used; cudaStream_t stream; };
     std::vector<Buf> bufs;
     std::mutex mu;
-    void * alloc(size_t size, size_t * actual_size) override {
+    void * alloc_on_stream(size_t size, size_t * actual_size, cudaStream_t stream) override {
         std::lock_guard<std::mutex> lk(mu);
-        for (auto & b : bufs)
-            if (!b.used && b.size >= size) { b.used = true; *actual_size = b.size; return b.p; }
+        for (auto & b : bufs) {
+            if (!b.used && b.size >= size && (b.stream == stream || b.stream == nullptr || stream == nullptr)) {
+                b.used = true;
+                b.stream = stream;
+                *actual_size = b.size;
+                return b.p;
+            }
+        }
         const basalt::core::OnDevice od(device);
         void * p = nullptr;
-        CUDA_CHECK(cudaMalloc(&p, size));
-        bufs.push_back({p, size, true});
+        cudaError_t err = cudaMalloc(&p, size);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            // Reclaim unused scratch buffers before retrying once.
+            size_t kept = 0;
+            for (size_t i = 0; i < bufs.size(); ++i) {
+                if (!bufs[i].used) {
+                    (void) cudaFree(bufs[i].p);
+                } else {
+                    bufs[kept++] = bufs[i];
+                }
+            }
+            bufs.resize(kept);
+            err = cudaMalloc(&p, size);
+        }
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            basalt::log::warn("basalt", "mmq: scratch allocation of %zu bytes failed (%s); falling back to zero-scratch xy-tiling",
+                              size, cudaGetErrorString(err));
+            *actual_size = 0;
+            return nullptr;
+        }
+        bufs.push_back({p, size, true, stream});
         *actual_size = size;
         return p;
+    }
+    void * alloc(size_t size, size_t * actual_size) override {
+        return alloc_on_stream(size, actual_size, nullptr);
+    }
+    bool reserve(size_t size) override {
+        if (size == 0) return true;
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto & b : bufs)
+            if (b.size >= size) return true;
+        const basalt::core::OnDevice od(device);
+        void * p = nullptr;
+        const cudaError_t err = cudaMalloc(&p, size);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        bufs.push_back({p, size, false, nullptr});
+        return true;
     }
     void free(void * ptr, size_t) override {
         std::lock_guard<std::mutex> lk(mu);

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -204,16 +205,18 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             if (number && !split_numbers.insert(number->u).second) {
                 err = "native dense: duplicate split shard number"; return false;
             }
-            std::vector<uint64_t> offsets;
-            for (const auto& tensor : gguf.tensors()) offsets.push_back(tensor.offset);
-            std::sort(offsets.begin(), offsets.end());
-            if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {
-                err = "native dense: tensor payload offsets overlap"; return false;
+            std::map<uint32_t, std::vector<uint64_t>> offsets_by_part;
+            for (const auto& tensor : gguf.tensors()) offsets_by_part[tensor.part].push_back(tensor.offset);
+            for (auto& [part, offsets] : offsets_by_part) {
+                std::sort(offsets.begin(), offsets.end());
+                if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {
+                    err = "native dense: tensor payload offsets overlap"; return false;
+                }
             }
             // Validate every directory span, including tensors we do not upload:
             // an ignored tensor must not overlap the native matrix that follows it.
-            const uint64_t payload = gguf.file_size() - gguf.data_start();
             for (const auto& tensor : gguf.tensors()) {
+                const uint64_t payload = gguf.tensor_file_size(tensor) - gguf.data_start();
                 int block_elements = 0, block_bytes = 0;
                 uint64_t elements = 1;
                 if (tensor.shape.empty() || !basalt::tensor_block_geometry(tensor, block_elements, block_bytes) ||
@@ -234,8 +237,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (tensor.offset > payload || bytes > payload - tensor.offset) {
                     err = "native dense: truncated payload " + tensor.name; return false;
                 }
-                const auto next = std::upper_bound(offsets.begin(), offsets.end(), tensor.offset);
-                if (next != offsets.end() && bytes > *next - tensor.offset) {
+                const auto& part_offsets = offsets_by_part[tensor.part];
+                const auto next = std::upper_bound(part_offsets.begin(), part_offsets.end(), tensor.offset);
+                if (next != part_offsets.end() && bytes > *next - tensor.offset) {
                     err = "native dense: overlapping payload " + tensor.name; return false;
                 }
             }
@@ -279,7 +283,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     return false;
                 }
                 LoadItem it;
-                it.file = file_plan.file(gguf.path());
+                it.file = file_plan.file(gguf.tensor_path(tensor));
                 it.off = gguf.data_start() + tensor.offset;
                 it.bytes = bytes;
                 it.dev = where;

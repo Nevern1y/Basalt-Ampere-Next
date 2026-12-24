@@ -10,7 +10,6 @@ int main(int argc, char** argv) {
     }
     try {
         basalt::GgufFile g(argv[1]);
-        const uint64_t payload = g.file_size() - g.data_start();
         auto safe_elements = [](const basalt::TensorInfo& t) -> uint64_t {
             uint64_t n = 1;
             for (uint64_t d : t.shape) {
@@ -21,6 +20,7 @@ int main(int argc, char** argv) {
             return n;
         };
         auto check_bounds = [&](const basalt::TensorInfo& t, uint64_t nb, uint64_t bsz) {
+            const uint64_t payload = g.tensor_file_size(t) - g.data_start();
             if (t.offset > payload || nb > (payload - t.offset) / bsz)
                 throw std::runtime_error("tensor '" + t.name + "' extends past end of file");
         };

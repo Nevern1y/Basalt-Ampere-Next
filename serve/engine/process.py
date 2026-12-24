@@ -326,6 +326,7 @@ class ProcessEngine:
         self.restore_s = 0.0             # the driver's part of the last wake
         self.max_context = int(flag_value(args, "--max-context") or 0)   # the engine's own at READY
         self.configured_ctx = self.max_context          # configured --max-context, kept across start() before first READY
+        self.requested_slots = int(flag_value(args, "--max-running") or 0) or None
         self.can_stop = False            # READY <ctx> stop
         self.last = {}
         self.slot_drafts = {}
@@ -455,9 +456,9 @@ class ProcessEngine:
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
-        asked = int(flag_value(args, "--max-running") or 0)
+        asked = self.requested_slots
         self.batch = int(self.info.get("batch_slots") or 0)
-        if asked and self.batch != asked:
+        if asked and (self.batch or 1) != asked:
             print(f"[server] warning: {asked} running requests asked, the engine runs {self.batch or 'one'}", flush=True)
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
@@ -726,6 +727,20 @@ class ProcessEngine:
 
     RESTART_RETRY_S = 15.0   # between restart() tries, for VRAM to be released
 
+    @staticmethod
+    def is_non_retryable_start_error(err: EngineStartError) -> bool:
+        """Deterministic OOM / flag / pack failures will never clear on retry."""
+        text = (str(err) or "").lower()
+        markers = (
+            "out of memory", "out of device memory", "out of host memory",
+            "cudaerroroutofmemory", "ram ran out", "cannot be met",
+            "fits fewer than two checkpoints", "--vram-reserve-mib",
+            "--checkpoint-pool-mib", "insufficient", "not built",
+            "unsupported", "invalid or incomplete",
+            "mib short", "gib short", "spill plan:", "cannot allocate",
+        )
+        return any(m in text for m in markers)
+
     def restart(self, tries: int = 3):
         """Start the engine again after it died; a start that exits before READY is retried."""
         info = dict(self.info)
@@ -740,8 +755,8 @@ class ProcessEngine:
                 try:
                     self.__init__(*self.spawn)
                     break
-                except EngineStartError:
-                    if self.proc is None:               # the program could not be started: a retry cannot help
+                except EngineStartError as exc:
+                    if self.proc is None or self.is_non_retryable_start_error(exc):
                         raise
                     try:
                         self.proc.wait(timeout=60)

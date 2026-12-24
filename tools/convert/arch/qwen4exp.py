@@ -89,8 +89,20 @@ class Qwen4Exp(Arch):
             lic["quantized_by"] = kv["general.quantized_by"]
         return lic
 
+    def mtp_layers(self, kv):
+        n = int(kv.get("qwen4exp.block_count", 0) or 0)
+        k = int(kv.get("qwen4exp.nextn_predict_layers", 0) or 0)
+        if k <= 0 or n <= 0 or k >= n:
+            return []
+        return list(range(n - k, n))
+
     def default_name(self, first_gguf, kv, sections_from=False):
-        tag = re.search(r"flash-next[-.](.+)$", gguf_stem(first_gguf), re.I)
+        stem = gguf_stem(first_gguf)
+        if kv.get("qwen4exp.embedding_length") == QWEN4_35B_WIDTH or re.search(r"qwen4[-_. ]35b", stem, re.I):
+            m = re.search(r"35b[-_. ]a3b[-_. ]?(.*)$", stem, re.I)
+            tail = m.group(1).strip("-_. ") if m else ""
+            return f"Qwen4-35B-A3B {tail}" if tail else "Qwen4-35B-A3B"
+        tag = re.search(r"flash-next[-.](.+)$", stem, re.I)
         # the quant comes from the file name; without a tag the name carries none rather than a guessed one
         return f"Qwen3.8-Flash-Next {tag.group(1)}" if tag else "Qwen3.8-Flash-Next"
 

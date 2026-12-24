@@ -8,12 +8,13 @@ import struct
 from model_file import HEADER_BYTES, ModelFile
 
 
-def read_at(stream, pack, section, offset, size):
-    base, limit = pack.section(section)
+def read_at(pack, section, offset, size):
+    fpath, base, limit = pack.section_location(section)
     if offset < 0 or size < 0 or offset + size > limit:
         raise ValueError(f'{section}: out of bounds')
-    stream.seek(base + offset)
-    result = stream.read(size)
+    with open(fpath, 'rb') as stream:
+        stream.seek(base + offset)
+        result = stream.read(size)
     if len(result) != size:
         raise ValueError(f'{section}: truncated')
     return result
@@ -45,12 +46,16 @@ def verify(source, image, full):
     counts = {}
     if original.sections['experts'][1:] != runtime.sections['experts'][1:]:
         raise ValueError('expert section digest or size changed')
+    if runtime.version == 3:
+        exp_path = Path(runtime.section_location('experts')[0]).resolve()
+        if exp_path != source.resolve():
+            raise ValueError(f'expected zero-copy experts reference to {source}, got {exp_path}')
     if full:
         for pack in (original, runtime):
             for name in pack.sections:
                 if not pack.verify(name):
                     raise ValueError(f'failed section SHA-256: {name}')
-    with source.open('rb') as f, image.open('rb') as g:
+    with source.open('rb') as f:
         identity = hashlib.sha256(f.read(HEADER_BYTES)).hexdigest()
         for section in ('dense_i8', 'head_i8'):
             if section not in a:
@@ -61,13 +66,14 @@ def verify(source, image, full):
                     continue
                 cols = rec['in']
                 dst = b['tensors'][key]
+                dst_sec = dst.get('section', 'gguf')
                 if dst['type_id'] != 218 or cols % 32:
                     raise ValueError(f'{key}: unexpected row encoding')
                 for row in sample(rec['out']):
-                    scale = read_at(f, original, section, rec['scales_offset'] + 4 * row, 4)
-                    codes = read_at(f, original, section, rec.get('offset', 0) + row * cols, cols)
+                    scale = read_at(original, section, rec['scales_offset'] + 4 * row, 4)
+                    codes = read_at(original, section, rec.get('offset', 0) + row * cols, cols)
                     length = cols // 32 * 36
-                    actual = read_at(g, runtime, 'gguf', dst['offset'] + row * length, length)
+                    actual = read_at(runtime, dst_sec, dst['offset'] + row * length, length)
                     if actual != b''.join(scale + codes[i:i + 32] for i in range(0, cols, 32)):
                         raise ValueError(f'{key}: scale or code mismatch at row {row}')
                     counts[section] = counts.get(section, 0) + cols
@@ -83,10 +89,10 @@ def verify(source, image, full):
                 cols = rec['cols']
                 start = offsets[key.removeprefix('mtp.')]
                 for row in sample(rec['rows']):
-                    raw = read_at(f, original, 'hc_fp8', rec['scales'] + 2 * row, 2)
+                    raw = read_at(original, 'hc_fp8', rec['scales'] + 2 * row, 2)
                     scale, = struct.unpack('<f', b'\0\0' + raw)
-                    codes = read_at(f, original, 'hc_fp8', rec['codes'] + row * cols, cols)
-                    actual = read_at(g, runtime, section, start + row * cols * 2, cols * 2)
+                    codes = read_at(original, 'hc_fp8', rec['codes'] + row * cols, cols)
+                    actual = read_at(runtime, section, start + row * cols * 2, cols * 2)
                     if actual != b''.join(rounded(e4m3(code) * scale) for code in codes):
                         raise ValueError(f'{key}: HC mismatch at row {row}')
                     counts[section] = counts.get(section, 0) + cols
@@ -94,15 +100,16 @@ def verify(source, image, full):
             if rec.get('type') != 'Q8_0':
                 continue
             for i in sample(rec['bytes'] // 34):
-                raw = read_at(f, original, 'dflash2', rec['offset'] + 34 * i, 34)
+                raw = read_at(original, 'dflash2', rec['offset'] + 34 * i, 34)
                 scale, *codes = struct.unpack('<e32b', raw)
                 offset = b['dflash2']['tensors'][key]['offset'] + i * 64
-                if read_at(g, runtime, 'dflash2', offset, 64) != b''.join(rounded(x * scale) for x in codes):
+                if read_at(runtime, 'dflash2', offset, 64) != b''.join(rounded(x * scale) for x in codes):
                     raise ValueError(f'{key}: draft mismatch at block {i}')
                 counts['draft'] = counts.get('draft', 0) + 32
     if not counts:
         raise ValueError('No converted tensors to compare')
-    return dict(source_header_sha256=identity, exact_sample_counts=counts, verified_all_section_digests=full)
+    return dict(source_header_sha256=identity, exact_sample_counts=counts, verified_all_section_digests=full,
+                runtime_version=runtime.version)
 
 
 if __name__ == '__main__':

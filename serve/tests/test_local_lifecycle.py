@@ -83,6 +83,10 @@ class Loopback(unittest.TestCase):
         for payload in ({'id': '/etc/passwd'}, {'path': 'secret'}, {'id': '../launch.py'}):
             self.assertEqual(self.send('/api/library/plan', payload, status=400)['error']['code'], 'invalid_artifact')
         self.assertEqual(self.send('/api/library/describe', {'repo': 'owner/model'}, status=400)['error']['code'], 'unsupported_feature')
+        entry = {'id': self.library.add(self.options.state)}
+        for field, value in (('max_running', True), ('max_running', 65), ('spec', -1), ('spec', '0'), ('vision', 'yes')):
+            reply = self.send('/api/library/plan', {**entry, field: value}, status=400)
+            self.assertEqual(reply['error']['code'], 'invalid_request')
         self.assertEqual(self.send('/v1/models')['data'], [])
         with self.assertRaises(OSError):
             with Server(self.server.server_port, self.library):
@@ -97,7 +101,40 @@ class Loopback(unittest.TestCase):
         self.assertFalse(self.send('/health')['loaded'])
         self.assertFalse(self.send('/health')['generated'])
         self.assertEqual(self.send('/v1/models')['data'][0]['id'], 'shared')
+        status = self.send('/v1/status')
+        self.assertIsNone(status['actual'])
+        self.assertEqual(status['requested'], facts['requested'])
+        self.assertEqual(status['launch_plan']['context'], facts['context'])
+        self.assertEqual(status['launch_plan']['slots'], facts['slots'])
         return facts
+
+    def test_gateway_preserves_requested_over_native_status(self):
+        from serve.local.catalog import Selection
+        from unittest.mock import MagicMock
+        facts = dict(backend='basalt', alias='demo', context=4096, slots=1, kv='int8', spec=0, drafter='',
+                     vision=False, gpu_mode='single', devices=[], features=['completion'],
+                     requested=dict(context=None, slots=None, spec=None, kv_resident=None, vision='auto',
+                                    gpu=None, gpu_mode=None, gpu_share=None))
+        sel = Selection(self.options.state, self.options, facts)
+        worker = MagicMock()
+        worker.selection = sel
+        worker.alive.return_value = True
+        worker.actual_at_load = {'context': 4096, 'slots': 1, 'kv': 'int8', 'spec': 0, 'drafter': None, 'vision': False}
+        worker.fetch.return_value = (200, {
+            'requested': {'context': 4096, 'slots': 1},
+            'launch_plan': {'context': 4096, 'slots': 1, 'kv': 'int8', 'spec': 0, 'drafter': None, 'vision': False},
+            'actual': worker.actual_at_load,
+        })
+        self.manager.selected = sel
+        self.manager.worker = worker
+        self.manager.state = 'ready'
+        status = self.send('/v1/status')
+        self.assertIsNone(status['requested']['context'])
+        self.assertIsNone(status['requested']['slots'])
+        self.assertEqual(status['launch_plan']['kv'], 'int8')
+        self.assertEqual(status['actual']['slots'], 1)
+        self.manager.state = 'registered'
+        self.assertIsNone(self.send('/v1/status')['actual'])
 
     @unittest.skipUnless(os.getenv('BASALT_TEST_GGUF') and os.getenv('BASALT_TEST_SAFE'), 'requires installed GGUF and Safetensors')
     def test_switch_same_alias_cancel_and_reload(self):

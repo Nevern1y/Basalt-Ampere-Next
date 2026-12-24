@@ -48,7 +48,10 @@ def parse_layout(text: bytes):
     layers = {}
     for line in lines[1:]:
         if line.strip() and not line.startswith("#"):
-            f = [int(x) for x in line.split()]
+            parts = line.split()
+            if parts[0] == "e":
+                continue
+            f = [int(x) for x in parts]
             ut = f[5] if len(f) >= 6 else f[1]
             layers[f[0]] = (f[1], ut, f[2], f[3], f[4])
     return layers, int(m.group(1)), int(m.group(2))
@@ -98,8 +101,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
-    file_map = np.memmap(pack, dtype=np.uint8, mode="r")
-    print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
+    file_maps: dict[str, np.ndarray] = {}
+    print(f"{pack}: {len(m.names())} sections, {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
     # sections: alignment and checksums
     print("sections:")
@@ -113,8 +116,10 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             bad(f"section {name}: " + ("checksum differs" if not sums[name] else "not 2 MiB aligned"))
 
     def section_view(name):
-        off, size = m.section(name)
-        return file_map[off:off + size]
+        fpath, off, size = m.section_location(name)
+        if fpath not in file_maps:
+            file_maps[fpath] = np.memmap(fpath, dtype=np.uint8, mode="r")
+        return file_maps[fpath][off:off + size]
 
     # where each source tensor is: name -> (kind, args)
     # (the `gguf` section holds every tensor outside the experts and the own sections, so a float tensor is there and

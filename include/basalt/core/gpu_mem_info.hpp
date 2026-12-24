@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <string>
 
 namespace basalt::core {
 
@@ -72,6 +73,56 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
     }
     *free_bytes = std::min(*total_bytes, std::max<size_t>(*free_bytes, (size_t) basalt::platform::available_memory()));
     return e;
+}
+
+/// Pure cap helper shared across adapters and CPU unit tests.
+inline uint64_t gpu_budget_cap(size_t cuda_free, uint64_t wddm_local) noexcept {
+    return std::min<uint64_t>(cuda_free, wddm_local);
+}
+
+/// Snapshot of device memory availability as a planner or adapter may safely spend it.
+struct GpuBudget {
+    size_t cuda_free = 0;
+    size_t total = 0;
+    uint64_t wddm_local = UINT64_MAX;
+    uint64_t spendable = 0;
+};
+
+/// Spendable VRAM on the current device: on Windows WDDM (`kBoundHostRegistration`), capped by the adapter's
+/// DXGI local segment budget so allocations stay inside physical VRAM rather than paging to shared system RAM.
+inline uint64_t gpu_spendable_room(size_t cuda_free, uint64_t* wddm_local_out = nullptr) {
+    uint64_t wddm = UINT64_MAX;
+    if constexpr (basalt::platform::kBoundHostRegistration) {
+        cudaDeviceProp prop{};
+        int dev = 0;
+        uint64_t room = 0;
+        std::string note;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            basalt::platform::pin_budget(room, note, prop.luid, prop.luidDeviceNodeMask, false, true)) {
+            wddm = room;
+        }
+    }
+    if (wddm_local_out != nullptr) *wddm_local_out = wddm;
+    return gpu_budget_cap(cuda_free, wddm);
+}
+
+/// Unified spendable VRAM query: combines `gpu_mem_info` (iGPU MemAvailable / NVML cap) with
+/// `gpu_spendable_room` (Windows WDDM DXGI local segment budget).
+inline cudaError_t gpu_spendable_mem_info(size_t* spendable_free, size_t* total_bytes = nullptr,
+                                          uint64_t* wddm_local_out = nullptr) {
+    size_t raw_free = 0, total = 0;
+    const cudaError_t e = gpu_mem_info(&raw_free, &total);
+    if (e != cudaSuccess) return e;
+    const uint64_t room = gpu_spendable_room(raw_free, wddm_local_out);
+    if (spendable_free != nullptr) *spendable_free = (size_t) room;
+    if (total_bytes != nullptr) *total_bytes = total;
+    return e;
+}
+
+/// Returns whether `bytes` fit in spendable VRAM; never refuses when the runtime cannot report free memory.
+inline bool gpu_room_for(size_t bytes) {
+    size_t free_b = 0, total_b = 0;
+    return gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess || free_b >= bytes;
 }
 
 }  // namespace basalt::core

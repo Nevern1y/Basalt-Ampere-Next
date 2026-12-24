@@ -1,7 +1,10 @@
 """Ampere execution image for the v0.7.x row formats (upstream c696074a).
 
-Never rewrite a pack. Plan from indexes, then stream an ordinary v2 container
-into a private cache. Experts, tokenizer, vision and PLE are copied verbatim.
+Never rewrite a pack. Plan from indexes, then stream a lightweight composite
+Basalt v3 sidecar into a private cache: only changed dense/head/HC/draft rows
+are written locally (e.g. `gguf_ampere`), while unchanged `experts`, `gguf`,
+`experts.layout`, `tokenizer/*`, `vision/*`, and `mtp/experts` are referenced
+zero-copy from the verified source `.basalt` header via the `parts` manifest.
 The 218 block format is internal to this build; it is not a GGML type.
 """
 from __future__ import annotations
@@ -14,11 +17,14 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from tools.model_file import HEADER_BYTES, SECTION_ALIGN, ModelFile, ModelWriter, Stream
+from tools.model_file import (
+    HEADER_BYTES, SECTION_ALIGN, V3_FLAG_PARTS_MANIFEST, VERSION_V3,
+    ModelFile, ModelWriter, Stream,
+)
 
 
 _ROW = {'dense_i8', 'head_i8', 'hc_fp8'}
-_VERSION = 'ampere-row-v1'
+_VERSION = 'ampere-row-v2-sidecar'
 
 
 def _align(x, a):
@@ -122,17 +128,26 @@ def _key(m):
     return h.hexdigest()
 
 
+def _header_sha256(path: str) -> tuple[int, str]:
+    st = os.stat(path)
+    with open(path, 'rb') as f:
+        head = _read(f, 0, HEADER_BYTES)
+    return st.st_size, hashlib.sha256(head).hexdigest()
+
+
 class _Image:
     def __init__(self, m, meta):
         self.m = m
         self.meta = dict(meta)
         self.key = _key(m)
+        self.src_path = os.path.realpath(m.path)
+        self.src_file_bytes, self.src_header_sha = _header_sha256(self.src_path)
         self.parts = {}
         self.sizes = {k: n for k, (_, n, _) in m.sections.items() if k not in _ROW}
         self.indexes = {}
         self.tensors = dict(meta['tensors'])
         self.meta['tensors'] = self.tensors
-        self.warnings = ['One-time local execution image: INT8 codes and FP32 scales preserved; expert blobs unchanged.']
+        self.warnings = ['One-time local v3 sidecar: INT8 codes and FP32 scales preserved; experts/gguf/vision referenced zero-copy.']
         kv = meta['gguf_kv']
         _need(kv['general.architecture'] == 'qwen4exp', 'architecture')
         self.layers, self.hidden, self.experts, self.ff = (kv['qwen4exp.' + k] for k in
@@ -154,8 +169,24 @@ class _Image:
         self.indexes['meta'] = json.dumps(self.meta, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
         _need(len(self.indexes['meta']) <= 64 << 20, 'expanded metadata too large')
         self.sizes.update((name, len(data)) for name, data in self.indexes.items())
+        # External sections remain in part 2 (source pack) with zero copy.
+        self.external_names = [name for name in self.sizes if name not in self.parts and name not in self.indexes]
+        self.parts_manifest = [{
+            'part': 2,
+            'path': self.src_path,
+            'file_bytes': self.src_file_bytes,
+            'header_sha256': self.src_header_sha,
+        }]
+        self.manifest_bytes = json.dumps({'version': 1, 'parts': self.parts_manifest},
+                                         separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        # Local file size = header + parts manifest + only rewritten/new sections.
+        self.local_sizes = {'parts': len(self.manifest_bytes)}
+        for name in self.sizes:
+            if name in self.parts or name in self.indexes:
+                self.local_sizes[name] = self.sizes[name]
+        self.all_sizes = {**self.sizes, 'parts': len(self.manifest_bytes)}
         end = HEADER_BYTES
-        for n in self.sizes.values():
+        for n in self.local_sizes.values():
             end = _align(end, SECTION_ALIGN) + n
         self.total = end
 
@@ -226,7 +257,7 @@ class _Image:
         return rec
 
     def _projections(self):
-        self._keep('gguf', 4096)
+        # Keep the source pack's `gguf` section uncopied; write only expanded I8_F32 tensors into local `gguf_ampere`.
         for section in ('dense_i8', 'head_i8'):
             if section not in self.meta:
                 continue
@@ -245,8 +276,9 @@ class _Image:
                     _need(row[2] == '4', 'missing BF16 indexer')
                     continue
                 _need(row[2] == '0', name + ' is not a native matrix')
-                off = self._add('gguf', part, part.size, 4096)
-                self.tensors[name] = dict(type='I8_F32', type_id=218, bytes=part.size, shape=[c, r], offset=off)
+                off = self._add('gguf_ampere', part, part.size, 4096)
+                self.tensors[name] = dict(type='I8_F32', type_id=218, bytes=part.size, shape=[c, r],
+                                          offset=off, section='gguf_ampere')
             _disjoint(self.spans)
         self.dense_bytes = 0
         for name, row in self.dense.items():
@@ -322,23 +354,29 @@ class _Image:
         if not path.exists():
             return None
         hit = ModelFile(str(path))
-        _need(path.stat().st_size == self.total and {k: s for k, (_, s, _) in hit.sections.items()} == self.sizes
-              and hit.read('meta') == self.indexes['meta'], 'corrupt execution image; remove it before retrying')
+        _need(hit.version == VERSION_V3 and path.stat().st_size == self.total
+              and {k: s for k, (_, s, _) in hit.sections.items()} == self.all_sizes
+              and hit.read('meta') == self.indexes['meta']
+              and os.path.realpath(hit.section_location('experts')[0]) == self.src_path,
+              'corrupt execution image; remove it before retrying')
         return path
 
     def write(self, path):
-        w = ModelWriter(str(path), exclusive=True)
+        w = ModelWriter(str(path), exclusive=True, version=VERSION_V3, part_index=1, part_count=2,
+                        flags=V3_FLAG_PARTS_MANIFEST)
         try:
-            for name, size in self.sizes.items():
+            w.set_parts_manifest(self.parts_manifest)
+            for name in self.sizes:
                 if name in self.indexes:
                     w.add_bytes(name, self.indexes[name])
+                    _need(w.entries[-1][2] == self.sizes[name], name + ' output size')
                 elif name in self.parts:
                     align, parts = self.parts[name]
                     w.add_parts(name, parts, align)
+                    _need(w.entries[-1][2] == self.sizes[name], name + ' output size')
                 else:
-                    w.add_file(name, self.m.path, *self.m.section(name))
-                    _need(w.entries[-1][3] == self.m.sections[name][2], name + ' checksum')
-                _need(w.entries[-1][2] == size, name + ' output size')
+                    off, size, digest = self.m.sections[name]
+                    w.add_external_section(name, 2, off, size, digest)
             w.close()
         finally:
             w.f.close()
@@ -388,4 +426,10 @@ def prepare(path: Path, cache: Path) -> Path:
         except FileExistsError:
             if not image.cached(cache):
                 raise
+        except PermissionError:
+            if target.exists():
+                if not image.cached(cache):
+                    raise
+            else:
+                os.replace(stage, target)
     return target

@@ -16,6 +16,7 @@ int model(Context& context) {
     basalt::core::LoadProgress::planning();
     basalt::core::ModelGeometry g;   // the model file's metadata sets it below
     int64_t K = 10;
+    int64_t embed_vocab = 248320;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -34,6 +35,7 @@ int model(Context& context) {
                 }
                 select_shape(g);
                 K = g.n_expert_used;
+                if (const auto d = describe_meta(model_gguf); d.n_vocab > 0) embed_vocab = d.n_vocab;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
                 basalt::log::error("basalt generate", "reading the model's expert shape from %s: %s",
@@ -70,7 +72,7 @@ int model(Context& context) {
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err)) {
+        if (!native_embed.load(o.native_shards, g.n_embd, embed_vocab, reads, err)) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);

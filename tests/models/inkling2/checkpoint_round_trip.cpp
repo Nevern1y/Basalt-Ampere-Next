@@ -178,7 +178,9 @@ void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
 
     size_t head_bytes = 0;
     const std::vector<uint8_t> state = save_running(s, at, &head_bytes);
-    check(state.size() == s.running_bytes(), "running_state matches running_bytes()" + tag);
+    check(state.size() == s.running_bytes_at(at), "packed state matches the size used to restore this position" + tag);
+    check(state.size() <= s.running_bytes(), "packed state fits the reserved checkpoint" + tag);
+    if (at < 2048) check(state.size() < s.running_bytes(), "short checkpoint omits unused ring cells" + tag);
 
     std::vector<core::ConversationKv> kv;
     check(s.save_cells(kv, at).ok(), "save_cells succeeds" + tag);
@@ -248,6 +250,8 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
     req.max_context = 4096;
     req.draft = draft;
     req.spec = draft ? 8 : 0;
+    // The clobbering request would otherwise move experts between CPU and GPU, changing rounding on replay.
+    req.diag_tier_frozen = true;
     model::Started started;
     if (const model::Result e = a.start(req, started); !e.ok()) {
         std::fprintf(stderr, "start: %s\n", e.message.c_str());

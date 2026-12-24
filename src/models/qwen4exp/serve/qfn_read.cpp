@@ -25,7 +25,7 @@ bool QfnRead::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / rt_.g.n_expert);
+        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
         if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
             return false;
         if (assign) rt_.host_res[(size_t) i] = slot;
@@ -186,7 +186,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                 mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
                 if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
                 const bool room = mem_read && own_buffers_fit(free_b, own_floor, need) &&
-                                  (!solo_room || own_buffers_fit(rt_.device_room(free_b), own_floor, need));
+                                  own_buffers_fit(rt_.device_room(free_b), own_floor, need);
                 bool kept = false;
                 if (room) {
                     kept = cudaMalloc(&ptr, (size_t) need) == cudaSuccess;

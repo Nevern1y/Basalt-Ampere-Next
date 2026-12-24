@@ -135,7 +135,7 @@ def sample(p, stop, results, gpu):
 def prompt(port, task, limit):
     c = http.client.HTTPConnection('127.0.0.1', port, timeout=600)
     body = request_body(task, 'local', limit)
-    start = time.monotonic()
+    start = time.perf_counter()
     first = timings = finish = None
     accepted = 0
     h = hashlib.sha256()
@@ -159,7 +159,7 @@ def prompt(port, task, limit):
                 delta = choice['delta']
                 for key in ('content', 'reasoning_content'):
                     if delta.get(key):
-                        first = first or time.monotonic()
+                        first = first or time.perf_counter()
                         h.update(delta[key].encode())
                 if choice['finish_reason']:
                     finish, timings = choice['finish_reason'], event['timings']
@@ -325,7 +325,8 @@ def leg(root, arm, opts, run_index, work_root):
             '--vram-reserve-mib', str(opts.reserve), '--vision', 'off']
     if arm == 'B' and opts.engine_bin:
         argv.extend(['--engine-bin', str(opts.engine_bin)])
-    if arm == 'A' and (root / 'state').exists():
+    legacy = arm == 'A' and opts.legacy and not opts.fixed_plan
+    if legacy and (root / 'state').exists():
         raise RuntimeError('The baseline already has state; use a fresh disposable extraction')
     cwd = Path(work_root) / f'leg-{run_index}-{arm}' if work_root else Path(tempfile.mkdtemp(prefix=f'paired-{arm}-'))
     if work_root:
@@ -334,17 +335,18 @@ def leg(root, arm, opts, run_index, work_root):
     for folder in (home / 'AppData/Local', home / 'AppData/Roaming', tmp):
         folder.mkdir(parents=True, exist_ok=True)
     env = clean_env(root, home, tmp)
-    if arm == 'B':
+    if not legacy:
         argv.extend(['--state', str(cwd / 'state')])
     if opts.fixed_plan:
         argv = _fixed_server(root, arm, opts, port, env)
         planned = effective_new(opts.fixed_plan)
     else:
-        planned = effective_new(new_plan(root, opts, cwd / 'plan-state', opts.engine_bin)) if arm == 'B' else None
+        planned = None if legacy else effective_new(new_plan(root, opts, cwd / 'plan-state',
+                                                            opts.engine_bin if arm == 'B' else None))
     vram_before = gpu_used(opts.gpu)
     flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == 'nt' else 0
     out_path, err_path = cwd / 'launcher.out', cwd / 'launcher.err'
-    start = time.monotonic()
+    start = time.perf_counter()
     started = time.time()
     samples = []
     stop = threading.Event()
@@ -354,16 +356,16 @@ def leg(root, arm, opts, run_index, work_root):
         monitor.start()
         child_pids = []
         try:
-            while time.monotonic() - start < 90 and p.poll() is None:
+            while time.perf_counter() - start < 90 and p.poll() is None:
                 info = health(port)
                 if info and info.get('model') == 'local' and info.get('status') == 'ok':
                     break
                 time.sleep(.1)
             else:
                 raise RuntimeError(f'Failed to register: {tail(out_path)} {tail(err_path)}')
-            registration = time.monotonic()
+            registration = time.perf_counter()
             status = call(port, '/v1/load', {})
-            ready = time.monotonic()
+            ready = time.perf_counter()
             if not status['loaded'] or status['context']['native'] != opts.context:
                 raise RuntimeError('Wrong load state or context')
             rows = [prompt(port, task, opts.tokens) for task in ('python', 'cpp', 'json', 'ru', 'python')]
@@ -398,16 +400,15 @@ def leg(root, arm, opts, run_index, work_root):
             time.sleep(.5)
             vram_after = gpu_used(opts.gpu)
         log_text = '\n'.join(path.read_text(encoding='utf-8', errors='replace')
-                             for path in collect_logs(root, cwd, started, arm == 'A'))
+                             for path in collect_logs(root, cwd, started, legacy))
         placement = parse_placement(log_text)
         server_settings = parse_server_settings(log_text)
-        if arm == 'A' and not opts.fixed_plan:
+        if legacy:
             text = out_path.read_text(encoding='utf-8', errors='replace')
             next_facts = parse_next(text)
             if not next_facts:
                 raise RuntimeError(f'Old launcher printed no effective plan: {text[-400:]}')
             planned = effective_old(next_facts, old_plan(root, opts.model, next_facts, opts))
-        if arm == 'A':
             archive = root / f'state-A{run_index}'
             if (root / 'state').exists():
                 if archive.exists():
@@ -473,7 +474,7 @@ def summarize(legs, opts):
         if a and b and a['mean']:
             ratios[m] = round(b['mean'] / a['mean'], 4)
     clean = all(x['exit_code'] == 0 and not x['leftover_pids'] and x['unloaded'] for x in legs)
-    return dict(order='ABBA', artifact_id=None, context=opts.context, spec=opts.spec, workers=opts.workers,
+    return dict(order=opts.order, artifact_id=None, context=opts.context, spec=opts.spec, workers=opts.workers,
                 reserve=opts.reserve, limit=opts.tokens, gpu=opts.gpu, effective_match=not diffs, differences=diffs,
                 quality_match=quality, quality_stable=stable, repeat_match=repeat,
                 cache_reuse_match=cache_reuse and cache_match, process_clean=clean,
@@ -486,6 +487,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--baseline', type=Path, required=True, help='fresh, disposable extraction of the old release')
     parser.add_argument('--candidate', type=Path, default=ROOT)
+    parser.add_argument('--order', choices=('ABBA', 'BAAB', 'ABBABAAB'), default='ABBA',
+                        help='Use ABBABAAB for four independent launches per distribution')
     parser.add_argument('--model', type=Path, required=True)
     parser.add_argument('--gpu', type=int, default=0)
     parser.add_argument('--tokens', type=int, default=128)
@@ -502,7 +505,8 @@ def main():
     old, new = opts.baseline.resolve(), opts.candidate.resolve()
     if opts.engine_bin:
         opts.engine_bin = opts.engine_bin.resolve()
-    if (old / 'state').exists() or old == new:
+    opts.legacy = not (old / 'serve/local/manager.py').is_file()
+    if (opts.legacy and (old / 'state').exists()) or old == new:
         parser.error('Supply a fresh baseline in a separate directory; the old launcher writes state beside itself')
     if (opts.expert_cache is None) != (opts.resident_budget_gib is None):
         parser.error('Both tier limits are required for a fixed comparison')
@@ -519,7 +523,7 @@ def main():
     m = ModelFile(str(opts.model))
     from serve.engine.modelfile import artifact_id
     print(json.dumps(dict(artifact_id=artifact_id(m), context=opts.context, spec=opts.spec, workers=opts.workers,
-                          reserve=opts.reserve, limit=opts.tokens, gpu=opts.gpu, order='ABBA',
+                          reserve=opts.reserve, limit=opts.tokens, gpu=opts.gpu, order=opts.order,
                           scope='native-server' if opts.fixed_plan else 'launcher', expert_cache=opts.expert_cache,
                           resident_budget_gib=opts.resident_budget_gib)), flush=True)
     run_root = None
@@ -529,7 +533,7 @@ def main():
         run_root = base / f'abba-{time.strftime("%Y%m%d-%H%M%S")}-{os.getpid()}'
         run_root.mkdir()
     legs = []
-    for index, arm in enumerate('ABBA', 1):
+    for index, arm in enumerate(opts.order, 1):
         result = leg(old if arm == 'A' else new, arm, opts, index, run_root)
         legs.append(result)
         print(json.dumps(result), flush=True)

@@ -8,10 +8,10 @@ import json
 import time
 
 
-def request(port, path, body=None):
+def request(port, path, body=None, *, headers=None):
     client = http.client.HTTPConnection('127.0.0.1', port, timeout=1800)
     client.request('GET' if body is None else 'POST', path, json.dumps(body).encode() if body is not None else None,
-                   {'Content-Type': 'application/json'})
+                   headers or {'Content-Type': 'application/json'})
     response = client.getresponse()
     client.close()
     return response
@@ -25,19 +25,22 @@ def call(port, path, body=None):
         return result
 
 
-def completion(port, alias, chat, tokens):
-    prompt = 'Which ocean borders the western coast of Peru? Respond in one sentence.' if chat else 'The Pacific Ocean is'
+def completion(port, alias, chat, tokens, *, headers=None, prompt=None):
+    if prompt is None:
+        prompt = 'Which ocean borders the western coast of Peru? Respond in one sentence.' if chat else 'The Pacific Ocean is'
     body: dict = dict(model=alias, temperature=0, max_tokens=tokens, seed=42, stream=True, stream_options={'include_usage': True})
     if chat:
         body['messages'] = [{'role': 'user', 'content': prompt}]
     else:
         body['prompt'] = prompt
     path = '/v1/chat/completions' if chat else '/v1/completions'
-    started = time.monotonic()
+    started = time.perf_counter()
     first = usage = reason = None
     digest = hashlib.sha256()
     timings = {}
-    with request(port, path, body) as response:
+    last = None
+    gaps = []
+    with request(port, path, body, headers=headers) as response:
         if response.status != 200:
             raise RuntimeError(f'Generation refused: HTTP {response.status}')
         for line in response:
@@ -56,16 +59,24 @@ def completion(port, alias, chat, tokens):
                 text = choice.get('text') or delta.get('content') or delta.get('reasoning_content')
                 reason = choice.get('finish_reason') or reason
                 if text:
-                    if first is None:
-                        first = time.monotonic()
+                    now = time.perf_counter()
+                    if last is None:
+                        first = now
+                    else:
+                        gaps.append(1000 * (now - last))
+                    last = now
                     digest.update(text.encode())
         else:
             raise RuntimeError('SSE connection ended without [DONE]')
     if not first or not usage or not reason or not 0 < usage['completion_tokens'] <= tokens:
         raise RuntimeError('Missing output, finish reason or usage, or token limit exceeded')
-    return dict(ttft_ms=round(1000 * (first - started), 2), total_ms=round(1000 * (time.monotonic() - started), 2),
+    elapsed = time.perf_counter() - started
+    gaps.sort()
+    return dict(ttft_ms=round(1000 * (first - started), 2), total_ms=round(1000 * elapsed, 2),
+                sse_gaps=len(gaps), gap_p95_ms=round(gaps[(95 * len(gaps) - 1) // 100], 3) if gaps else None,
+                gap_max_ms=round(gaps[-1], 3) if gaps else None,
                 accepted=usage['completion_tokens'], prompt=usage['prompt_tokens'], finish=reason, output_sha256=digest.hexdigest(),
-                timings={k: timings[k] for k in ('prompt_ms', 'prompt_n', 'cache_n', 'predicted_ms') if k in timings})
+                timings={k: timings[k] for k in ('prompt_ms', 'prompt_n', 'cache_n', 'predicted_ms', 'predicted_n') if k in timings})
 
 
 def main():
@@ -83,10 +94,10 @@ def main():
     report['devices'] = [{k: d[k] for k in ('name', 'compute_cap', 'load_mib', 'reserve_mib', 'share') if k in d}
                          for d in plan['devices']]
     report['initially_loaded'] = health['loaded']
-    start = time.monotonic()
+    start = time.perf_counter()
     if not call(args.port, '/v1/load', {'model': alias})['loaded']:
         raise RuntimeError('Load did not complete')
-    report['load_ms'] = round(1000 * (time.monotonic() - start), 2)
+    report['load_ms'] = round(1000 * (time.perf_counter() - start), 2)
     report['requests'] = [completion(args.port, alias, 'chat' in plan['features'], args.tokens) for _ in range(2)]
     if args.unload:
         if call(args.port, '/v1/unload', {'model': alias})['loaded'] or call(args.port, '/health')['loaded']:

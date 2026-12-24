@@ -9,11 +9,13 @@
 
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/program/expert_spill.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/prefill_plan.hpp"
@@ -124,7 +126,7 @@ int GlmSession::window_cap() {
     const uint64_t one = window_cost(g, context_, 1);
     for (int pass = 0;; ++pass) {
         size_t free_now = 0, total_bytes = 0;
-        if (cudaMemGetInfo(&free_now, &total_bytes) != cudaSuccess) return std::numeric_limits<int>::max();
+        if (core::gpu_spendable_mem_info(&free_now, &total_bytes) != cudaSuccess) return std::numeric_limits<int>::max();
         const uint64_t free_bytes = (uint64_t) free_now + scratch;
         const int cap = fit_window(g, context_, free_bytes > own ? free_bytes - own : 0);
         if (cap > 0) return cap;
@@ -257,6 +259,13 @@ bool GlmSession::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::ve
     if (t == nullptr) return false;
     t->expert_map(total, homes, routed);
     return true;
+}
+
+std::string GlmSession::info_words() const {
+    const core::ExpertTier* t = model_.tier();
+    return t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
+                   " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + program::spill_words(t->spill())
+             : program::spill_words({});
 }
 
 model::Result GlmSession::draft_begin(int32_t anchor, int64_t pos, int n) {

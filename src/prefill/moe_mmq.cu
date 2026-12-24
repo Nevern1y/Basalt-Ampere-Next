@@ -271,12 +271,42 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     ck(cudaGetLastError(), "quantize");
 }
 
+size_t max_fixup_bytes(int device) {
+    int dev = device;
+    if (dev < 0) cudaGetDevice(&dev);
+    const ggml_cuda_device_info& info = ggml_cuda_info();
+    if (dev < 0 || dev >= info.device_count) return 0;
+    const size_t nsm = (size_t) std::max(1, info.devices[dev].nsm);
+    return nsm * 128ull * 128ull * sizeof(float);
+}
+
 Context::Context() {
     int dev = 0;
     cudaGetDevice(&dev);
     ctx_ = new ggml_backend_cuda_context(dev);
 }
 Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
+
+bool Context::reserve(std::string* err) {
+    auto& ctx = *(ggml_backend_cuda_context*) ctx_;
+    const size_t bytes = max_fixup_bytes(ctx.device);
+    if (bytes == 0) return true;
+    const bool ok = ctx.pool(ctx.device).reserve(bytes);
+    if (!ok && err != nullptr) {
+        *err = "mmq: could not pre-reserve " + std::to_string(bytes >> 20) +
+               " MiB stream-k fixup scratch; zero-scratch xy-tiling remains available";
+    }
+    return ok;
+}
+
+bool Context::try_alloc_scratch_for_test(size_t bytes) {
+    auto& ctx = *(ggml_backend_cuda_context*) ctx_;
+    size_t actual = 0;
+    void* p = ctx.pool(ctx.device).alloc(bytes, &actual);
+    if (p == nullptr) return false;
+    ctx.pool(ctx.device).free(p, actual);
+    return true;
+}
 
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;

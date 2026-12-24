@@ -137,7 +137,7 @@ int sessions(Context& context) {
         }
         // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed)
         st.pcie_frac = o.pcie_frac;
-        {
+        if (!o.diag_tier_frozen) {
             std::string how;
             const double bw = link_gbps(o.reproducible, &how);
             if (bw > 0.0 && !o.diag_fixed_experts) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);

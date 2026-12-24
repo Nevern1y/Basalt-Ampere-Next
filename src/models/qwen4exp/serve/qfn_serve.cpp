@@ -2,6 +2,7 @@
 // belong to, and the checks that run in place of serving.
 #include "basalt/model/batch_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/serve/runtime_policy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/session_engine.hpp"
 #include "qfn_session.hpp"
@@ -65,25 +66,40 @@ int QfnEngine::init_slots() {
     drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (QfnEngine::measure_link)
     auto& d = drive.d;
     const bool local = !multi_gpu && !peer.valid() && xpeers.empty() && !o.diag_fixed_experts && !o.diag_tier_frozen;
-    if (local && !o.reproducible && !o.pool_workers_given && !o.no_pool && !g.dense() &&
-        basalt::core::exp_flag("pool_auto") && src.complement_ready()) {
+    int sm_count = 0;
+    if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess) {
+        sm_count = 0;
+        (void) cudaGetLastError();
+    }
+    RuntimePolicyInput pol_in;
+    pol_in.local = local;
+    pol_in.reproducible = o.reproducible;
+    pol_in.xq_across = xq_across && !d.usage.empty();
+    pol_in.batch_adapt = batch_adapt;
+    pol_in.df_on = df_on;
+    pol_in.adapt_swaps_given = o.adapt_swaps_given;
+    pol_in.adapt_every_given = o.adapt_every_given;
+    pol_in.pool_workers_given = o.pool_workers_given;
+    pol_in.no_pool = o.no_pool;
+    pol_in.dense = g.dense();
+    pol_in.complement_ready = src.complement_ready();
+    pol_in.batch = o.batch;
+    pol_in.sm_count = sm_count;
+    const RuntimePolicy pol = RuntimePolicy::resolve(pol_in);
+    if (pol.pool_auto) {
         if (const char* key = std::getenv("BASALT_POOL_KEY")) {
             basalt::program::ProbeEnv env;
             if (probe_env(env).ok()) basalt::program::calibrate_pool(env, key);
         }
     }
-    d.shadow = local && basalt::core::exp_flag("queue_shadow") != 0;
-    auto_pace_ = local && batch_adapt && !o.reproducible && !o.adapt_swaps_given && !o.adapt_every_given &&
-                 o.batch == 1 && df_on && dflash2.adaptive() && basalt::core::exp_flag("swap_auto") != 0;
-    d.completion = local && !o.reproducible && basalt::core::exp_flag("queue_cost") != 0;
-    if (local && !o.reproducible && xq_across && !d.usage.empty() && basalt::core::exp_flag("vram_value") != 0)
-        d.repeats.assign(d.usage.size(), 0.0f);
+    d.shadow = pol.queue_shadow;
+    auto_pace_ = pol.swap_auto;
+    d.completion = pol.completion_planner;
+    if (pol.vram_value) d.repeats.assign(d.usage.size(), 0.0f);
     if (d.completion) link_times_.reserve(2 * (size_t) g.n_layers);
-    if (d.completion || d.shadow || !d.repeats.empty()) {
-        d.costs.resize((size_t) g.n_layers);
-        basalt::log::info("basalt serve", "completion planner %d, shadow %d, VRAM value %d, link %.2f GB/s",
-                          (int) d.completion, (int) d.shadow, (int) !d.repeats.empty(), d.bus_gbps);
-    }
+    if (d.completion || d.shadow || !d.repeats.empty()) d.costs.resize((size_t) g.n_layers);
+    ver.set_stage_policy(pol.host_stage_overlap, pol.host_stage_blocks, pol.completion_planner);
+    basalt::log::info("basalt serve", "%s, link %.2f GB/s", pol.summary().c_str(), d.bus_gbps);
     ver.set_staged_link(main_link_gbps > 0.0 ? main_link_gbps : basalt::kernels::kStagedLinkGBps);
     return 0;
 }

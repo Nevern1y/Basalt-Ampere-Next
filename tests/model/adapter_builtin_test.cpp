@@ -1,6 +1,8 @@
 // tests/model/adapter_builtin_test.cpp - the program's own registration: every adapter the build holds, once each, DeepSeek's
 // load error and the flags each model reports as lossy. Linking the models needs the CUDA runtime, so this runs where
 // that is installed; no GPU work.
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/model_format.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/builtin.hpp"
@@ -9,11 +11,23 @@
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#endif
 
 int main() {
     using namespace basalt;
@@ -146,6 +160,41 @@ int main() {
         check(all.size() == 3 && all[0].flag == "--relaxed-drafting" && all[1].effect == "--route-prior 1.5 changes expert routing" &&
                   all[2].effect == "--route-tail-skip 9 drops low-ranked missed experts",
               "qwen4exp: every lossy flag, bare ones at their defaults, in the warning order");
+        {
+            const auto o_def = q->make_options();
+            check(!q->finish_flags(*o_def) && o_def->kv == "fp16", "qwen4exp defaults empty --kv to fp16");
+            const auto o_q4 = q->make_options();
+            o_q4->kv = "q4";
+            check(!q->finish_flags(*o_q4) && o_q4->kv == "q4_0", "qwen4exp normalizes --kv q4 to q4_0");
+            const auto o_bad = q->make_options();
+            o_bad->kv = "bogus";
+            check(q->finish_flags(*o_bad).value_or(0) == 2, "qwen4exp rejects unknown --kv");
+            const auto o_sneg = q->make_options();
+            o_sneg->spec_given = true;
+            o_sneg->spec = -1;
+            check(q->finish_flags(*o_sneg).value_or(0) == 2, "qwen4exp rejects negative --spec");
+            const auto o_sbig = q->make_options();
+            o_sbig->spec_given = true;
+            o_sbig->spec = 9;
+            check(q->finish_flags(*o_sbig).value_or(0) == 2, "qwen4exp rejects --spec > 8");
+        }
+    }
+    if (const model::ModelAdapter* gl = model::find_adapter("glm5next")) {
+        const auto o_neg = gl->make_options();
+        o_neg->spec_given = true;
+        o_neg->spec = -1;
+        check(gl->finish_flags(*o_neg).value_or(0) == 2, "glm5next rejects negative --spec");
+        const auto o_nomtp = gl->make_options();
+        o_nomtp->spec_given = true;
+        o_nomtp->spec = 4;
+        check(!gl->finish_flags(*o_nomtp) && o_nomtp->spec == 0 && gl->planned_spec(*o_nomtp) == 0,
+              "glm5next disables --spec without mtp/experts");
+        const auto o_oracle = gl->make_options();
+        o_oracle->spec_given = true;
+        o_oracle->spec = 4;
+        o_oracle->spec_oracle = "oracle.ids";
+        check(!gl->finish_flags(*o_oracle) && o_oracle->spec == 2 && gl->planned_spec(*o_oracle) == 2,
+              "glm5next clamps --spec > 2 with oracle to 2");
     }
     // the routing flags of every mixture-of-experts model: the bare prior is the model's own; the tail skip needs the pack's
     // experts per token, so without a pack it is refused
@@ -201,6 +250,154 @@ int main() {
         }
         check(takes, "inkling2: a call with its argument keys sorted, as the template writes them, passes the tool grammar");
         gr::set_tool_form(saved);
+    }
+    if (model::find_adapter("qwen4exp") != nullptr) {
+        namespace fs = std::filesystem;
+        struct Sec {
+            std::string name;
+            std::string data;
+            uint64_t logical_bytes;
+        };
+        const auto write_v2 = [](const fs::path& p, const std::vector<Sec>& secs) {
+            using namespace core;
+            std::vector<char> file((size_t) kHeaderBytes, 0);
+            FileHeader h{};
+            std::memcpy(h.magic, kModelMagic, 8);
+            h.version = kModelVersion;
+            h.n_sections = (uint32_t) secs.size();
+            uint64_t cursor = kHeaderBytes;
+            bool seen_sparse = false;
+            for (size_t i = 0; i < secs.size(); ++i) {
+                const uint64_t off = (cursor + kSectionAlign - 1) / kSectionAlign * kSectionAlign;
+                const uint64_t logical = std::max<uint64_t>(secs[i].logical_bytes, secs[i].data.size());
+                if (!secs[i].data.empty() && !seen_sparse) {
+                    file.resize((size_t) off, 0);
+                    file.insert(file.end(), secs[i].data.begin(), secs[i].data.end());
+                } else if (logical > secs[i].data.size()) {
+                    seen_sparse = true;
+                }
+                SectionEntry e{};
+                std::memcpy(e.name, secs[i].name.data(), secs[i].name.size());
+                e.offset = off;
+                e.bytes = logical;
+                std::memcpy(file.data() + sizeof h + i * sizeof e, &e, sizeof e);
+                cursor = off + logical;
+            }
+            h.file_bytes = cursor;
+            std::memcpy(file.data(), &h, sizeof h);
+#ifdef _WIN32
+            HANDLE fh = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (fh == INVALID_HANDLE_VALUE) return false;
+            DWORD br = 0;
+            const bool sparse_ok = DeviceIoControl(fh, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &br, nullptr) != 0;
+            DWORD written = 0;
+            const bool write_ok = sparse_ok && WriteFile(fh, file.data(), (DWORD) file.size(), &written, nullptr) != 0 &&
+                                  written == (DWORD) file.size();
+            LARGE_INTEGER end{};
+            end.QuadPart = (LONGLONG) h.file_bytes;
+            const bool size_ok = write_ok && SetFilePointerEx(fh, end, nullptr, FILE_BEGIN) != 0 && SetEndOfFile(fh) != 0;
+            CloseHandle(fh);
+            return size_ok;
+#else
+            {
+                std::ofstream out(p, std::ios::binary);
+                out.write(file.data(), (std::streamsize) file.size());
+                if (!out) return false;
+            }
+            std::error_code ec;
+            fs::resize_file(p, h.file_bytes, ec);
+            return !ec;
+#endif
+        };
+        const fs::path td = fs::temp_directory_path() /
+            ("basalt-v8-inspect-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(td);
+        const uint64_t n_vocab = 248320;
+        const uint64_t embd_bytes = 2048ull * n_vocab * 2ull;
+        const uint64_t head_bytes = (2048ull / 32ull) * 34ull * n_vocab;
+        const uint64_t b_q6 = 512 * (2048 / 256 * 210) * 2 + 2048 * (512 / 32 * 34);
+        const uint64_t b_q4 = 512 * (2048 / 256 * 144) * 2 + 2048 * (512 / 32 * 24);
+        const uint64_t layer_exp = b_q6 + b_q4;
+        const uint64_t total_exp = 4 * layer_exp;
+        const std::string meta =
+            R"({"format":"basalt","name":"v8-synth","gguf_kv":{"general.architecture":"qwen4exp",)"
+            R"("qwen4exp.block_count":4,"qwen4exp.embedding_length":2048,"qwen4exp.attention.head_count":16,)"
+            R"("qwen4exp.attention.head_count_kv":2,"qwen4exp.ssm.time_step_rank":32,)"
+            R"("qwen4exp.attention.indexer.key_length":128,"qwen4exp.hyper_connection.low_rank":256,)"
+            R"("qwen4exp.expert_count":2,"qwen4exp.expert_used_count":2,)"
+            R"("qwen4exp.expert_feed_forward_length":512,"qwen4exp.context_length":4096},)"
+            R"("tensors":{"token_embd.weight":{"type":"BF16","type_id":30,"shape":[2048,248320],"bytes":)" +
+            std::to_string(embd_bytes) + R"(,"offset":0},)"
+            R"("output.weight":{"type":"Q8_0","type_id":8,"shape":[2048,248320],"bytes":)" +
+            std::to_string(head_bytes) + R"(,"offset":)" + std::to_string(embd_bytes) + R"(}}})";
+        const std::string dense(16, '\0');
+        const std::string dense_idx =
+            "# align 16 pool 16 tensors 1\n"
+            "output.weight 0 0 0 0 0 0 2048 248320 0 0 0 0 0 0 0 0 0 0\n";
+        const std::string hc8(16, '\0');
+        const std::string exps((size_t) total_exp, '\0');
+        std::string lay_ok =
+            "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 2, total " +
+            std::to_string(total_exp) + ")\n";
+        std::string lay_bad = lay_ok;
+        for (int l = 0; l < 4; ++l) {
+            const std::string hdr = std::to_string(l) + " 14 8 " + std::to_string((uint64_t) l * layer_exp) + " " +
+                                    std::to_string(b_q6) + " 14\n";
+            lay_ok += hdr + "e " + std::to_string(l) + " 1 12 7 12 " + std::to_string(b_q4) + "\n" +
+                      "e " + std::to_string(l) + " 0 14 8 14 " + std::to_string(b_q6) + "\n";
+            lay_bad += hdr + "e " + std::to_string(l) + " 0 14 8 14 " + std::to_string(b_q6) + "\n";
+        }
+        const fs::path ok_p = td / "v8_ok.basalt";
+        const fs::path bad_p = td / "v8_bad.basalt";
+        const uint64_t gg_bytes = embd_bytes + head_bytes;
+        check(write_v2(ok_p, {{"meta", meta, meta.size()}, {"dense", dense, dense.size()},
+                              {"dense.index", dense_idx, dense_idx.size()}, {"hc8", hc8, hc8.size()},
+                              {"experts", exps, exps.size()}, {"experts.layout", lay_ok, lay_ok.size()},
+                              {"gguf", "", gg_bytes}}),
+              "write sparse synthetic v8_ok.basalt");
+        check(write_v2(bad_p, {{"meta", meta, meta.size()}, {"dense", dense, dense.size()},
+                               {"dense.index", dense_idx, dense_idx.size()}, {"hc8", hc8, hc8.size()},
+                               {"experts", exps, exps.size()}, {"experts.layout", lay_bad, lay_bad.size()},
+                               {"gguf", "", gg_bytes}}),
+              "write sparse synthetic v8_bad.basalt");
+        const auto ok_res = models::check_pack(ok_p.string());
+        const auto bad_res = models::check_pack(bad_p.string());
+        check(ok_res.code.empty() && ok_res.single_gpu,
+              ("builtin::check_pack accepts valid v8 mixed-quant pack: " + ok_res.error).c_str());
+        check(!bad_res.code.empty(),
+              "builtin::check_pack rejects v8 pack missing an expert line");
+        // Verify qwen4exp describe_meta/check_pack reads n_vocab from token_embd.weight instead of hardcoding 248320.
+        const uint64_t small_v = 128;
+        const uint64_t s_embd = 2048ull * small_v * 2ull;
+        const uint64_t s_head = (2048ull / 32ull) * 34ull * small_v;
+        const std::string s_meta =
+            R"({"format":"basalt","name":"v8-custom-vocab","gguf_kv":{"general.architecture":"qwen4exp",)"
+            R"("qwen4exp.block_count":4,"qwen4exp.embedding_length":2048,"qwen4exp.attention.head_count":16,)"
+            R"("qwen4exp.attention.head_count_kv":2,"qwen4exp.ssm.time_step_rank":32,)"
+            R"("qwen4exp.attention.indexer.key_length":128,"qwen4exp.hyper_connection.low_rank":256,)"
+            R"("qwen4exp.expert_count":2,"qwen4exp.expert_used_count":2,)"
+            R"("qwen4exp.expert_feed_forward_length":512,"qwen4exp.context_length":4096},)"
+            R"("tensors":{"token_embd.weight":{"type":"BF16","type_id":30,"shape":[2048,128],"bytes":)" +
+            std::to_string(s_embd) + R"(,"offset":0},)"
+            R"("output.weight":{"type":"Q8_0","type_id":8,"shape":[2048,128],"bytes":)" +
+            std::to_string(s_head) + R"(,"offset":)" + std::to_string(s_embd) + R"(}}})";
+        const std::string s_dense_idx =
+            "# align 16 pool 16 tensors 1\n"
+            "output.weight 0 0 0 0 0 0 2048 128 0 0 0 0 0 0 0 0 0 0\n";
+        const fs::path custom_p = td / "v8_custom_vocab.basalt";
+        check(write_v2(custom_p, {{"meta", s_meta, s_meta.size()}, {"dense", dense, dense.size()},
+                                  {"dense.index", s_dense_idx, s_dense_idx.size()}, {"hc8", hc8, hc8.size()},
+                                  {"experts", exps, exps.size()}, {"experts.layout", lay_ok, lay_ok.size()},
+                                  {"gguf", "", s_embd + s_head}}),
+              "write synthetic v8_custom_vocab.basalt");
+        const auto custom_res = models::check_pack(custom_p.string());
+        check(custom_res.code.empty() && custom_res.single_gpu,
+              ("builtin::check_pack accepts v8 pack with custom n_vocab=128: " + custom_res.error).c_str());
+        check(core::gpu_budget_cap(4000, 3000) == 3000 && core::gpu_budget_cap(2000, 3000) == 2000 &&
+                  core::gpu_budget_cap(2000, UINT64_MAX) == 2000,
+              "gpu_budget_cap enforces minimum of CUDA free and WDDM local budget");
+        std::error_code ignored;
+        fs::remove_all(td, ignored);
     }
     return failures ? 1 : 0;
 }

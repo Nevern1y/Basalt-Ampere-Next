@@ -138,7 +138,8 @@ class ColorStream:
         return getattr(self._stream, name)
 
 
-def tail_file(buffer: LogBuffer, path: str, src: str = "eng", poll_s: float = 0.25, on_line=None, skip=None) -> None:
+def tail_file(buffer: LogBuffer, path: str, src: str = "eng", poll_s: float = 0.25, on_line=None, skip=None,
+              stop: threading.Event | None = None) -> None:
     """Follow a file from its end, adding complete lines to the buffer; waits for a missing file and rereads a
     shrunk one from the start."""
     try:
@@ -146,7 +147,7 @@ def tail_file(buffer: LogBuffer, path: str, src: str = "eng", poll_s: float = 0.
     except OSError:
         pos = 0
     partial = b""
-    while True:
+    while stop is None or not stop.is_set():
         try:
             size = os.path.getsize(path)
             if size < pos:
@@ -169,4 +170,7 @@ def tail_file(buffer: LogBuffer, path: str, src: str = "eng", poll_s: float = 0.
                 continue
         except OSError:
             pass
-        time.sleep(poll_s)
+        if stop is not None:
+            stop.wait(poll_s)
+        else:
+            time.sleep(poll_s)

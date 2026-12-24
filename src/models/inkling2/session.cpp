@@ -1364,10 +1364,18 @@ public:
     size_t kv_bytes_of(const VisitCache& c) const { return (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring); }
     size_t conv_ring_bytes() const { return (size_t) kConvRing * (2 * kKvHeads * kHeadDim + 2 * (size_t) g_.n_embd) * 4; }
 
-    size_t running_bytes() const override {
-        size_t n = 0;
-        for (const VisitCache& c : vc_) n += (c.ring ? 2 * kv_bytes_of(c) : 0) + conv_ring_bytes();
-        return n + dspark_.running_bytes();   // DSPARK HOOK
+    size_t checkpoint_ring_bytes(const VisitCache& c, int64_t pos) const {
+        const size_t cells = (size_t) std::min<int64_t>(c.cap, pos + kWindowRows);
+        return (size_t) kKvHeads * cells * visit_row_bytes(true);
+    }
+
+    size_t running_bytes() const override { return running_bytes_at(m_.context()); }
+
+    size_t running_bytes_at(int64_t pos) const override {
+        size_t n = vc_.size() * conv_ring_bytes();
+        for (const VisitCache& c : vc_)
+            if (c.ring) n += 2 * checkpoint_ring_bytes(c, pos);
+        return n + dspark_.running_bytes(pos);
     }
 
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
@@ -1383,10 +1391,9 @@ public:
             const VisitCache& c = vc_[i];
             std::vector<core::DeviceRegion>& to = slot_card_[i] ? st.peer_regions : st.regions;
             if (c.ring) {   // the cells the positions up to pos + kWindowRows sit in: the ring's first ones until it wraps
-                const size_t cells = (size_t) std::min<int64_t>(c.cap, pos + kWindowRows);
-                const size_t rb = visit_row_bytes(true);
-                to.push_back({c.k, (size_t) kKvHeads * cells * rb});
-                to.push_back({c.v, (size_t) kKvHeads * cells * rb});
+                const size_t bytes = checkpoint_ring_bytes(c, pos);
+                to.push_back({c.k, bytes});
+                to.push_back({c.v, bytes});
             }
             to.push_back({c.k_ring, kv_ring});
             to.push_back({c.v_ring, kv_ring});

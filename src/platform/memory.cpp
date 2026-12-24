@@ -52,10 +52,44 @@ void enable_privilege(LPCWSTR name) {
 }  // namespace
 #endif
 
+uint64_t win_soft_lock_cap(uint64_t requested, uint64_t avail_phys, uint64_t total_phys, uint64_t avail_commit) {
+    if (requested == 0) return 0;
+    constexpr uint64_t kMinFloor = 2ull << 30;
+    constexpr uint64_t kMaxFloor = 4ull << 30;
+    constexpr uint64_t kGran = 256ull << 20;
+    constexpr uint64_t kPage = 4096ull;
+    const uint64_t floor = std::clamp<uint64_t>(total_phys / 10, kMinFloor, kMaxFloor);
+    const uint64_t avail = std::min(avail_phys, avail_commit);
+    if (avail <= floor) return 0;
+    const uint64_t headroom = avail - floor;
+    if (headroom >= kGran) return std::min(requested, headroom & ~(kGran - 1));
+    if (requested < kGran) return std::min(requested, headroom & ~(kPage - 1));
+    return 0;
+}
+
 LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
 #if defined(_WIN32)
+    uint64_t target = bytes;
+    std::string cap_note;
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (GlobalMemoryStatusEx(&ms)) {
+        const uint64_t cap = win_soft_lock_cap(bytes, (uint64_t) ms.ullAvailPhys, (uint64_t) ms.ullTotalPhys,
+                                               (uint64_t) ms.ullAvailPageFile);
+        if (cap == 0) {
+            r.ok = false;
+            r.locked_bytes = 0;
+            r.note = "skipped VirtualLock to preserve OS/UI RAM and commit headroom";
+            return r;
+        }
+        if (cap < bytes) {
+            target = cap;
+            cap_note = "capped VirtualLock to " + std::to_string((unsigned long long) (target >> 20)) +
+                       " of " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB for OS/UI headroom";
+        }
+    }
     enable_privilege(L"SeIncreaseWorkingSetPrivilege");   // to raise this process's working set
     enable_privilege(L"SeLockMemoryPrivilege");          // and to lock pages in it
     HANDLE self = GetCurrentProcess();
@@ -69,7 +103,7 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
         quota_note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
     } else {
         const SIZE_T margin = (SIZE_T) 512 << 20;
-        const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
+        const SIZE_T new_min = min_ws + (SIZE_T) target + margin;
         const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
         // The minimum goes in as the hard limit: only a hard minimum keeps the locked pages from being trimmed back
         // out. The maximum stays soft, so the process can still grow past it.
@@ -81,12 +115,13 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
     // Chunked, because one call over the whole region loses everything past the first page that does not fit.
     const uint64_t chunk = progress ? 256ull << 20 : 1ull << 30;
     uint8_t* base = (uint8_t*) p;
-    for (uint64_t off = 0; off < bytes; off += chunk) {
-        const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
+    for (uint64_t off = 0; off < target; off += chunk) {
+        const uint64_t n = target - off < chunk ? target - off : chunk;
         if (!VirtualLock(base + off, (SIZE_T) n)) {
-            r.note = (quota_note.empty() ? "" : quota_note + "; ") + "VirtualLock stopped at " +
+            r.note = (cap_note.empty() ? "" : cap_note + "; ") +
+                     (quota_note.empty() ? "" : quota_note + "; ") + "VirtualLock stopped at " +
                      std::to_string((unsigned long long) (off >> 20)) + " of " +
-                     std::to_string((unsigned long long) (bytes >> 20)) + " MiB (error " +
+                     std::to_string((unsigned long long) (target >> 20)) + " MiB (error " +
                      std::to_string(GetLastError()) + ")";
             r.ok = off > 0;   // what it did lock stays locked; the rest of the region is merely pageable
             return r;
@@ -95,9 +130,10 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
         if (progress) progress(r.locked_bytes);
     }
     r.ok = true;
-    const std::string locked = std::to_string((unsigned long long) (bytes >> 20)) + " MiB";
-    r.note = quota_note.empty() ? "locked " + locked + " via working-set minimum + VirtualLock"
-                                : quota_note + "; locked " + locked + " with the quota already in place";
+    const std::string locked = std::to_string((unsigned long long) (target >> 20)) + " MiB";
+    r.note = (cap_note.empty() ? "" : cap_note + "; ") +
+             (quota_note.empty() ? "locked " + locked + " via working-set minimum + VirtualLock"
+                                 : quota_note + "; locked " + locked + " with the quota already in place");
     return r;
 #else
     if (!progress) {

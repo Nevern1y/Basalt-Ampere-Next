@@ -7,11 +7,14 @@
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <string>
 
@@ -288,31 +291,219 @@ bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
 
 // ================================ the model file ================================
 
+namespace {
+
+std::array<uint8_t, 32> sha256_bytes(const void* data, size_t len) {
+    static constexpr uint32_t kK[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+    auto rotr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); };
+    uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    auto compress = [&](const uint8_t* blk) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = ((uint32_t) blk[4 * i] << 24) | ((uint32_t) blk[4 * i + 1] << 16) |
+                   ((uint32_t) blk[4 * i + 2] << 8) | (uint32_t) blk[4 * i + 3];
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = hh + S1 + ch + kK[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    };
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    size_t rem = len;
+    while (rem >= 64) {
+        compress(p);
+        p += 64;
+        rem -= 64;
+    }
+    uint8_t tail[128] = {};
+    if (rem) std::memcpy(tail, p, rem);
+    tail[rem] = 0x80;
+    const size_t total_blk = (rem < 56) ? 64 : 128;
+    const uint64_t bits = static_cast<uint64_t>(len) * 8u;
+    for (int i = 0; i < 8; ++i) tail[total_blk - 1 - i] = static_cast<uint8_t>(bits >> (8 * i));
+    compress(tail);
+    if (total_blk == 128) compress(tail + 64);
+    std::array<uint8_t, 32> out{};
+    for (int i = 0; i < 8; ++i) {
+        out[4 * i] = static_cast<uint8_t>(h[i] >> 24);
+        out[4 * i + 1] = static_cast<uint8_t>(h[i] >> 16);
+        out[4 * i + 2] = static_cast<uint8_t>(h[i] >> 8);
+        out[4 * i + 3] = static_cast<uint8_t>(h[i]);
+    }
+    return out;
+}
+
+bool parse_hex32(const std::string& s, std::array<uint8_t, 32>& out) {
+    if (s.size() != 64) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < 32; ++i) {
+        const int hi = nib(s[2 * i]), lo = nib(s[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+bool all_zero(const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        if (p[i] != 0) return false;
+    return true;
+}
+
+bool read_file_header(const std::string& path, uint64_t& actual_size, std::vector<uint8_t>& head, std::string& err) {
+    if (!platform::file_size(path, actual_size)) { err = "cannot open " + path; return false; }
+    if (actual_size < kHeaderBytes) { err = path + ": not a .basalt model file (too short)"; return false; }
+    head.resize((size_t) kHeaderBytes);
+    const int fd = platform::open_fd_utf8(path);
+    if (fd < 0) { err = "cannot open " + path; return false; }
+    const bool ok = platform::pread_all(fd, head.data(), kHeaderBytes, 0);
+    platform::close_fd(fd);
+    if (!ok) { err = "cannot read the header of " + path; return false; }
+    return true;
+}
+
+bool parse_section_name(const SectionEntry& e, std::string& name) {
+    const size_t n = strnlen(e.name, sizeof e.name);
+    if (n == 0 || n == sizeof e.name) return false;
+    for (size_t i = n; i < sizeof e.name; ++i)
+        if (e.name[i] != 0) return false;
+    name.assign(e.name, n);
+    return true;
+}
+
+std::filesystem::path path_from_utf8(const std::string& s) {
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+std::string path_to_utf8(const std::filesystem::path& p) {
+    const std::u8string u = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u.data()), u.size());
+}
+
+// Parse part-1 sibling filename pattern `-(0*1).basalt` (case-insensitive extension, digit width >= 2).
+bool parse_part1_filename(const std::string& path, std::filesystem::path& dir, std::string& prefix,
+                          std::string& ext, int& width) {
+    namespace fs = std::filesystem;
+    const fs::path p = path_from_utf8(path);
+    dir = p.parent_path();
+    const std::string fname = path_to_utf8(p.filename());
+    const size_t dot = fname.rfind('.');
+    if (dot == std::string::npos) return false;
+    ext = fname.substr(dot);
+    std::string ext_l = ext;
+    std::transform(ext_l.begin(), ext_l.end(), ext_l.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    if (ext_l != ".basalt") return false;
+    const std::string stem = fname.substr(0, dot);
+    const size_t dash = stem.rfind('-');
+    if (dash == std::string::npos) return false;
+    const std::string digits = stem.substr(dash + 1);
+    if (digits.size() < 2 || digits.back() != '1') return false;
+    for (size_t i = 0; i + 1 < digits.size(); ++i)
+        if (digits[i] != '0') return false;
+    prefix = stem.substr(0, dash + 1);
+    width = (int) digits.size();
+    return true;
+}
+
+bool is_within_dir(const std::filesystem::path& child, const std::filesystem::path& dir) {
+    auto ci = child.begin();
+    auto di = dir.begin();
+    for (; di != dir.end(); ++di, ++ci) {
+        if (ci == child.end() || *ci != *di) return false;
+    }
+    return true;
+}
+
+struct TargetSection {
+    std::string name;
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+    std::array<uint8_t, 32> sha256{};
+};
+
+bool parse_target_header_sections(const std::string& target_path, uint64_t actual_size,
+                                  const std::vector<uint8_t>& head, FileHeader& th,
+                                  std::vector<TargetSection>& out, std::string& err) {
+    out.clear();
+    std::memcpy(&th, head.data(), sizeof th);
+    if (std::memcmp(th.magic, kModelMagic, sizeof kModelMagic) != 0) {
+        err = target_path + ": not a .basalt model file (bad magic)";
+        return false;
+    }
+    if (th.version != kModelVersion && th.version != kModelVersionV3) {
+        err = target_path + ": unsupported referenced .basalt version " + std::to_string(th.version);
+        return false;
+    }
+    if (th.n_sections > kMaxSections || th.file_bytes < kHeaderBytes || actual_size < th.file_bytes) {
+        err = target_path + ": invalid or truncated referenced .basalt header";
+        return false;
+    }
+    for (uint32_t i = 0; i < th.n_sections; ++i) {
+        SectionEntry e;
+        std::memcpy(&e, head.data() + sizeof(FileHeader) + (size_t) i * sizeof(SectionEntry), sizeof e);
+        std::string nm;
+        if (!parse_section_name(e, nm)) {
+            err = target_path + ": invalid section name in referenced .basalt";
+            return false;
+        }
+        TargetSection ts;
+        ts.name = std::move(nm);
+        ts.offset = e.offset;
+        ts.bytes = e.bytes;
+        std::memcpy(ts.sha256.data(), e.sha256, 32);
+        out.push_back(std::move(ts));
+    }
+    return true;
+}
+
+}  // namespace
+
 bool ModelFile::open(const std::string& path, std::string& err) {
     path_ = path;
+    version_ = 0;
+    file_bytes_ = 0;
+    part_paths_.clear();
     sections_.clear();
     meta_ = Json{};
     meta_loaded_ = false;
     uint64_t actual = 0;
-    if (!platform::file_size(path, actual)) { err = "cannot open " + path; return false; }
-    if (actual < kHeaderBytes) { err = path + ": not a .basalt model file (too short)"; return false; }
-    std::vector<uint8_t> head((size_t) kHeaderBytes);
-    {
-        const int fd = platform::open_fd_utf8(path);
-        if (fd < 0) { err = "cannot open " + path; return false; }
-        const bool ok = platform::pread_all(fd, head.data(), kHeaderBytes, 0);
-        platform::close_fd(fd);
-        if (!ok) { err = "cannot read the header of " + path; return false; }
-    }
+    std::vector<uint8_t> head;
+    if (!read_file_header(path, actual, head, err)) return false;
     FileHeader h;
     std::memcpy(&h, head.data(), sizeof h);
     if (std::memcmp(h.magic, kModelMagic, sizeof kModelMagic) != 0) {
         err = path + ": not a .basalt model file (bad magic)";
         return false;
     }
-    if (h.version != kModelVersion) {
-        err = path + ": .basalt version " + std::to_string(h.version) + ", this build reads version " +
-              std::to_string(kModelVersion) +
+    if (h.version != kModelVersion && h.version != kModelVersionV3) {
+        err = path + ": .basalt version " + std::to_string(h.version) + ", this build reads versions 2 and 3" +
               (h.version < kModelVersion ? "; upgrade it with tools/migrations/basalt_v1_to_v2.py" : "");
         return false;
     }
@@ -322,31 +513,292 @@ bool ModelFile::open(const std::string& path, std::string& err) {
         return false;
     }
     if (h.file_bytes < kHeaderBytes) { err = path + ": invalid declared file size"; return false; }
+    version_ = h.version;
     file_bytes_ = h.file_bytes;
+
+    std::vector<SectionEntry> raw_entries(h.n_sections);
     for (uint32_t i = 0; i < h.n_sections; ++i) {
-        SectionEntry e;
-        std::memcpy(&e, head.data() + sizeof(FileHeader) + (size_t) i * sizeof(SectionEntry), sizeof e);
-        Section s;
-        s.name.assign(e.name, strnlen(e.name, sizeof e.name));
-        s.offset = e.offset;
-        s.bytes = e.bytes;
-        if (s.offset % kSectionAlign != 0 || s.offset < kHeaderBytes || s.offset > file_bytes_ ||
-            s.bytes > file_bytes_ - s.offset) {
-            err = path + ": section '" + s.name + "' lies outside the file or is misaligned";
+        std::memcpy(&raw_entries[i], head.data() + sizeof(FileHeader) + (size_t) i * sizeof(SectionEntry),
+                    sizeof(SectionEntry));
+    }
+
+    if (h.version == kModelVersion) {
+        part_paths_.push_back(path_);
+        for (const SectionEntry& e : raw_entries) {
+            Section s;
+            if (!parse_section_name(e, s.name) || find(s.name)) {
+                err = path + ": invalid or duplicate section name";
+                return false;
+            }
+            s.path = path_;
+            s.offset = e.offset;
+            s.bytes = e.bytes;
+            s.part = 1;
+            std::memcpy(s.sha256, e.sha256, 32);
+            if (s.offset % kSectionAlign != 0 || s.offset < kHeaderBytes || s.offset > file_bytes_ ||
+                s.bytes > file_bytes_ - s.offset) {
+                err = path + ": section '" + s.name + "' lies outside the file or is misaligned";
+                return false;
+            }
+            if (s.name == "meta" && (!s.bytes || s.bytes > (64ull << 20))) {
+                err = path + ": invalid metadata size";
+                return false;
+            }
+            for (const auto& prev : sections_) {
+                if (s.bytes && prev.bytes && prev.offset < s.offset + s.bytes && s.offset < prev.offset + prev.bytes) {
+                    err = path + ": overlapping .basalt sections";
+                    return false;
+                }
+            }
+            sections_.push_back(std::move(s));
+        }
+        return true;
+    }
+
+    // ---- version 3: composite manifest sidecar or sibling multi-part pack
+    if (h.part_index < 1 || h.part_count < 1 || h.part_index > h.part_count) {
+        err = path + ": invalid v3 part_index/part_count (" + std::to_string(h.part_index) + "/" +
+              std::to_string(h.part_count) + ")";
+        return false;
+    }
+    if (h.part_index != 1) {
+        err = path + ": part " + std::to_string(h.part_index) + " of " + std::to_string(h.part_count) +
+              "; open part 1";
+        return false;
+    }
+    if ((h.flags & ~kV3FlagPartsManifest) != 0 || !all_zero(h.reserved, sizeof h.reserved)) {
+        err = path + ": unsupported v3 header flags or non-zero reserved bytes";
+        return false;
+    }
+
+    std::vector<uint64_t> part_sizes(h.part_count, 0);
+    std::vector<std::vector<TargetSection>> ext_tables(h.part_count);
+    part_paths_.assign(h.part_count, std::string());
+    part_paths_[0] = path_;
+    part_sizes[0] = h.file_bytes;
+    const bool has_manifest = (h.flags & kV3FlagPartsManifest) != 0;
+
+    if (has_manifest) {
+        const SectionEntry* parts_entry = nullptr;
+        for (const SectionEntry& e : raw_entries) {
+            std::string nm;
+            if (!parse_section_name(e, nm)) { err = path + ": invalid section name"; return false; }
+            if (nm == "parts") {
+                if (parts_entry != nullptr) { err = path + ": duplicate 'parts' manifest section"; return false; }
+                parts_entry = &e;
+            }
+        }
+        if (parts_entry == nullptr || parts_entry->part_index > 1 || parts_entry->offset < kHeaderBytes ||
+            parts_entry->offset % kSectionAlign != 0 || parts_entry->bytes == 0 ||
+            parts_entry->bytes > (1ull << 20) || parts_entry->offset > file_bytes_ ||
+            parts_entry->bytes > file_bytes_ - parts_entry->offset) {
+            err = path + ": missing or invalid local 'parts' manifest section";
             return false;
         }
-        if (s.name.empty() || s.name.size() == sizeof e.name ||
-            std::any_of(e.name + s.name.size(), e.name + sizeof e.name, [](char c) { return c != 0; }) || find(s.name)) {
+        std::vector<uint8_t> raw_manifest((size_t) parts_entry->bytes);
+        if (!read_range_at(FileRange(path_, parts_entry->offset, parts_entry->bytes), 0, raw_manifest.data(),
+                           parts_entry->bytes, err)) {
+            return false;
+        }
+        const auto msum = sha256_bytes(raw_manifest.data(), raw_manifest.size());
+        if (std::memcmp(msum.data(), parts_entry->sha256, 32) != 0) {
+            err = path + ": 'parts' manifest SHA-256 mismatch";
+            return false;
+        }
+        Json mj;
+        if (!parse_json((const char*) raw_manifest.data(), raw_manifest.size(), mj, err) || !mj.is_object()) {
+            err = path + ": invalid 'parts' manifest JSON";
+            return false;
+        }
+        const Json* ver = mj.get("version");
+        const Json* parr = mj.get("parts");
+        if (!ver || ver->type != Json::Type::Int || ver->neg || ver->u64() != 1 || !parr || !parr->is_array() ||
+            parr->count != parr->items.size()) {
+            err = path + ": unsupported 'parts' manifest schema";
+            return false;
+        }
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path base_dir = fs::weakly_canonical(path_from_utf8(path_).parent_path(), ec);
+        if (ec) { err = path + ": cannot resolve parent directory"; return false; }
+        for (const Json& item : parr->items) {
+            if (!item.is_object()) { err = path + ": invalid entry in 'parts' manifest"; return false; }
+            const Json* jp = item.get("part");
+            const Json* jpath = item.get("path");
+            const Json* jbytes = item.get("file_bytes");
+            const Json* jsha = item.get("header_sha256");
+            if (!jp || jp->type != Json::Type::Int || jp->neg || jp->u64() < 2 || jp->u64() > h.part_count ||
+                !jpath || !jpath->is_string() || jpath->s.empty() || jpath->s.find('\0') != std::string::npos ||
+                !jbytes || jbytes->type != Json::Type::Int || jbytes->neg || jbytes->u64() < kHeaderBytes ||
+                !jsha || !jsha->is_string()) {
+                err = path + ": malformed part descriptor in 'parts' manifest";
+                return false;
+            }
+            const uint32_t pnum = (uint32_t) jp->u64();
+            if (!part_paths_[pnum - 1].empty()) {
+                err = path + ": duplicate part " + std::to_string(pnum) + " in 'parts' manifest";
+                return false;
+            }
+            std::array<uint8_t, 32> want_sha{};
+            if (!parse_hex32(jsha->s, want_sha)) {
+                err = path + ": invalid header_sha256 for part " + std::to_string(pnum);
+                return false;
+            }
+            const fs::path ref_p = path_from_utf8(jpath->s);
+            fs::path resolved;
+            if (ref_p.is_relative()) {
+                for (const auto& comp : ref_p) {
+                    if (comp == "..") {
+                        err = path + ": relative path traversal rejected in 'parts' manifest";
+                        return false;
+                    }
+                }
+                resolved = fs::canonical(base_dir / ref_p, ec);
+                if (ec || !is_within_dir(resolved, base_dir)) {
+                    err = path + ": relative part path escapes directory or is missing: " + jpath->s;
+                    return false;
+                }
+            } else {
+                resolved = fs::canonical(ref_p, ec);
+                if (ec) {
+                    err = path + ": referenced part missing: " + jpath->s;
+                    return false;
+                }
+            }
+            const std::string resolved_str = path_to_utf8(resolved);
+            uint64_t t_actual = 0;
+            std::vector<uint8_t> t_head;
+            if (!read_file_header(resolved_str, t_actual, t_head, err)) return false;
+            if (t_actual < jbytes->u64()) {
+                err = resolved_str + ": truncated referenced part";
+                return false;
+            }
+            const auto got_sha = sha256_bytes(t_head.data(), t_head.size());
+            if (got_sha != want_sha) {
+                err = resolved_str + ": referenced source header SHA-256 mismatch (source changed)";
+                return false;
+            }
+            FileHeader th{};
+            if (!parse_target_header_sections(resolved_str, t_actual, t_head, th, ext_tables[pnum - 1], err)) {
+                return false;
+            }
+            if (th.file_bytes != jbytes->u64()) {
+                err = resolved_str + ": referenced part file_bytes mismatch";
+                return false;
+            }
+            part_paths_[pnum - 1] = resolved_str;
+            part_sizes[pnum - 1] = th.file_bytes;
+        }
+    } else if (h.part_count > 1) {
+        std::filesystem::path dir;
+        std::string prefix, ext;
+        int width = 0;
+        if (!parse_part1_filename(path_, dir, prefix, ext, width)) {
+            err = path + ": multi-part v3 part 1 filename must end in -01.basalt (or -001.basalt, ...)";
+            return false;
+        }
+        for (uint32_t p = 2; p <= h.part_count; ++p) {
+            char numbuf[32];
+            std::snprintf(numbuf, sizeof numbuf, "%0*u", width, p);
+            const std::string sib = path_to_utf8(dir / path_from_utf8(prefix + numbuf + ext));
+            uint64_t s_actual = 0;
+            if (!platform::file_size(sib, s_actual)) {
+                err = sib + ": missing";
+                return false;
+            }
+            std::vector<uint8_t> s_head;
+            if (!read_file_header(sib, s_actual, s_head, err)) return false;
+            FileHeader sh{};
+            std::memcpy(&sh, s_head.data(), sizeof sh);
+            if (std::memcmp(sh.magic, kModelMagic, sizeof kModelMagic) != 0 || sh.version != kModelVersionV3 ||
+                sh.part_index != p || sh.part_count != h.part_count ||
+                std::memcmp(sh.pack_id, h.pack_id, sizeof h.pack_id) != 0) {
+                err = sib + ": not this pack";
+                return false;
+            }
+            if (sh.file_bytes < kHeaderBytes || s_actual < sh.file_bytes) {
+                err = sib + ": truncated";
+                return false;
+            }
+            if (sh.n_sections > kMaxSections) {
+                err = sib + ": invalid section table in part " + std::to_string(p);
+                return false;
+            }
+            for (uint32_t i = 0; i < sh.n_sections; ++i) {
+                SectionEntry se;
+                std::memcpy(&se, s_head.data() + sizeof(FileHeader) + (size_t) i * sizeof(SectionEntry), sizeof se);
+                TargetSection ts;
+                if (!parse_section_name(se, ts.name)) {
+                    err = sib + ": invalid section name";
+                    return false;
+                }
+                ts.offset = se.offset;
+                ts.bytes = se.bytes;
+                std::memcpy(ts.sha256.data(), se.sha256, 32);
+                ext_tables[p - 1].push_back(std::move(ts));
+            }
+            part_paths_[p - 1] = sib;
+            part_sizes[p - 1] = sh.file_bytes;
+        }
+    }
+
+    for (const SectionEntry& e : raw_entries) {
+        Section s;
+        if (!parse_section_name(e, s.name) || find(s.name)) {
             err = path + ": invalid or duplicate section name";
             return false;
+        }
+        if (e.flags != 0 || !all_zero(e.reserved, sizeof e.reserved)) {
+            err = path + ": unsupported flags or non-zero reserved bytes in section '" + s.name + "'";
+            return false;
+        }
+        const uint32_t sec_part = (e.part_index == 0) ? 1u : e.part_index;
+        if (sec_part < 1 || sec_part > h.part_count || part_paths_[sec_part - 1].empty()) {
+            err = path + ": section '" + s.name + "' references undeclared part " + std::to_string(sec_part);
+            return false;
+        }
+        const uint64_t pbytes = part_sizes[sec_part - 1];
+        s.path = part_paths_[sec_part - 1];
+        s.offset = e.offset;
+        s.bytes = e.bytes;
+        s.part = sec_part;
+        std::memcpy(s.sha256, e.sha256, 32);
+        if (s.offset % kSectionAlign != 0 || s.offset < kHeaderBytes || s.offset > pbytes ||
+            s.bytes > pbytes - s.offset) {
+            err = path + ": section '" + s.name + "' lies outside part " + std::to_string(sec_part) +
+                  " or is misaligned";
+            return false;
+        }
+        if (sec_part >= 2) {
+            const auto& table = ext_tables[sec_part - 1];
+            if (has_manifest) {
+                const auto it = std::find_if(table.begin(), table.end(), [&](const TargetSection& ts) {
+                    return ts.offset == s.offset && ts.bytes == s.bytes &&
+                           std::memcmp(ts.sha256.data(), s.sha256, 32) == 0;
+                });
+                if (it == table.end()) {
+                    err = path + ": external section '" + s.name + "' does not match any section in " + s.path;
+                    return false;
+                }
+            } else if (!table.empty()) {
+                const auto it = std::find_if(table.begin(), table.end(), [&](const TargetSection& ts) {
+                    return ts.name == s.name && ts.offset == s.offset && ts.bytes == s.bytes &&
+                           std::memcmp(ts.sha256.data(), s.sha256, 32) == 0;
+                });
+                if (it == table.end()) {
+                    err = path + ": section '" + s.name + "' disagrees with part " + std::to_string(sec_part);
+                    return false;
+                }
+            }
         }
         if (s.name == "meta" && (!s.bytes || s.bytes > (64ull << 20))) {
             err = path + ": invalid metadata size";
             return false;
         }
         for (const auto& prev : sections_) {
-            if (s.bytes && prev.bytes && prev.offset < s.offset + s.bytes && s.offset < prev.offset + prev.bytes) {
-                err = path + ": overlapping .basalt sections";
+            if (prev.part == s.part && s.bytes && prev.bytes &&
+                prev.offset < s.offset + s.bytes && s.offset < prev.offset + prev.bytes) {
+                err = path + ": overlapping .basalt sections in part " + std::to_string(s.part);
                 return false;
             }
         }
@@ -365,7 +817,7 @@ FileRange ModelFile::range(const std::string& name) const {
     const Section* s = find(name);
     // an empty section reads as absent (a zero size would mean "to the end of the file")
     if (s == nullptr || s->bytes == 0) return {};
-    return FileRange(path_, s->offset, s->bytes);
+    return FileRange(s->path, s->offset, s->bytes);
 }
 
 bool ModelFile::read(const std::string& name, std::vector<uint8_t>& out, std::string& err) const {
@@ -373,7 +825,7 @@ bool ModelFile::read(const std::string& name, std::vector<uint8_t>& out, std::st
     if (s == nullptr) { err = path_ + " has no '" + name + "' section"; return false; }
     out.resize((size_t) s->bytes);
     if (s->bytes == 0) return true;
-    return read_range_at(FileRange(path_, s->offset, s->bytes), 0, out.data(), s->bytes, err);
+    return read_range_at(FileRange(s->path, s->offset, s->bytes), 0, out.data(), s->bytes, err);
 }
 
 bool ModelFile::load_meta(std::string& err) {
@@ -421,16 +873,37 @@ bool ModelFile::register_gguf_view(std::string& err) const {
         return false;
     }
     auto view = std::make_shared<VirtualGguf>();
+    view->part_paths.push_back(path_);
+    auto part_for_path = [&](const std::string& p) -> uint32_t {
+        for (size_t i = 0; i < view->part_paths.size(); ++i)
+            if (view->part_paths[i] == p) return (uint32_t) i;
+        view->part_paths.push_back(p);
+        return (uint32_t) (view->part_paths.size() - 1);
+    };
     for (const auto& [k, v] : kv->members) view->meta.emplace(k, meta_value(v));
     auto is_nonneg_int = [](const Json* j) { return j != nullptr && j->type == Json::Type::Int && !j->neg; };
     for (const auto& [name, t] : tensors->members) {
         const Json* type_id = t.get("type_id");
         const Json* shape = t.get("shape");
         const Json* off = t.get("offset");
-        if (gg == nullptr || !is_nonneg_int(type_id) || type_id->u64() > std::numeric_limits<uint32_t>::max() ||
+        if (!is_nonneg_int(type_id) || type_id->u64() > std::numeric_limits<uint32_t>::max() ||
             shape == nullptr || !shape->is_array() || !is_nonneg_int(off) ||
             shape->items.empty() || shape->items.size() > 4 || shape->count != shape->items.size()) {
-            err = path_ + ": meta.tensors['" + name + "'] is malformed (or there is no gguf section)";
+            err = path_ + ": meta.tensors['" + name + "'] is malformed";
+            return false;
+        }
+        // a tensor may name another section (the Engram table or gguf_ampere); its offset is relative to that section
+        const Section* sec = gg;
+        if (const Json* sn = t.get("section")) {
+            if (!sn->is_string()) { err = path_ + ": invalid tensor section"; return false; }
+            sec = find(sn->s);
+            if (sec == nullptr) {
+                err = path_ + ": tensor " + name + " names a missing section " + sn->s;
+                return false;
+            }
+        }
+        if (sec == nullptr) {
+            err = path_ + ": meta.tensors['" + name + "'] has no backing section (missing gguf)";
             return false;
         }
         TensorInfo ti;
@@ -443,16 +916,6 @@ bool ModelFile::register_gguf_view(std::string& err) const {
             ti.shape.push_back(d.u64());
         }
         ti.type = (uint32_t) type_id->u64();
-        // a tensor may name another section (the Engram table); its offset is relative to that section
-        const Section* sec = gg;
-        if (const Json* sn = t.get("section")) {
-            if (!sn->is_string()) { err = path_ + ": invalid tensor section"; return false; }
-            sec = find(sn->s);
-            if (sec == nullptr) {
-                err = path_ + ": tensor " + name + " names a missing section " + sn->s;
-                return false;
-            }
-        }
         int be = 0, bb = 0;
         const bool known = tensor_block_geometry(ti, be, bb);
         const uint64_t expected = known ? tensor_payload_bytes(ti) : 0;
@@ -466,6 +929,7 @@ bool ModelFile::register_gguf_view(std::string& err) const {
                 return false;
             }
         }
+        ti.part = part_for_path(sec->path);
         ti.offset = sec->offset + off->u64();
         view->tensors.push_back(std::move(ti));
     }

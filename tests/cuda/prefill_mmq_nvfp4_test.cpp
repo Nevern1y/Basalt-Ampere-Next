@@ -412,6 +412,26 @@ int main(int argc, char** argv) {
         }
         cudaStream_t s;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+        {
+            mmq::Context oom_ctx;
+            std::string rerr;
+            if (!oom_ctx.reserve(&rerr)) {
+                std::fprintf(stderr, "prefill_mmq_nvfp4_test: reserve failed: %s\n", rerr.c_str());
+                cudaStreamDestroy(s);
+                return 1;
+            }
+            if (oom_ctx.try_alloc_scratch_for_test(1024ull << 30)) {
+                std::fprintf(stderr, "prefill_mmq_nvfp4_test: impossible 1 TiB scratch alloc unexpectedly succeeded\n");
+                cudaStreamDestroy(s);
+                return 1;
+            }
+            if (cudaGetLastError() != cudaSuccess) {
+                std::fprintf(stderr, "prefill_mmq_nvfp4_test: CUDA error leaked after MMQ scratch OOM\n");
+                cudaStreamDestroy(s);
+                return 1;
+            }
+            std::printf("mmq_oom: reserve + 1 TiB OOM refusal ok (no abort, clean CUDA state)\n");
+        }
         const int rc = parity(s);
         if (do_bench) bench(s);
         cudaStreamDestroy(s);

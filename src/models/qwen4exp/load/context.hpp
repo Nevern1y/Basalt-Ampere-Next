@@ -131,6 +131,7 @@ struct Context {
     std::function<int64_t()> lend_pct_for_share;
     int64_t* auto_lend_pct = nullptr;
     const int64_t* kMaxAutoChunk = nullptr;
+    int64_t* min_auto_chunk = nullptr;
     int64_t* auto_ceiling = nullptr;
     std::function<int()> open_peer;   ///< 0, or the start's exit code
     const bool* adapt_fast_on = nullptr;

@@ -794,7 +794,7 @@ public:
         for (int c = 0; c < 2; ++c) {
             set_card(c);
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) avail[c] += free_b;
+            if (core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess) avail[c] += free_b;
             if (tier_)
                 for (const auto& sc : tier_->slots_by_card()) avail[c] += (uint64_t) sc.bytes;
         }
@@ -2418,27 +2418,31 @@ private:
     bool ring_open(int want_cap = 0, bool allow_shrink = false) {
         const size_t past = expert_past();
         int cap = std::clamp(want_cap > 0 ? want_cap : g_.n_expert, kRingMinExperts, g_.n_expert);
-        if (cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) != cudaSuccess) {
-            cudaGetLastError();
-            ring_ = nullptr;
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess) return false;
+        const uint64_t free_floor = tier_ ? tier_->free_floor() : 0;
+        const uint64_t floor = free_floor + (64ull << 20);
+        if (stride_ == 0 || free_b <= floor + past) return false;
+        int fit = (int) ((free_b - floor - past) / (2 * stride_));
+        fit = std::min(fit, cap) / kStageExperts * kStageExperts;
+        if (cap > fit) {
             if (!allow_shrink) return false;
-            size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
-            const uint64_t floor = (tier_ ? tier_->free_floor() : 0) + (64ull << 20);
-            if (free_b <= floor + past || stride_ == 0) return false;
-            int fit = (int) ((free_b - floor - past) / (2 * stride_));
-            fit = std::min(fit, cap) / kStageExperts * kStageExperts;
-            while (fit >= kRingMinExperts) {
-                if (cudaMalloc((void**) &ring_, expert_ring_bytes(fit)) == cudaSuccess) {
-                    cap = fit;
-                    break;
-                }
+            cap = fit;
+        }
+        while (cap >= kRingMinExperts) {
+            if (cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) == cudaSuccess) {
+                size_t after_free = 0;
+                if (core::gpu_spendable_mem_info(&after_free, &total_b) == cudaSuccess && after_free >= free_floor) break;
+                cudaFree(ring_);
+                ring_ = nullptr;
+            } else {
                 cudaGetLastError();
                 ring_ = nullptr;
-                fit -= kStageExperts;
             }
-            if (!ring_) return false;
+            if (!allow_shrink) break;
+            cap -= kStageExperts;
         }
+        if (!ring_) return false;
         if (cudaMemset((uint8_t*) ring_ + 2 * (size_t) cap * stride_, 0, past) != cudaSuccess) {
             cudaGetLastError();
             cudaFree(ring_);

@@ -116,7 +116,8 @@ public:
             if (basalt::core::device_pci_bus_id(d, bus)) ids += (ids.empty() ? "" : ",") + bus;
         }
         const std::string quant = basalt::program::identify_pack(model_file).quant;
-        return "quant=" + quant + " gpus=" + ids + " ";
+        return "quant=" + quant + " gpus=" + ids + " " + (o.kv.empty() ? "" : "kv=" + o.kv + " ") +
+               (o.plan_drafter.empty() ? "" : "drafter=" + o.plan_drafter + " ");
     }
     int init_after_input() override {
         if (!reserve_checkpoints()) return 1;
@@ -248,8 +249,8 @@ public:
         const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
             if (at_exit) disk.flush();   // one image in RAM at a time
             const int64_t positions = (int64_t) ids.size();
-            if (!disk.fits(session().running_bytes() + session().cells_bytes(positions))) return;   // no copy the writer drops
-            const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
+            const uint64_t snapshot = session().running_bytes_at(positions) + session().cells_bytes(positions);
+            if (!disk.fits(snapshot)) return;   // no copy the writer drops
             if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
             basalt::core::SavedConversation image;
             std::string se;
@@ -320,7 +321,7 @@ public:
 
         const bool has_conv = b >= 0 ? (bs[(size_t) b].cached && !ids.empty()) : !ids.empty();
         const int64_t positions = has_conv ? (int64_t) ids.size() : 0;
-        const size_t cell_est = has_conv ? (session().running_bytes() + session().cells_bytes(positions) +
+        const size_t cell_est = has_conv ? (session().running_bytes_at(positions) + session().cells_bytes(positions) +
                                 ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey)) : 0;
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20,
                                          disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
@@ -484,7 +485,8 @@ public:
         for (auto& c : checks) {
             if (c.source != ConvCheckpoint::kPeriodic || c.ids.empty() || !c.imgs.empty() ||
                 (int64_t) c.ids.size() < o.conversation_cache_min_tokens || c.ids.size() >= live.size() ||
-                (prefix && c.ids.size() <= prefix->ids.size()) || c.packed().size() != session().running_bytes()) continue;
+                (prefix && c.ids.size() <= prefix->ids.size()) ||
+                c.packed().size() != session().running_bytes_at((int64_t) c.ids.size())) continue;
             const size_t n = session().cells_bytes((int64_t) c.ids.size());
             if (n && held <= ((size_t) o.conversation_cache_mib << 20) &&
                 n + c.bytes() <= ((size_t) o.conversation_cache_mib << 20) - held &&
@@ -535,7 +537,7 @@ public:
         // chain. Account its storage in the cache, but do not charge it as new RAM.
         const bool move_chain = kept == 0;
         auto reuse = conversations->take_reuse(&session());
-        const size_t state = session().running_bytes();
+        const size_t state = session().running_bytes_at(positions);
         const size_t cells = session().cells_bytes(positions);
         const size_t peak = reuse.kv.empty() ? 0 : session().retained_peak(reuse, positions);
         // Don't hold a long discarded suffix just to avoid copying a much shorter branch.
@@ -769,7 +771,7 @@ public:
         const int active = active_;
         set_active(b >= 0 ? b : 0);
         const int64_t tokens = (int64_t) ids.size();
-        const size_t est = session().running_bytes() + session().cells_bytes(tokens) + ids.size() * sizeof(int32_t) +
+        const size_t est = session().running_bytes_at(tokens) + session().cells_bytes(tokens) + ids.size() * sizeof(int32_t) +
                            imgs.size() * sizeof(ImgKey);
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
                                          basalt::platform::ram_reserve()});
@@ -1215,8 +1217,10 @@ private:
         runtime_.conversations->limit_reuse(0);
         const int64_t positions = (int64_t) incoming->live.ids.size();
         // a conversation stored by a build whose running state had another layout is read again, not mounted
-        bool sized = incoming->live.packed().size() == rt_.session().running_bytes();
-        for (const ConvCheckpoint& c : incoming->checkpoints) sized = sized && c.packed().size() == rt_.session().running_bytes();
+        const auto fits = [&](const ConvCheckpoint& c) {
+            return c.packed().size() == rt_.session().running_bytes_at((int64_t) c.ids.size());
+        };
+        const bool sized = fits(incoming->live) && std::all_of(incoming->checkpoints.begin(), incoming->checkpoints.end(), fits);
         basalt::model::Result r = sized ? rt_.session().restore_cells(incoming->kv, positions)
                                         : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
         // A rewind mounts its own running state below; do not upload the discarded leaf first.

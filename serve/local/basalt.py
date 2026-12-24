@@ -112,20 +112,77 @@ def _layout(mf, meta, pack, sizes):
     quants = set()
     largest_layer = 0
     if pack['experts']:
-        layout = modelfile.checked_section(mf, 'experts.layout', 1 << 20)
-        seen = set()
-        for line in layout.decode().splitlines():
-            if not line.strip() or line.startswith('#'):
+        layout = modelfile.checked_section(mf, 'experts.layout', 4 << 20)
+        version = 0
+        layers_seen: dict[int, dict] = {}
+        e_lines: list[tuple[int, int, int, int, int, int]] = []
+        for raw in layout.decode().splitlines():
+            line = raw.strip()
+            if not line:
                 continue
-            layer, gate, down, offset, blob, *extra = map(int, line.split())
-            if (layer in seen or not 0 <= layer < pack['layers'] or blob <= 0 or offset < 0
-                    or offset + pack['experts'] * blob > sizes.get('experts', 0)):
+            if line.startswith('#'):
+                if line.startswith('# experts v'):
+                    ver_tok = line[len('# experts v'):].split(':', 1)[0].split()[0]
+                    if not ver_tok.isdigit():
+                        raise ValueError('invalid experts.layout version header')
+                    version = int(ver_tok)
+                    if not 1 <= version <= 8 or layers_seen:
+                        raise ValueError(f'unsupported experts.layout version v{version}')
+                continue
+            parts = line.split()
+            if parts[0] == 'e':
+                if version < 8 or len(parts) != 7:
+                    raise ValueError('invalid experts.layout per-expert line')
+                el, ex, gt, dt, ut, blob = map(int, parts[1:])
+                if (not 0 <= el < pack['layers'] or not 0 <= ex < pack['experts'] or blob <= 0
+                        or min(gt, dt, ut) < 0 or max(gt, dt, ut) > 255):
+                    raise ValueError('invalid experts.layout per-expert entry')
+                e_lines.append((el, ex, gt, dt, ut, blob))
+                continue
+            if version >= 7:
+                if len(parts) < 6:
+                    raise ValueError('experts.layout v7+ line missing up_type')
+                layer, gate, down, offset, blob, up = map(int, parts[:6])
+            else:
+                if len(parts) < 5:
+                    raise ValueError('invalid experts.layout layer line')
+                layer, gate, down, offset, blob = map(int, parts[:5])
+                up = gate
+            if (layer in layers_seen or not 0 <= layer < pack['layers'] or blob <= 0 or offset < 0
+                    or min(gate, up, down) < 0 or max(gate, up, down) > 255):
                 raise ValueError('invalid experts.layout layer or extent')
-            seen.add(layer)
-            largest_layer = max(largest_layer, pack['experts'] * blob)
-            quants.update((gate, down, *extra))
-        if not seen:
+            layers_seen[layer] = dict(gate=gate, up=up, down=down, offset=offset, max_blob=blob, e={})
+            quants.update((gate, up, down))
+        if not layers_seen:
             raise ValueError('empty expert layout')
+        for el, ex, gt, dt, ut, blob in e_lines:
+            rec = layers_seen.get(el)
+            if rec is None:
+                raise ValueError('experts.layout per-expert line before its layer line')
+            if ex in rec['e'] or blob > rec['max_blob']:
+                raise ValueError('duplicate or oversized per-expert entry in experts.layout')
+            rec['e'][ex] = (gt, dt, ut, blob)
+            quants.update((gt, ut, dt))
+        sec_size = sizes.get('experts', 0)
+        at = 0
+        for layer in range(pack['layers']):
+            rec = layers_seen.get(layer)
+            if rec is None or rec['offset'] != at:
+                raise ValueError('experts.layout layers missing or not contiguous')
+            if rec['e']:
+                if len(rec['e']) != pack['experts']:
+                    raise ValueError('experts.layout missing per-expert entry')
+                if max(b for _, _, _, b in rec['e'].values()) != rec['max_blob']:
+                    raise ValueError('experts.layout layer max_blob mismatch')
+                layer_bytes = sum(b for _, _, _, b in rec['e'].values())
+            else:
+                layer_bytes = pack['experts'] * rec['max_blob']
+            if at + layer_bytes > sec_size:
+                raise ValueError('experts.layout extends past experts section')
+            largest_layer = max(largest_layer, layer_bytes)
+            at += layer_bytes
+        if at != sec_size:
+            raise ValueError('experts.layout does not cover experts section')
     return sorted(kinds), sorted(quants), largest_layer
 
 
@@ -209,13 +266,13 @@ def _plan(path, args):
     if not cards:
         raise Problem('unsupported_gpu', 'Native Basalt needs a visible CUDA GPU')
     env['CUDA_VISIBLE_DEVICES'] = ','.join(c['uuid'] for c in cards)
-    gpu = ['--gpu-plan', *_gpu_args(args, cards)]
+    gpu = ['--gpu-plan', '--serve', *_gpu_args(args, cards)]
     first = _probe(path, args, gpu, env)
     _map_cards(cards, first, args)
     ram = psutil.virtual_memory()
     available = ram.available >> 20
     resources = {**sizes, 'experts.max_layer_bytes': largest_layer}
-    result = admission.budget(args, pack, meta, resources, cards, available, modern, adapter)
+    result = admission.budget(args, pack, meta, resources, cards, available, modern, adapter, first)
     result.update(experts=pack['experts'])
     profile, digest = _profile(args, result)
     cold = not profile and '--resident-experts' in result['flags']
@@ -230,10 +287,27 @@ def _plan(path, args):
         extra.extend(('--' + key, str(value)))
     extra.extend(('--grammar', 'on'))
     answer = _probe(path, args, [*gpu, *result['flags'], *extra], env)
+    # Keep the solo path when the adapter already runs one session. An elastic pool may
+    # otherwise open additional sessions not priced by this launcher's one-slot budget.
+    if args.max_running is None and answer.get('slots', 1) > 1:
+        result['flags'] += ['--max-running', '1']
+        answer = _probe(path, args, [*gpu, *result['flags'], *extra], env)
     if answer['cards'] != first['cards'] or answer['max_context'] != result['context']:
         raise Problem('unsupported_feature', 'Native adapter did not preserve the requested devices or context')
-    if answer['spec'] != (result['spec'] if result['spec'] >= 2 else 0):
+    result['slots'] = answer.get('slots', args.max_running or 1)
+    if (result['slots'] != (args.max_running or 1) or answer.get('vision', result['vision']) != result['vision']
+            or (answer['kv'] or 'adapter') != result['kv']):
+        raise Problem('unsupported_feature', 'Native adapter changed the slot, vision or KV settings')
+    if answer['spec'] != result['spec']:
         raise Problem('unsupported_feature', 'Speculation not supported for this pack or window; use --spec 0')
+    if 'drafter' in answer:
+        reported_drafter = answer['drafter'] or ''
+        if result['spec'] >= 2:
+            if reported_drafter and result['drafter'] not in ('', 'adapter') and reported_drafter != result['drafter']:
+                raise Problem('unsupported_feature', 'Native adapter changed the drafter setting')
+            result['drafter'] = reported_drafter or result['drafter']
+        else:
+            result['drafter'] = ''
     features.append('json_schema')
     requirements = dict(architecture=pack['arch'], quant=pack['quant'], context=result['context'], devices=cards,
                         host_mib=result['host_mib'], available_mib=available, estimate=True)

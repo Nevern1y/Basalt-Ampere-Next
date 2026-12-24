@@ -364,12 +364,6 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     return true;
 }
 
-size_t native_act_stride() {
-    size_t n = kNativeActBytes;
-    for (const NativeFmt& f : expert_layout().fmt) n = std::max(n, f.act_bytes);
-    return (n + 63) / 64 * 64;
-}
-
 namespace {
 
 void quantize_act(int act_type, const float* x, void* dst, int64_t n) {

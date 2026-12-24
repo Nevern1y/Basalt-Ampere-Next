@@ -60,7 +60,7 @@ bool QfnEngine::home_given_up(int64_t live, std::string& e) {
     std::vector<uint8_t*> dst;
     if (!src.homes_take(give, e, dst)) return false;
     for (size_t k = 0; k < give.size(); ++k) {
-        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(give[k].first);
+        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(give[k].first, give[k].second);
         if (cudaMemcpyAsync(dst[k], xcache.device_slot(slots[k]), bytes, cudaMemcpyDeviceToHost, 0) != cudaSuccess) {
             e = std::string("copying an expert to RAM failed: ") + cudaGetErrorString(cudaGetLastError());
             (void) cudaDeviceSynchronize();   // queued copies stop writing before their regions are freed
@@ -83,16 +83,7 @@ bool QfnEngine::home_given_up(int64_t live, std::string& e) {
 }
 
 uint64_t QfnEngine::device_room(size_t free_bytes) {
-    wddm_room_ = UINT64_MAX;
-    if constexpr (basalt::platform::kBoundHostRegistration) {
-        cudaDeviceProp prop{};
-        int dev = 0;
-        uint64_t room = 0;
-        std::string note;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-            basalt::platform::pin_budget(room, note, prop.luid, prop.luidDeviceNodeMask, false, true)) wddm_room_ = room;
-    }
-    return std::min<uint64_t>(free_bytes, wddm_room_);
+    return basalt::core::gpu_spendable_room(free_bytes, &wddm_room_);
 }
 
 void QfnEngine::check_pressure() {
@@ -206,7 +197,7 @@ bool QfnEngine::resize_cache(int64_t mib, std::string& e, bool for_sleep) {
                 e = "VRAM: refilling the cache failed: an expert has no RAM copy";
                 return false;
             }
-            fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer)});
+            fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_size(layer, pick % g.n_expert)});
             host_res[(size_t) pick] = slot;
         }
         // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it

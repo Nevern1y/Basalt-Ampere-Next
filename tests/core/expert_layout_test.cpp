@@ -9,6 +9,7 @@
 //      cannot share a layer refused.
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include <cstdio>
 #include <fstream>
@@ -24,9 +25,10 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++g_fail;
 }
 
-bool load(const std::string& text, int64_t n_layers, int64_t n_expert, std::string& err) {
+bool load(const std::string& text, int64_t n_layers, int64_t n_expert, std::string& err,
+          int64_t h = 2560, int64_t ff = 640) {
     err.clear();
-    return basalt::kernels::cpu::expert_layout_load_text(text, n_layers, n_expert, err, 2560, 640);
+    return basalt::kernels::cpu::expert_layout_load_text(text, n_layers, n_expert, err, h, ff);
 }
 
 std::string read_file(const std::string& path) {
@@ -95,7 +97,7 @@ void refusals() {
     check(load(layout(5, blob, ""), 2, 512, err), "a v5 layout loads" + (err.empty() ? "" : ": " + err));
     check(load(layout(3, blob, " 100 200 300 shard.gguf"), 2, 512, err),
           "columns past the fifth are ignored" + (err.empty() ? "" : ": " + err));
-    check(!load(layout(8, blob, ""), 2, 512, err) && err.find("v8") != std::string::npos, "v8 is refused");
+    check(!load(layout(9, blob, ""), 2, 512, err) && err.find("v9") != std::string::npos, "v9 is refused");
     // NVFP4: the blob carries a 16-byte FP32 scale tail after down, counted in the blob size
     basalt::kernels::cpu::NativeFmt nv;
     check(basalt::kernels::cpu::native_fmt(40, 40, 2560, 640, nv, err) && nv.tail == 16 &&
@@ -136,6 +138,81 @@ void mixed() {
               !c::native_fmt(22, 42, 2560, 640, x, err, 0.f, 8),
           "Q2_0, NVFP4 or another activation format beside a different type is refused");
 }
+
+// ---- 4. v8: per-expert mixed quant types and sizes
+void per_expert() {
+    namespace c = basalt::kernels::cpu;
+    std::string err;
+    c::NativeFmt f_q4k_q51, f_q6k_q80, f_iq4xs_q4k;
+    const bool ok = c::native_fmt(12, 7, 2560, 512, f_q4k_q51, err) &&
+                    c::native_fmt(14, 8, 2560, 512, f_q6k_q80, err) &&
+                    c::native_fmt(23, 12, 2560, 512, f_iq4xs_q4k, err);
+    check(ok && f_q6k_q80.bytes > f_q4k_q51.bytes && f_q4k_q51.bytes > f_iq4xs_q4k.bytes,
+          "v8 test formats (Q6_K/Q8_0, Q4_K/Q5_1, IQ4_XS/Q4_K) strictly ordered" + (err.empty() ? "" : ": " + err));
+    if (!ok) return;
+    const uint64_t l0_total = f_q6k_q80.bytes + f_q4k_q51.bytes + f_iq4xs_q4k.bytes;
+    const uint64_t l1_total = 3 * f_q4k_q51.bytes;
+    std::ostringstream os;
+    os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 3, total "
+       << (l0_total + l1_total) << ")\n";
+    os << "0 14 8 0 " << f_q6k_q80.bytes << " 14\n";
+    os << "e 0 2 23 12 23 " << f_iq4xs_q4k.bytes << "\n";
+    os << "e 0 0 14 8 14 " << f_q6k_q80.bytes << "\n";
+    os << "e 0 1 12 7 12 " << f_q4k_q51.bytes << "\n";
+    os << "1 12 7 " << l0_total << " " << f_q4k_q51.bytes << " 12\n";
+    check(load(os.str(), 2, 3, err, 2560, 512), "a v8 mixed per-expert + uniform layout loads" + (err.empty() ? "" : ": " + err));
+    const ExpertLayout& L = c::expert_layout();
+    check(L.version == 8 && L.has_per_expert(0) && !L.has_per_expert(1) && L.any_per_expert() &&
+              L.total == l0_total + l1_total && L.max_blob == f_q6k_q80.bytes &&
+              L.blob_offset(0, 0) == 0 && L.blob_offset(0, 1) == f_q6k_q80.bytes &&
+              L.blob_offset(0, 2) == f_q6k_q80.bytes + f_q4k_q51.bytes &&
+              L.blob_size(0, 1) == f_q4k_q51.bytes && L.gu_type(0, 2) == 23 && L.d_type(0, 2) == 12 &&
+              L.blob_offset(1, 2) == l0_total + 2 * f_q4k_q51.bytes && L.layer_total_bytes(0) == l0_total,
+          "v8 per-expert offsets, sizes, types, and totals match");
+    // Missing expert line refused
+    std::string bad = os.str();
+    bad.erase(bad.find("e 0 1"), bad.find('\n', bad.find("e 0 1")) - bad.find("e 0 1") + 1);
+    check(!load(bad, 2, 3, err, 2560, 512), "v8 layer missing an expert line is refused");
+    // Duplicate expert line refused
+    std::string dup = os.str();
+    dup += "e 0 1 12 7 12 " + std::to_string(f_q4k_q51.bytes) + "\n";
+    check(!load(dup, 2, 3, err, 2560, 512), "v8 layer duplicate expert line is refused");
+    // max_blob mismatch refused
+    std::string bad_max = os.str();
+    const std::string needle = "0 14 8 0 " + std::to_string(f_q6k_q80.bytes);
+    const std::string repl = "0 14 8 0 " + std::to_string(f_q6k_q80.bytes + 16);
+    bad_max.replace(bad_max.find(needle), needle.size(), repl);
+    check(!load(bad_max, 2, 3, err, 2560, 512), "v8 layer max_blob mismatch is refused");
+    // e line in v7 refused
+    std::string bad_v7 = "# experts v7: x (n_expert 3, total 0)\n0 12 7 0 " + std::to_string(f_q4k_q51.bytes) +
+                         " 12\ne 0 0 12 7 12 " + std::to_string(f_q4k_q51.bytes) + "\n";
+    check(!load(bad_v7, 1, 3, err, 2560, 512), "v8 'e' line under v7 header is refused");
+}
+
+void activation_stride() {
+    namespace c = basalt::kernels::cpu;
+    if constexpr (!basalt::platform::kX86) return;  // EXL3 is x86-only
+    c::NativeFmt q6, exl;
+    std::string err;
+    if (!c::native_fmt(14, 8, 2048, 512, q6, err) || !c::native_fmt(164, 164, 2048, 512, exl, err)) {
+        check(false, err);
+        return;
+    }
+    // The smaller blob needs the larger input: floats, not Q8_K. The layer header alone is insufficient.
+    std::ostringstream text;
+    text << "# experts v8: (n_expert 2)\n0 14 8 0 " << q6.bytes << " 14\n"
+         << "e 0 0 14 8 14 " << q6.bytes << "\ne 0 1 164 164 164 " << exl.bytes << "\n";
+    check(load(text.str(), 1, 2, err, 2048, 512) && c::native_act_stride() == 2048 * sizeof(float),
+          "activation rows fit a non-representative EXL3 expert");
+    check(!load(layout(7, q6.bytes + 1, " 14", 2, "14 8"), 2, 2, err, 2048, 512) &&
+              c::native_act_stride() == 2048 * sizeof(float), "rejected layout keeps the previous stride");
+    check(load(layout(7, q6.bytes, " 14", 2, "14 8"), 2, 2, err, 2048, 512) &&
+              c::native_act_stride() == c::kNativeActBytes, "reloading a quantized pack releases the wide stride");
+    check(load(layout(7, exl.bytes, " 164", 2, "164 164"), 2, 2, err, 2048, 512) &&
+              c::native_act_stride() == 2048 * sizeof(float), "uniform EXL3 needs float rows too");
+    c::expert_layout_none(2);
+    check(c::native_act_stride() == c::kNativeActBytes, "a dense model drops the preceding expert stride");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -147,6 +224,8 @@ int main(int argc, char** argv) {
     real_layouts(argv[1]);
     refusals();
     mixed();
+    per_expert();
+    activation_stride();
     std::printf(g_fail ? "expert_layout_test: %d FAILED\n" : "expert_layout_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -236,6 +236,7 @@ class DeepseekParser:
 
 class DeepSeek41(Dialect):
     name = "deepseek41"
+    has_builtin_template = True
     # the encoder: DSML tools with several invokes per block, effort 1-100 or low/high/max, a system message,
     # and `drop_thinking` (off keeps earlier turns' thinking)
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,

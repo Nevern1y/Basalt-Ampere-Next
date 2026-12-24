@@ -23,7 +23,7 @@ class LauncherParser(argparse.ArgumentParser):
         super().error(message)
 
 
-def _configured(parser, args):
+def _configured(parser, args, overrides):
     """Reuse v2 paths, precedence and list syntax. Keep server-only settings in basalt serve."""
     raw = read_config(str(args.config))
     entries = raw['models']
@@ -54,10 +54,12 @@ def _configured(parser, args):
                 argv += ['--vision', value]
             else:
                 argv.extend(option_words(where, key, value, known[name], base))
-    return parser.parse_args(argv + sys.argv[1:])
+    return parser.parse_args(argv + overrides)
 
 
-def arguments():
+def arguments(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
     parser = LauncherParser(description='Basalt Ampere Next | local inference', allow_abbrev=False)
     parser.add_argument('--config', type=Path, help='v2 configuration with launcher settings')
     parser.add_argument('--entry', help='alias to choose from --config')
@@ -106,12 +108,12 @@ def arguments():
     parser.add_argument('--download', action='store_true', help='download only the selected artifact and its dependencies')
     parser.add_argument('--download-dir', type=Path, default=ROOT / 'models')
     parser.add_argument('--examples', action='store_true', help='list pinned public examples without network access')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.config:
         if args.repo or args.install or args.examples:
             parser.error('--config selects a local model, not a download or installation')
         try:
-            args = _configured(parser, args)
+            args = _configured(parser, args, argv)
         except (TypeError, ValueError) as exc:
             parser.error(str(exc))
     elif args.entry:

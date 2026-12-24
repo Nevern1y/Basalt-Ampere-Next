@@ -289,7 +289,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             return false;
         }
         const uint64_t bias_bytes = (uint64_t) PLE_N_HEADS * hd * 2;
-        const uint64_t payload = impl_->file->file_size() - impl_->file->data_start();
+        const uint64_t payload = impl_->file->tensor_file_size(*b) - impl_->file->data_start();
         if (b->offset > payload || bias_bytes > payload - b->offset) {
             err = "per_layer_token_embd.head_bias lies outside " + gguf_path;
             close();
@@ -336,7 +336,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     // A shard may hold other tensors too (Swift 1.5's shard 1 holds layers 0-12 and the table): the table must
     // then fit inside the file at its own offset; alone in its shard (the original's shard 2) it fills it exactly.
     const uint64_t need = impl_->n_rows * (uint64_t) impl_->rb;
-    const uint64_t have = impl_->file->file_size() - impl_->file->data_start();
+    const uint64_t have = impl_->file->tensor_file_size(*t) - impl_->file->data_start();
     const bool alone = impl_->file->tensors().size() == 1;
     if (alone ? need != have : t->offset + need > have) {
         char buf[256];
@@ -353,12 +353,13 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
+        const std::string table_path = impl_->file->tensor_path(*t);
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
         const uint64_t n_rows = impl_->n_rows;
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
-        if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err,
+        if (!impl_->reader.open(table_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err,
                                 impl_->rb)) {
             close();
             return false;
@@ -369,12 +370,13 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
         // Stage through PleReader::open_ram so --ple-io ram gets 2 MiB-aligned anonymous THP backing (with
         // file-mapping fallback) instead of a 4 KiB-stuck mlocked file view, shared with DeepSeek-V4.1 and Hy4-flash.
+        const std::string table_path = impl_->file->tensor_path(*t);
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
         const uint64_t n_rows = impl_->n_rows;
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
-        if (!impl_->reader.open_ram(gguf_path, table_offset, n_rows, err, impl_->rb, /*lock=*/true)) {
+        if (!impl_->reader.open_ram(table_path, table_offset, n_rows, err, impl_->rb, /*lock=*/true)) {
             close();
             return false;
         }

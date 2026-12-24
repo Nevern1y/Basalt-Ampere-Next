@@ -15,6 +15,7 @@ from serve import ROOT
 from serve.handler import RequestBody, BadBody, HTTP_BODY_S, request_path
 from serve.local import Problem
 from serve.local.catalog import runner
+from serve.local.stream_result import GenerationResult
 from serve.security import FORWARDING_HEADERS, FORWARDING_PREFIXES
 
 WEB = ROOT / 'serve/web'
@@ -209,10 +210,26 @@ class Gateway(RequestBody):
                                'images': 'vision' in facts.get('features', []), **native, 'api_key': False,
                                'backend': facts.get('backend'), 'state': summary['state'], 'generated': summary['generated']})
         if path == '/v1/status':
+            default_plan = ({
+                'context': facts.get('context'),
+                'max_context': facts.get('context'),
+                'slots': facts.get('slots'),
+                'kv': facts.get('kv'),
+                'spec': facts.get('spec'),
+                'drafter': facts.get('drafter') or None,
+                'vision': facts.get('vision'),
+                'gpu_mode': facts.get('gpu_mode'),
+                'devices': facts.get('devices'),
+            } if item else None)
             status = {'service': 'basalt', 'models': models, 'model': alias, 'backend': facts.get('backend'),
                       'loaded': summary['state'] == 'ready', 'loading': summary['state'] == 'loading',
                       'context': {'native': facts.get('context')}, 'vision': {'enabled': 'vision' in facts.get('features', [])},
-                      **native, 'local': summary}
+                      'launch_plan': default_plan, **native,
+                      'requested': facts.get('requested'),
+                      'actual': native.get('actual') if summary['state'] == 'ready' else None,
+                      'local': summary}
+            if native.get('launch_plan') is None:
+                status['launch_plan'] = default_plan
             if loaded:
                 status['status'] = 'loaded'
             return self._json(status)
@@ -223,6 +240,7 @@ class Gateway(RequestBody):
     def _relay(self, worker, raw, generate):
         conn = http.client.HTTPConnection('127.0.0.1', worker.port, timeout=1800)
         done = threading.Event()
+        cancelled = False
         try:
             headers = worker.headers
             for name, value in self.headers.items():
@@ -233,8 +251,10 @@ class Gateway(RequestBody):
             assert sock is not None
 
             def disconnect():
+                nonlocal cancelled
                 while not done.wait(.2):
                     if self._client_gone():
+                        cancelled = True
                         try:
                             sock.shutdown(socket.SHUT_RDWR)
                         except OSError:
@@ -257,17 +277,19 @@ class Gateway(RequestBody):
                 self.sent = True
                 # Preserve streaming and backpressure without buffering or re-encoding completions.
                 # A 200 may be followed by an SSE error, an interrupted stream, or no output.
-                streaming = 'text/event-stream' in (response.getheader('Content-Type') or '')
-                tail = b''
+                manager = self.local.library.manager
+                result = None
+                if generate and response.status == 200 and not manager.generated:
+                    streaming = response.headers.get_content_type() == 'text/event-stream'
+                    result = GenerationResult(request_path(self.path), streaming)
                 while block := response.read1(65536):
                     self.wfile.write(block)
-                    if generate:
-                        tail = (tail + block[-1024:])[-1024:]
-                success = (b'[DONE]' in tail or b'response.completed' in tail or b'message_stop' in tail
-                           or b'response.incomplete' in tail) if streaming else bool(tail) and not response.length
-                if generate and success and response.status == 200:
-                    with self.local.library.manager.lock:
-                        self.local.library.manager.generated = True
+                    if result:
+                        result.feed(block)
+                if result and not cancelled and not response.length and result.success():
+                    with manager.lock:
+                        if manager.worker is worker:
+                            manager.generated = True
         finally:
             done.set()
             conn.close()

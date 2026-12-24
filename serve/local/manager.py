@@ -64,6 +64,7 @@ class Worker:
         self.selection = selection
         self.resources = ExitStack()
         self.process: subprocess.Popen | None = None
+        self.actual_at_load = None
         self.key = secrets.token_hex(32)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
@@ -71,6 +72,10 @@ class Worker:
 
     def alive(self):
         return self.process is not None and self.process.poll() is None
+
+    def _command(self):
+        item = self.selection
+        return runner(item.backend).command(item.path, item.args, item.facts, self.port)
 
     def start(self, stopping):
         item = self.selection
@@ -80,7 +85,7 @@ class Worker:
         home.mkdir(parents=True, exist_ok=True)
         temp = Path(self.resources.enter_context(tempfile.TemporaryDirectory(dir=folder)))
         env = _environment(item, home, temp)
-        args = runner(item.backend).command(item.path, item.args, item.facts, self.port)
+        args = self._command()
         if item.backend == 'basalt':
             keyfile = temp / 'access'
             keyfile.write_text(self.key, encoding='ascii')
@@ -176,6 +181,8 @@ class Worker:
 
 
 class Manager:
+    worker_type = Worker
+
     def __init__(self):
         self.lock = threading.RLock()
         self.start_lock = threading.Lock()
@@ -196,6 +203,7 @@ class Manager:
                 self.state = 'error'
                 self.error = 'Worker exited; unload or retry the model'
             return dict(state=self.state, generated=self.generated, active=self.active, changing=self.changing,
+                        actual_at_load=self.worker.actual_at_load if self.worker and self.state == 'ready' else None,
                         error=self.error, plan=self.selected.facts if self.selected else None)
 
     def _stop(self):
@@ -272,12 +280,21 @@ class Manager:
                     worker = self.worker = None
                 self.selected = item
             if worker is None:
-                worker = Worker(self.selected)
+                worker = self.worker_type(self.selected)
                 worker.start(self.stopping)
             if load and self.selected.backend == 'basalt':
                 code, result = worker.fetch('POST', '/v1/load', timeout=900)
                 if code != 200:
                     raise Problem('load_failed', str(result.get('error', {}).get('message', 'Engine refused load')))
+                if not result.get('loaded') or result.get('context', {}).get('native') != self.selected.facts['context']:
+                    raise Problem('load_failed', 'Native engine did not load the planned context')
+                actual = result.get('actual')
+                if isinstance(actual, dict):
+                    if actual.get('slots') != self.selected.facts['slots']:
+                        raise Problem('load_failed', 'Native engine did not preserve the planned slot count')
+                    if actual.get('vision') != self.selected.facts['vision']:
+                        raise Problem('load_failed', 'Native engine did not preserve the planned vision setting')
+                worker.actual_at_load = actual
             with self.lock:
                 self.worker = worker
                 self.state = 'ready' if load else 'registered'

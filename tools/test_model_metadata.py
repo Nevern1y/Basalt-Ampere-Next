@@ -1,6 +1,8 @@
 """docs/models/models.json, which other sites read: well formed, and one entry for every model of the engine's model registry."""
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,3 +29,22 @@ def test_entries():
         assert m["maxContext"] > 0 and m["maxGpus"] >= 1 and isinstance(m["expertsInRam"], bool), m["id"]
         assert m["pack"] is None or m["pack"].startswith("https://huggingface.co/"), m["id"]
         assert (ROOT / "docs/models" / m["guide"]).is_file(), m["id"]
+
+
+def test_matches_binary_capabilities():
+    binary = Path(os.environ.get("BASALT_ENGINE_BIN") or (ROOT / "bin" / ("basalt.exe" if os.name == "nt" else "basalt")))
+    if not binary.is_file():
+        return
+    caps = json.loads(subprocess.check_output([str(binary), "--capabilities"], text=True, encoding="utf-8"))
+    shapes = {shape["model"]: (model, shape) for model in caps["models"] for shape in model["shapes"]}
+    assert set(shapes) == {entry["id"] for entry in MODELS}
+    assert len(MODELS) == len(shapes)
+    for entry in MODELS:
+        model, shape = shapes[entry["id"]]
+        assert model["registered"] == model["compiled"], entry["id"]
+        assert (entry["type"] == "moe") == (shape["experts"] != 0), entry["id"]
+        if not model["registered"]:
+            continue
+        assert model["max_slots"] >= 1, entry["id"]
+        assert entry["maxGpus"] <= max(1, *model["max_cards"].values()), entry["id"]
+        assert ("image" not in entry["input"]) or model["vision"], entry["id"]
