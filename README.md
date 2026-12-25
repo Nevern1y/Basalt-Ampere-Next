@@ -82,14 +82,14 @@ See [docs/compatibility.md](docs/compatibility.md) for formats, KV modes, verifi
 
 ## Download
 
-[**v0.2.0-rc2**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.2.0-rc2) · Latest release candidate · Python 3.12 x64
+[**v0.3.0-beta.1**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.3.0-beta.1) · Latest beta · Python 3.12 x64
 
 | Platform | Native CUDA target | Portable package | Checksum |
 | :--- | :--- | :--- | :--- |
-| **Windows x64** | SM 86 · 89 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc2/Basalt-Ampere-Next-v0.2.0-rc2-windows-x64.zip) · 561 MiB | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc2/Basalt-Ampere-Next-v0.2.0-rc2-windows-x64.zip.sha256) |
-| **Linux x64** | SM 86 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc2/Basalt-Ampere-Next-v0.2.0-rc2-linux-x64.zip) · 104 MiB | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.2.0-rc2/Basalt-Ampere-Next-v0.2.0-rc2-linux-x64.zip.sha256) |
+| **Windows x64** | SM 86 · 89 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.1/Basalt-Ampere-Next-v0.3.0-beta.1-windows-x64.zip) · 561 MiB | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.1/Basalt-Ampere-Next-v0.3.0-beta.1-windows-x64.zip.sha256) |
+| **Linux x64** | SM 86 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.1/Basalt-Ampere-Next-v0.3.0-beta.1-linux-x64.zip) · 104 MiB | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.1/Basalt-Ampere-Next-v0.3.0-beta.1-linux-x64.zip.sha256) |
 
-Extract the ZIP into a new folder. Model weights are separate. For native inference, check the [GPU and driver requirements](docs/platforms.md). Previous releases ([v0.2.0-rc1](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.2.0-rc1), [v0.1.0](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.1.0)) remain available for rollback.
+Extract the ZIP into a new folder. Model weights are separate. For native inference, check the [GPU and driver requirements](docs/platforms.md). Previous releases ([v0.2.0-rc2](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.2.0-rc2), [v0.2.0-rc1](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.2.0-rc1), [v0.1.0](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.1.0)) remain available for rollback.
 
 ## Quick start
 
