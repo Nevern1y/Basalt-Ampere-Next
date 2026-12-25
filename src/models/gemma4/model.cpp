@@ -414,7 +414,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
     const uint64_t asked = req.vram_reserve_mib > 0 ? (uint64_t) req.vram_reserve_mib * kMiB : kCardSpare;
     card_spare_ = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t spare = card_spare_ + vision_room;
@@ -438,7 +438,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                              shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 2, kv_, mxfp8_experts_, pooled_) -
                              shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 1, kv_, mxfp8_experts_, pooled_);
         const uint64_t base = session_bytes(g, 0, kv_) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 0, kv_, mxfp8_experts_, pooled_) + spare + least;
-        const int64_t fits = free_b > base ? (int64_t) ((free_b - base) / per) : 0;
+        const int64_t fits = (free_b > base && per > 0) ? (int64_t) ((free_b - base) / per) : 0;
         return fail("--max-context " + std::to_string(want) + " needs " + std::to_string((need + least) >> 20) +
                     " MiB beside the weights, " + std::to_string(free_b >> 20) + " MiB are free: at most about " + std::to_string(fits) +
                     " positions fit (a smaller --max-context, --kv fp8 or a lower --max-running)");
@@ -534,7 +534,7 @@ int Gemma4Model::window_rows() const { return (pooled_ || !pack_.geo.moe()) && !
 
 uint64_t Gemma4Model::pool_room() const {
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
     return free_b > pool_spare_ ? free_b - pool_spare_ : 0;
 }
 
@@ -545,7 +545,7 @@ bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
         parked_ = true;
     }
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
     if (free_b >= bytes + card_spare_) return true;
     refill();
     err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB beside the card's " +
@@ -556,14 +556,14 @@ bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
 
 void Gemma4Model::refill() {
     if (!parked_) return;
-    parked_ = false;
     std::string err;
     if (prompt_ && !prompt_->unpark(err)) {
-        // no prompt may run without them: the card is out of memory it just had
+        // Keep parked_ = true so a subsequent retry can bring the buffers back instead of aborting the process.
         basalt::log::error("basalt gemma4", "the prompt path's buffers lent to the image encoder cannot come back to the card: %s",
                            err.c_str());
-        std::abort();
+        return;
     }
+    parked_ = false;
 }
 
 }  // namespace basalt::models::gemma4

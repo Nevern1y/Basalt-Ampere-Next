@@ -176,10 +176,16 @@ public:
             std::istringstream kvs(line.substr(10));
             for (std::string kv; kvs >> kv;) {
                 const int v = kv.rfind("workers=", 0) == 0 ? std::atoi(kv.c_str() + 8) : -1;
-                if (v >= 1) env.pool->set_active_workers(v);
+                if (v >= 1) {
+                    if (env.pool == nullptr) e = "PROBE set workers: no CPU expert pool";
+                    else env.pool->set_active_workers(v);
+                }
                 else if (const basalt::model::Result r = session().probe_command("PROBE set " + kv); !r.ok()) e = r.message;
             }
-            if (e.empty()) std::printf("PROBE end workers=%d\n", env.pool->active_workers());
+            if (e.empty()) {
+                if (env.pool != nullptr) std::printf("PROBE end workers=%d\n", env.pool->active_workers());
+                else std::printf("PROBE end\n");
+            }
         } else if (line == "PROBE rates") {
             basalt::program::probe_rates(env, stdout, e);
         } else if (const basalt::model::Result r = session().probe_command(line); !r.ok()) {
@@ -1351,7 +1357,8 @@ bool SessionRuntime::swap_in(int b) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
-    if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
+    const basalt::model::Result br = pool_back(b, want, true);
+    if (!br.ok()) return false;
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
     basalt::core::RunningState rs;
     if (r.ok()) r = s.running_state(sl.p, false, rs);
@@ -1360,6 +1367,7 @@ bool SessionRuntime::swap_in(int b) {
     if (r.ok()) r = s.running_restored(sl.p, sl.swap_state.data());
     if (r.ok() && (int64_t) sl.ids.size() >= sl.p) r = s.set_history(sl.ids.data(), sl.p);
     if (!r.ok()) {
+        s.kv_trim(0);
         basalt::log::warn("basalt serve", "KV pool: slot %d could not resume (%s)", b, r.message.c_str());
         return false;
     }

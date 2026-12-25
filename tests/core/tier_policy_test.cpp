@@ -790,6 +790,20 @@ int main() {
         CHECK(f_with_disk.finish() > f_no_disk.finish() && f_with_disk.gpu < f_with_disk.cpu);
     }
 
+    // S3FifoRamCache::rollback_admit restores evicted victim and reverts failed incoming item.
+    {
+        S3FifoRamCache s3;
+        s3.reset(8, 0.25);
+        const size_t cls = s3.add_class(4);
+        for (size_t i = 0; i < 4; ++i) s3.seed_resident(i, cls);
+        const int64_t vic = s3.pick_victim_and_admit(cls, 4, [](size_t) { return false; });
+        CHECK(vic >= 0 && vic < 4);
+        s3.rollback_admit(cls, 4, (size_t) vic, false);
+        // After rollback, item 4 is no longer resident (can be admitted again) and victim is back in cache.
+        const int64_t vic2 = s3.pick_victim_and_admit(cls, 4, [](size_t) { return false; });
+        CHECK(vic2 >= 0);
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;

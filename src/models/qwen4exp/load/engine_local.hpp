@@ -173,6 +173,21 @@ struct GpuStage {
     cudaEvent_t adapt_ev = nullptr;
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
+    GpuStage() = default;
+    GpuStage(const GpuStage&) = delete;
+    GpuStage& operator=(const GpuStage&) = delete;
+    ~GpuStage() {
+        if (d_res == nullptr && mrope == nullptr && adapt_ev == nullptr && adapt_stream == nullptr && stream == nullptr)
+            return;
+        const basalt::core::OnDevice on(dev);
+        if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
+        if (stream != nullptr) (void) cudaStreamSynchronize(stream);
+        if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
+        if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
+        if (stream != nullptr) { cudaStreamDestroy(stream); stream = nullptr; }
+        if (d_res != nullptr) { cudaFree(d_res); d_res = nullptr; }
+        if (mrope != nullptr) { cudaFree(mrope); mrope = nullptr; }
+    }
 };
 /// One stage of a prompt-time layer split over the expert tier cards: for a long prompt the main card reads layers
 /// [0, b1) of every chunk and hands the chunk on, each tier card's stage reads the next block of layers of it while the
@@ -201,6 +216,21 @@ struct PromptStage {
     int64_t lent_slots = 0;
     uint8_t* buf = nullptr;               ///< the read's prompt buffers, `buf_bytes` long, below its session
     uint64_t buf_bytes = 0;
+    PromptStage() = default;
+    PromptStage(const PromptStage&) = delete;
+    PromptStage& operator=(const PromptStage&) = delete;
+    ~PromptStage() {
+        if (stream != nullptr && dev >= 0) {
+            const basalt::core::OnDevice on(dev);
+            (void) cudaStreamSynchronize(stream);
+            cudaStreamDestroy(stream);
+            stream = nullptr;
+        }
+        if (image != nullptr) {
+            cudaFreeHost(image);
+            image = nullptr;
+        }
+    }
 };
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,

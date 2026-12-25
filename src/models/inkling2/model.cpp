@@ -1,6 +1,7 @@
 // src/models/inkling2/model.cpp - loads an Inkling 2 pack: every weight to the main card (with the layer split the later
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
 #include "models/inkling2/caches.hpp"
@@ -166,7 +167,10 @@ InklingModel::~InklingModel() {
         cudaFree(p);
     }
     if (!peer_bufs_.empty()) cudaSetDevice(device_);
-    for (void* p : dev_) cudaFree(p);
+    for (const auto& [d, p] : dev_) {
+        core::OnDevice on(d);
+        cudaFree(p);
+    }
     for (size_t g = 0; g < copy_maps_.size(); ++g) core::vmm::unmap(copies_va_ + g * copy_lay_.gran, copy_lay_.gran, copy_maps_[g]);
     if (copies_va_) core::vmm::release_range(copies_va_, copy_reserved_);
     if (loan_stage_) {
@@ -207,7 +211,9 @@ float* InklingModel::small(const std::string& name, uint64_t floats, core::LoadP
             err = "out of device memory loading " + name;
             return nullptr;
         }
-        dev_.push_back(p);
+        int cur_d = ldev_;
+        (void) cudaGetDevice(&cur_d);
+        dev_.emplace_back(cur_d, p);
     }
     core::LoadItem it;
     it.file = file;
@@ -232,7 +238,9 @@ uint16_t* InklingModel::small_bf16(const std::string& name, uint64_t values, cor
             err = "out of device memory loading " + name;
             return nullptr;
         }
-        dev_.push_back(p);
+        int cur_d = ldev_;
+        (void) cudaGetDevice(&cur_d);
+        dev_.emplace_back(cur_d, p);
     }
     core::LoadItem it;
     it.file = file;
@@ -284,7 +292,9 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     auto device_buf = [&](uint64_t bytes) -> uint8_t* {
         void* p = nullptr;
         if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
-        dev_.push_back(p);
+        int cur_d = device_;
+        (void) cudaGetDevice(&cur_d);
+        dev_.emplace_back(cur_d, p);
         return static_cast<uint8_t*>(p);
     };
     const uint64_t n_embd = (uint64_t) g.n_embd, n_vocab = (uint64_t) g.n_vocab;
@@ -543,7 +553,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             for (int c = 0; c < 2; ++c) {
                 cudaSetDevice(card_device(c));
                 size_t fb = 0, tb = 0;
-                basalt::core::gpu_mem_info(&fb, &tb);
+                basalt::core::gpu_spendable_mem_info(&fb, &tb);
                 if (model::Result r = size_pool(c, fb); !r.ok()) {
                     cudaSetDevice(device_);
                     return r;
@@ -556,7 +566,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // go to RAM, just enough (spill.hpp). --expert-cache N keeps at most N on the card (a diagnostic).
         {
             size_t free_b = 0, total_b = 0;
-            basalt::core::gpu_mem_info(&free_b, &total_b);
+            basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
             std::vector<uint64_t> stride;
             for (const LayerWeights& w : layers_) stride.push_back(w.expert_stride);
             const bool vmm = core::vmm::supported();
@@ -638,7 +648,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 experts = 0;
                 if (auto r = load_experts(tier, tier_file, experts); !r.ok()) return r;
                 size_t left = 0;
-                if (core::gpu_mem_info(&left, &total_b) != cudaSuccess) return fail("cannot size the KV pool after expert mapping");
+                if (core::gpu_spendable_mem_info(&left, &total_b) != cudaSuccess) return fail("cannot size the KV pool after expert mapping");
                 if (left >= required || pass || peer_ || !vmm) {
                     if (auto r = size_pool(0, left); !r.ok()) return r;
                     reads.append(tier);
@@ -651,8 +661,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                   (unsigned long long) (deficit >> 20));
                 if (cudaDeviceSynchronize() != cudaSuccess) return fail("cannot settle expert mappings");
                 while (dev_.size() > fixed_buffers) {
-                    cudaFree(dev_.back());
+                    const auto [d, p] = dev_.back();
                     dev_.pop_back();
+                    core::OnDevice on(d);
+                    cudaFree(p);
                 }
                 release_expert_pages();
                 if (auto r = place(); !r.ok()) return r;
@@ -707,12 +719,15 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
 }
 
 model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64_t& experts) {
+    const core::OnDevice restore(device_);
     const Geometry& g = pack_.geo;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
     auto device_buf = [&](uint64_t bytes) -> uint8_t* {
         void* p = nullptr;
         if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
-        dev_.push_back(p);
+        int cur_d = device_;
+        (void) cudaGetDevice(&cur_d);
+        dev_.emplace_back(cur_d, p);
         return static_cast<uint8_t*>(p);
     };
     const uint64_t gran = spill_.any() ? core::vmm::granularity() : 0;
@@ -914,7 +929,7 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
     for (const model::GpuCards::Card& card : c.cards) {
         cudaSetDevice(card.device);
         size_t free_b = 0, total_b = 0;
-        s.room.push_back(basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0);
+        s.room.push_back(basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0);
     }
     cudaSetDevice(device_);
     return s;
@@ -1135,6 +1150,7 @@ bool InklingModel::peer_place(const model::PeerPlacement& p, std::string& err) {
         peer_n_[(size_t) l] = j;   // the count is the map's own: the held run it numbered
         void* d = nullptr;
         if (cudaMalloc(&d, (size_t) ne * 4) != cudaSuccess || basalt::core::device_copy(d, map.data(), (size_t) ne * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (d) cudaFree(d);
             cudaSetDevice(device_);
             err = "gpu-mode peer: out of device memory for the expert maps";
             return false;

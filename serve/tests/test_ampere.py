@@ -36,7 +36,7 @@ class AmpereAdmission(unittest.TestCase):
         self.assertLess(busy.context, large.context)
         self.assertLess(self.fit(free=5400, ram=32000).context, large.context)
         with self.assertRaisesRegex(ValueError, 'RAM'):
-            self.fit(ram=13000, context=524288)
+            self.fit(ram=11000, context=524288)
         with self.assertRaisesRegex(ValueError, 'context'):
             self.fit(context=1048577)
         self.assertEqual(self.fit(context=393216, spec=7).context, 393216)

@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 
 #include <algorithm>
+#include <iterator>
 
 namespace basalt::core {
 
@@ -19,13 +20,13 @@ void StagedCopy::release() {
         const OnDevice on(dst_dev_);
         (void) cudaStreamSynchronize(dst_stream_);
     }
-    if (src_dev_ >= 0) {
-        const OnDevice on(src_dev_);
+    if (src_stream_ != nullptr || std::any_of(std::begin(d2h_), std::end(d2h_), [](cudaEvent_t e) { return e != nullptr; })) {
+        const OnDevice on(src_dev_ >= 0 ? src_dev_ : 0);
         if (src_stream_ != nullptr) cudaStreamDestroy(src_stream_);
         for (cudaEvent_t& e : d2h_) { if (e != nullptr) cudaEventDestroy(e); e = nullptr; }
     }
-    if (dst_dev_ >= 0) {
-        const OnDevice on(dst_dev_);
+    if (dst_stream_ != nullptr || std::any_of(std::begin(h2d_), std::end(h2d_), [](cudaEvent_t e) { return e != nullptr; })) {
+        const OnDevice on(dst_dev_ >= 0 ? dst_dev_ : 0);
         if (dst_stream_ != nullptr) cudaStreamDestroy(dst_stream_);
         for (cudaEvent_t& e : h2d_) { if (e != nullptr) cudaEventDestroy(e); e = nullptr; }
     }
@@ -42,6 +43,10 @@ void StagedCopy::release() {
 
 bool StagedCopy::init(int src_dev, int dst_dev, size_t piece_bytes, std::string& err) {
     release();
+    if (src_dev < 0 || dst_dev < 0) {
+        err = "a staged copy between two cards: invalid device ordinal";
+        return false;
+    }
     src_dev_ = src_dev;
     dst_dev_ = dst_dev;
     piece_ = piece_bytes;

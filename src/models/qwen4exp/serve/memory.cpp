@@ -167,6 +167,13 @@ bool QfnEngine::resize_cache(int64_t mib, std::string& e, bool for_sleep) {
                 vram_evicted.emplace_back((int32_t) i, host_res[i]);
                 host_res[i] = basalt::core::kNotResident;
             }
+        if (!shrunk && !file_backed && src.complement_ready()) {
+            // Release RAM homes that stayed resident on VRAM because shrink stopped early.
+            for (size_t i = 0; i < host_res.size(); ++i)
+                if (host_res[i] >= 0 && host_res[i] < live &&
+                    src.has_resident((int64_t) i / g.n_expert, (int64_t) i % g.n_expert))
+                    src.spare_release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
+        }
         res_upload();
         if (!shrunk) return false;
     } else if (mapped < xcache.full_bytes()) {
@@ -175,30 +182,31 @@ bool QfnEngine::resize_cache(int64_t mib, std::string& e, bool for_sleep) {
         const int64_t live = xcache.slots();
         std::string ferr;
         std::vector<std::pair<int32_t, int32_t>> keep_out;
-        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; };
+        struct Fill { int64_t pick; int32_t slot; const uint8_t* b; int64_t bytes; };
         std::vector<Fill> fills;
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
             const int64_t layer = i / g.n_expert;
             int64_t pick = i;
-            if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
+            if (host_res[(size_t) i] >= 0 || (peer.valid() && peer.has(layer, i % g.n_expert))) {
+                // back already (the adaptive tier or peer): the layer's most-routed miss
                 pick = -1;
                 float best = -1.0f;
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                     const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex))) continue;
+                    if (host_res[j] >= 0 || (peer.valid() && peer.has(layer, ex)) ||
+                        (src.complement_ready() && !src.has_resident(layer, ex))) continue;
                     const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                     if (u > best) { best = u; pick = (int64_t) j; }
                 }
             }
-            if (pick < 0) continue;
+            if (pick < 0) { keep_out.emplace_back(i, slot); continue; }
             const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
             if (b == nullptr) {
                 e = "VRAM: refilling the cache failed: an expert has no RAM copy";
                 return false;
             }
-            fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_size(layer, pick % g.n_expert)});
-            host_res[(size_t) pick] = slot;
+            fills.push_back({pick, slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_size(layer, pick % g.n_expert)});
         }
         // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it
         const bool repinning = src.complement_unpinned();
@@ -215,8 +223,9 @@ bool QfnEngine::resize_cache(int64_t mib, std::string& e, bool for_sleep) {
                 return false;
             }
         }
-        vram_evicted.swap(keep_out);
         if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
+        for (const Fill& f : fills) host_res[(size_t) f.pick] = f.slot;
+        vram_evicted.swap(keep_out);
         res_upload();
         relend();
         // the slots hold the experts again: every expert in a slot below the loan has its RAM home freed (the

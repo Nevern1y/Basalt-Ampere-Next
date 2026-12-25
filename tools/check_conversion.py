@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import struct
 
@@ -21,6 +22,8 @@ def read_at(pack, section, offset, size):
 
 
 def rounded(value):
+    if not math.isfinite(value):
+        raise ValueError('non-finite BF16 weight')
     bits, = struct.unpack('<I', struct.pack('<f', value))
     hi, lo = divmod(bits, 65536)
     return struct.pack('<H', hi + (lo > 32768 or lo == 32768 and hi % 2))
@@ -48,8 +51,9 @@ def verify(source, image, full):
         raise ValueError('expert section digest or size changed')
     if runtime.version == 3:
         exp_path = Path(runtime.section_location('experts')[0]).resolve()
-        if exp_path != source.resolve():
-            raise ValueError(f'expected zero-copy experts reference to {source}, got {exp_path}')
+        orig_exp_path = Path(original.section_location('experts')[0]).resolve()
+        if exp_path != orig_exp_path:
+            raise ValueError(f'expected zero-copy experts reference to {orig_exp_path}, got {exp_path}')
     if full:
         for pack in (original, runtime):
             for name in pack.sections:
@@ -58,7 +62,7 @@ def verify(source, image, full):
     with source.open('rb') as f:
         identity = hashlib.sha256(f.read(HEADER_BYTES)).hexdigest()
         for section in ('dense_i8', 'head_i8'):
-            if section not in a:
+            if section not in a or section not in original.sections:
                 continue
             matrices = a[section]['tensors'] if section == 'dense_i8' else {'output.weight': a[section]}
             for key, rec in matrices.items():

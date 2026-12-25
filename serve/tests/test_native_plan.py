@@ -234,3 +234,30 @@ class NativePlan(unittest.TestCase):
         self.assertNotIn('queue_cost=1', exp_no_qc)
         self.assertNotIn('draft_auto=1', exp_no_qc)
         self.assertIn('swap_auto=1', exp_no_qc)
+
+    def test_launch_ram_controls_validate_and_pass_through(self):
+        from launch import arguments
+        parsed = arguments(['--resident-budget-gib', '9.5', '--ram-reserve-mib', '2048'])
+        self.assertEqual((parsed.resident_budget_gib, parsed.ram_reserve_mib), (9.5, 2048))
+        for bad in (['--resident-budget-gib', '0'], ['--resident-budget-gib', '-1'],
+                    ['--resident-budget-gib', 'nan'], ['--ram-reserve-mib', '-1']):
+            with self.assertRaises(SystemExit) as ctx:
+                arguments(bad)
+            self.assertEqual(ctx.exception.code, 2)
+        g = {'context_length': 65536, 'attention.sliding_window_pattern': [True, False],
+             'attention.sliding_window': 512, 'attention.head_count_kv': 4, 'attention.key_length': 256}
+        pack = dict(arch='gemma4', prefix='gemma4', layers=2, experts=0)
+        meta = dict(gguf_kv={}, geometry=g, tensors={'blk.0.ffn_down.weight': {'bytes': 1 << 28}})
+        adapter = dict(max_slots=8, vision=True, kv=['fp16'])
+        defaults = dict(kv='fp16', spec=0)
+        card = dict(share=1., free_mib=8000, capacity_mib=10000)
+        args = Namespace(spec=0, kv_resident=None, max_context=4096, max_running=1, vision='off',
+                         scenario='agent', vram_reserve_mib=768, expert_profile='', gpu_mode=None, short_read=None,
+                         adapt_swaps=None, queue_cost=None, vram_value=False, dm_a3b=False, q8_index=False,
+                         ampere_top8=False, no_branch_cache=False, pool_workers=None, reproducible=True,
+                         min_free_ram_gib=0, min_free_vram_mib=0, resident_budget_gib=9.5, ram_reserve_mib=2048)
+        result = budget(args, pack, meta, {}, [card], 32000, None, adapter, defaults)
+        self.assertIn('--resident-budget-gib', result['flags'])
+        self.assertEqual(result['flags'][result['flags'].index('--resident-budget-gib') + 1], '9.5')
+        self.assertIn('--ram-reserve-mib', result['flags'])
+        self.assertEqual(result['flags'][result['flags'].index('--ram-reserve-mib') + 1], '2048')

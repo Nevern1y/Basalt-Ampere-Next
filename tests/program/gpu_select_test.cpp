@@ -307,6 +307,14 @@ int main() {
         basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "-1");
         CHECK(visible_gpus(known).empty() && known);
     }
+    {
+        const std::vector<GpuCard> v = {card(0, "RTX 3080", 8, 6, 912, 12), card(1, "RTX 3060", 8, 6, 360, 12)};
+        GpuChoice c;
+        c.cards = {0, 1};
+        c.mode = GpuMode::Peer;
+        const std::string msg = check_gpu_modes(c, "NoMultiGpu", GpuModes{0, 0, 0}, v);
+        CHECK(!msg.empty() && msg.find("; it runs ") == std::string::npos);
+    }
     CHECK_STR(gpu_identity(3), "0,1,2");
     if (g_fail) { std::printf("gpu_select_test: %d failures\n", g_fail); return 1; }
     std::printf("gpu_select_test: ok\n");

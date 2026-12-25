@@ -497,10 +497,12 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     std::set<size_t> taken;   // the round's victims
     for (const Swap& s : swaps) taken.insert((size_t) s.lout * g.n_expert + s.out);
+    std::set<size_t> planned_victims;
+    std::set<int32_t> planned_slots;
     auto plan = [&](Swap s) -> bool {
         // an expert only the peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
         const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident(s.layer, s.in);
-        if (p2p && src.has_resident(s.layer, s.out)) {
+        if (p2p && src.has_resident(s.lout, s.out)) {
             // a lent slot's expert keeps its RAM place, which the incoming one would not have: the layer's
             // least-routed expert without one goes instead, if that is still a gain
             const float* u = drive.d.usage.data() + (size_t) s.layer * g.n_expert;
@@ -512,10 +514,13 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
             }
             if (best < 0 || u[s.in] - promote_margin < u[best] + 1.5f) return true;
             taken.insert((size_t) s.layer * g.n_expert + best);
+            s.lout = s.layer;
             s.out = best;
         }
-        const int32_t slot = host_res[(size_t) s.lout * g.n_expert + s.out];
+        const size_t vkey = (size_t) s.lout * g.n_expert + s.out;
+        const int32_t slot = host_res[vkey];
         if (slot < 0) return true;
+        if (planned_victims.count(vkey) || planned_slots.count(slot)) return true;
         const bool xchg = src.complement_ready() && (p2p || src.has_resident(s.layer, s.in)) &&
                           !src.has_resident(s.lout, s.out);
         uint64_t off = 0;
@@ -531,6 +536,8 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
                 return false;
             }
         }
+        planned_victims.insert(vkey);
+        planned_slots.insert(slot);
         if (p2p) peer.hold(s.layer, s.in);
         if (!ghost_evict_round.empty()) ghost_evict_round[(size_t) s.lout * g.n_expert + s.out] = xq_round_no;
         if (!resident_streak.empty()) resident_streak[(size_t) s.lout * g.n_expert + s.out] = 0;
@@ -541,8 +548,10 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
     auto rollback_xq = [&]() {
         if (xq.empty()) return;
         (void) cudaStreamSynchronize(adapt_stream);
-        for (const XSwap& x : xq)
+        for (const XSwap& x : xq) {
+            if (x.p2p) peer.unhold(x.layer, x.in);
             if (x.xchg) src.spare_return(x.lout, x.off);
+        }
         xq.clear();
     };
     const size_t n_base = std::min(swaps.size(), base);
@@ -594,14 +603,21 @@ bool QfnEngine::xq_advance(bool wait) {
         for (size_t i = 0; i < xq.size(); ++i) {
             const XSwap& x = xq[i];
             if (x.xchg && !src.spare_land(x.lout, x.out, x.off)) {
-                basalt::log::error("basalt serve", "an evicted expert has no RAM place (layer %d, expert %d)",
-                             (int) x.lout, (int) x.out);
-                for (size_t j = i; j < xq.size(); ++j)
-                    if (xq[j].xchg) src.spare_return(xq[j].lout, xq[j].off);
-                res_upload();
-                xq.clear();
-                xq_stage = 0;
-                return false;
+                if (src.has_resident(x.lout, x.out)) {
+                    // Another tier (e.g. peer eviction) landed this victim in RAM while our copy was in flight.
+                    src.spare_return(x.lout, x.off);
+                } else {
+                    basalt::log::error("basalt serve", "an evicted expert has no RAM place (layer %d, expert %d)",
+                                 (int) x.lout, (int) x.out);
+                    for (const XSwap& ux : xq)
+                        if (ux.p2p) peer.unhold(ux.layer, ux.in);
+                    for (size_t j = i; j < xq.size(); ++j)
+                        if (xq[j].xchg) src.spare_return(xq[j].lout, xq[j].off);
+                    res_upload();
+                    xq.clear();
+                    xq_stage = 0;
+                    return false;
+                }
             }
             host_res[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
         }
@@ -617,6 +633,11 @@ bool QfnEngine::xq_advance(bool wait) {
             if (x.p2p) {
                 if (!peer.copy_to(x.layer, x.in, xcache.device_slot(x.slot), adapt_stream, perr)) {
                     basalt::log::error("basalt serve", "%s", perr.c_str());
+                    (void) cudaStreamSynchronize(adapt_stream);
+                    for (const XSwap& ux : xq)
+                        if (ux.p2p) peer.unhold(ux.layer, ux.in);
+                    xq.clear();
+                    xq_stage = 0;
                     return false;
                 }
                 p2p = true;
@@ -639,6 +660,11 @@ bool QfnEngine::xq_advance(bool wait) {
             if (cudaMemcpyAsync(ver.landed_words(), w, (size_t) g.n_layers * 4, cudaMemcpyHostToDevice, adapt_stream) !=
                 cudaSuccess) {
                 basalt::log::error("basalt serve", "the landed words' copy failed: %s", cudaGetErrorString(cudaGetLastError()));
+                (void) cudaStreamSynchronize(adapt_stream);
+                for (const XSwap& ux : xq)
+                    if (ux.p2p) peer.unhold(ux.layer, ux.in);
+                xq.clear();
+                xq_stage = 0;
                 return false;
             }
             pw = w;
@@ -690,6 +716,13 @@ bool QfnEngine::xq_advance(bool wait) {
     // its gate/up launches wait for them, and what needs them done waits in xq_settle
     if (nowait && std::any_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.p2p; }))
         if (!sync_event(p2p_ev, "adaptive p2p sync")) return false;   // a promotion's peer slot is refilled below
+    if (nowait) {
+        std::string perr;
+        if (!ver.landed_need(xq_no, perr)) {
+            basalt::log::error("basalt serve", "%s", perr.c_str());
+            return false;
+        }
+    }
     for (size_t i = 0; i < xq.size(); ++i) {
         const XSwap& x = xq[i];
         const bool ok = i >= xq_copy_ok.size() || xq_copy_ok[i] != 0;
@@ -703,11 +736,6 @@ bool QfnEngine::xq_advance(bool wait) {
         else srcp->release(x.layer, x.in);
     }
     if (nowait) {
-        std::string perr;
-        if (!ver.landed_need(xq_no, perr)) {
-            basalt::log::error("basalt serve", "%s", perr.c_str());
-            return false;
-        }
         xq_unsettled = true;
     } else {
         res_upload();

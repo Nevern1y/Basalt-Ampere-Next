@@ -298,7 +298,8 @@ int disk_rotational(const std::string& path, std::string& dev) {
 ThreadWaits threads_in_disk_wait() {
     ThreadWaits w;
     std::error_code ec;
-    for (const auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+    for (std::filesystem::directory_iterator it("/proc/self/task", ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& e = *it;
         ++w.threads;
         std::ifstream st(e.path() / "stat");
         std::string line;

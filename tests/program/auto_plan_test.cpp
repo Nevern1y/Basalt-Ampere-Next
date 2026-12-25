@@ -37,14 +37,14 @@ static AutoInputs base(uint64_t ram_gib, bool peer) {
 
 int main() {
     // Empty config: all four keys are auto, per RAM size.  A copy that leaves experts in the file also leaves the file
-    // cache's minimum, 4 GiB with these small layers.
+    // cache's minimum, 1 GiB with these small layers.
     {
-        AutoPlan p = choose_auto(base(16, true));   // 12 avail - 6 floor - 4 file cache = 2 GiB
+        AutoPlan p = choose_auto(base(16, true));   // 12 avail - 6 floor - 1 file cache = 5 GiB
         CHECK(!p.peer_exclusive);
-        CHECK_STR(auto_flags_line(p), "auto flags: peer-exclusive off, resident 2.0 GB, pool-affinity auto, pool-workers 15");
-        p = choose_auto(base(32, true));            // 28 - 6 - 4 = 18
+        CHECK_STR(auto_flags_line(p), "auto flags: peer-exclusive off, resident 5.0 GB, pool-affinity auto, pool-workers 15");
+        p = choose_auto(base(32, true));            // 28 - 6 - 1 = 21
         CHECK(!p.peer_exclusive);
-        CHECK_STR(auto_flags_line(p), "auto flags: peer-exclusive off, resident 18.0 GB, pool-affinity auto, pool-workers 15");
+        CHECK_STR(auto_flags_line(p), "auto flags: peer-exclusive off, resident 21.0 GB, pool-affinity auto, pool-workers 15");
         p = choose_auto(base(64, true));            // 60 - 6 = 54: below the full 60, above the exclusive 40
         CHECK(p.peer_exclusive);
         CHECK_STR(auto_flags_line(p), "auto flags: peer-exclusive on, resident 40.0 GB, pool-affinity auto, pool-workers 15");
@@ -56,7 +56,7 @@ int main() {
     {
         AutoPlan p = choose_auto(base(64, false));
         CHECK(!p.peer_exclusive);
-        CHECK(p.resident_gb == 50.0);               // 60 - 6 - 4: the rest is read from the file
+        CHECK(p.resident_gb == 53.0);               // 60 - 6 - 1: the rest is read from the file
         AutoInputs in = base(64, true);
         in.serve = false;
         CHECK(!choose_auto(in).peer_exclusive);
@@ -101,8 +101,8 @@ int main() {
         in.given.peer_exclusive = true; in.given.peer_exclusive_value = false;
         AutoPlan p = choose_auto(in);
         CHECK(!p.peer_exclusive && p.peer_exclusive_src == AutoSource::Given);
-        CHECK(p.resident_gb == 50.0);
-        CHECK_STR(auto_flags_line(p), "auto flags: resident 50.0 GB, pool-affinity auto, pool-workers 15");
+        CHECK(p.resident_gb == 53.0);
+        CHECK_STR(auto_flags_line(p), "auto flags: resident 53.0 GB, pool-affinity auto, pool-workers 15");
 
         in = base(64, true);
         in.given.resident = true; in.given.resident_gb = 12.5;
@@ -158,8 +158,8 @@ int main() {
         CHECK(p.resident_bytes == in.ram_available - 9 * G);
         CHECK(p.resident_bytes > in.complement_full);
         in.ram_available = 28 * G;                  // it does not: the rest is read from the file, beside its cache
-        p = choose_auto(in);                        // 2.7 GiB short: the cache keeps that, not its 4 GiB minimum
-        CHECK(p.resident_bytes == 19 * G - (in.complement_full - 19 * G) && p.resident_bytes < in.complement_full);
+        p = choose_auto(in);                        // 2.7 GiB short: the cache keeps 1 GiB min, leaving 18 GiB
+        CHECK(p.resident_bytes == 18 * G && p.resident_bytes < in.complement_full);
         in.ram_available = 8 * G;                   // little RAM: no negative copy
         CHECK(choose_auto(in).resident_bytes == 0);
     }
@@ -169,13 +169,29 @@ int main() {
         AutoInputs in = base(64, false);            // 60 available, 6 floor, a 60 GiB complement
         in.file_cache = basalt::core::FileCache{G, 3 * G};
         AutoPlan p = choose_auto(in);
-        CHECK(p.resident_bytes == 50 * G);          // 60 - 6 - the 4 GiB minimum (3 + two layers' sixth)
+        CHECK(p.resident_bytes > 50 * G && p.resident_bytes < 51 * G);  // 60 - 6 - the ~3.3 GiB prompt/layer floor
         in.file_cache = basalt::core::FileCache{8 * G, 3 * G};
         p = choose_auto(in);                        // 3 + 2 x 8 x (60 - room) / 60: the floor iterates down to about 6.3 GiB
         CHECK(p.resident_bytes < 50 * G && p.resident_bytes > 47 * G);
         in = base(128, false);                      // everything fits: the copy is not cut
         in.file_cache = basalt::core::FileCache{8 * G, 3 * G};
         CHECK(choose_auto(in).resident_bytes == 60 * G);
+    }
+    // 24 GB desktop scenario (partial SSD spill): 1 GiB file-cache floor instead of 4 GiB keeps ~9 GiB in RAM.
+    {
+        AutoInputs in;
+        in.ram_total = 24 * G;
+        in.ram_available = 14 * G;
+        in.worker_cores = 7;
+        in.complement_full = 135 * G / 10;
+        in.floor_bytes = 4 * G;
+        in.file_cache = basalt::core::FileCache{430ull << 20, 0};
+        AutoPlan p = choose_auto(in);
+        CHECK(p.resident_bytes == 9 * G);
+        // Unpinnable (CMA) RAM absorbs the OS file-cache keep instead of shrinking the pinned expert tier.
+        in.unpinnable_bytes = G;
+        p = choose_auto(in);
+        CHECK(p.resident_bytes == 10 * G);
     }
     if (g_fail) { std::printf("auto_plan_test: %d failures\n", g_fail); return 1; }
     std::printf("auto_plan_test: ok\n");

@@ -15,6 +15,7 @@ import pathlib
 import re
 import struct
 import sys
+import threading
 from collections import deque
 from uuid import uuid4
 
@@ -124,6 +125,7 @@ class SourceModel:
         check_split(self.files)
         self.size_of = size_of or (lambda name, t: t.expected_bytes())
         self._maps: dict[pathlib.Path, np.ndarray] = {}
+        self._maps_lock = threading.Lock()
         self.where: dict[str, tuple] = {}
         self.short: set[str] = set()
         for p, g, size in zip(self.paths, self.files, self.sizes):
@@ -143,10 +145,21 @@ class SourceModel:
     def bytes_len(self, name: str, n: int) -> np.ndarray:
         """The tensor's raw bytes, the first `n` of them (a row type larger than the GGUF's block geometry)."""
         g, t, p = self.where[name]
-        if p not in self._maps:
-            self._maps[p] = np.memmap(p, dtype=np.uint8, mode="r")
+        with self._maps_lock:
+            mm = self._maps.get(p)
+            if mm is None:
+                mm = np.memmap(p, dtype=np.uint8, mode="r")
+                self._maps[p] = mm
         a = g.data_start + t.offset
-        return self._maps[p][a:a + n]
+        return mm[a:a + n]
+
+    def close(self) -> None:
+        with self._maps_lock:
+            for mm in self._maps.values():
+                raw = getattr(mm, "_mmap", None)
+                if raw is not None:
+                    raw.close()
+            self._maps.clear()
 
     def abs_range(self, name: str):
         """(shard path, absolute offset, size) of a tensor's bytes."""

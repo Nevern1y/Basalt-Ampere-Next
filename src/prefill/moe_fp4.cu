@@ -1361,7 +1361,8 @@ void run_batch(const Batch& b, void* stream) {
 
     const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
     if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-    else quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
+    else if (kFF == 640) quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
+    else { basalt::log::error("basalt", "prefill fp4: unsupported expert width %d", kFF); std::exit(1); }
     ck(cudaGetLastError(), "quantize_bf16");
 
     BatchGemmArgs dn{};

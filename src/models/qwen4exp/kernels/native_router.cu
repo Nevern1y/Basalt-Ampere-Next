@@ -241,7 +241,8 @@ RoutePlanFn route_plan_fn(int n_expert, int k, bool norm) {
 bool native_router_supported(int64_t n_expert, int64_t k) { return route_fn((int) n_expert, (int) k, true) != nullptr; }
 void native_router(const float* logits, int32_t* ids, float* weights, int n_expert, int k, void* stream) {
     const size_t lb = (size_t) n_expert * 4, kb = (size_t) k * 4;
-    const bool redux = n_expert == 256 && k == 8 && core::exp_flag("ampere_top8") == 1;
+    static const bool ampere_top8 = core::exp_flag("ampere_top8") == 1;
+    const bool redux = n_expert == 256 && k == 8 && ampere_top8;
     const RouteFn fn = route_fn(n_expert, k, true, redux);
     if (fn == nullptr) throw std::invalid_argument("native router: not built for these experts and picks");
     if (!stream || !valid(logits, lb) || !valid(ids, kb) || !valid(weights, kb)
@@ -253,7 +254,8 @@ void native_router(const float* logits, int32_t* ids, float* weights, int n_expe
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 void native_router_multi(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, int k, void* stream, bool norm) {
-    const bool redux = n_expert == 256 && k == 8 && core::exp_flag("ampere_top8") == 1;
+    static const bool ampere_top8 = core::exp_flag("ampere_top8") == 1;
+    const bool redux = n_expert == 256 && k == 8 && ampere_top8;
     const RouteFn fn = route_fn(n_expert, k, norm, redux);
     if (fn == nullptr) throw std::invalid_argument("native router (multi): not built for these experts and picks");
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||

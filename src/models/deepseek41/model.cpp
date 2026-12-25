@@ -454,7 +454,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     for (const model::GpuCards::Card& card : c.cards) {
         core::OnDevice here(card.device);
         size_t free_b = 0, total_b = 0;
-        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        const uint64_t r = basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
         split_room_.push_back(r);
         room_total += r;
     }

@@ -10,6 +10,7 @@ import re
 import shutil
 import stat
 import threading
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
@@ -36,7 +37,15 @@ _MAX_JSON = 8 << 20
 _CHUNK = 1 << 20
 _RANGE = 16 << 20
 _PREFETCH = 8
+_RANGE_ATTEMPTS = 6
+_STREAM_ATTEMPTS = 5
+_META_ATTEMPTS = 3
+_RETRYABLE_HTTP = frozenset((408, 429, 500, 502, 503, 504))
 _SHA = re.compile('[a-f0-9]{40}')
+
+
+class _RetryableHubError(Problem):
+    """Transient Hub connection or HTTP error eligible for retry with backoff."""
 _SPLIT = re.compile(r'-(\d{5})-of-(\d{5})\.(gguf|safetensors)$', re.I)
 _INDEX = '.safetensors.index.json'
 _REQUIRED = ('config.json', 'tokenizer.json')
@@ -89,10 +98,14 @@ def _open(url, offset=0, end=None):
                           'gated license on Hugging Face and set HF_TOKEN with read access') from None
         if exc.code == 404:
             raise Problem('hub_not_found', 'Check Hub repository, revision and selected files') from None
+        if exc.code in _RETRYABLE_HTTP:
+            raise _RetryableHubError('hub_error', f'Hub HTTP {exc.code}; retry with the same commit') from None
         raise Problem('hub_error', f'Hub HTTP {exc.code}; retry with the same commit') from None
     except Problem:
         raise
-    except (OSError, ValueError, http.client.HTTPException):
+    except (OSError, http.client.HTTPException):
+        raise _RetryableHubError('hub_error', 'Cannot reach the Hub; check network and TLS settings') from None
+    except ValueError:
         raise Problem('hub_error', 'Cannot reach the Hub; check network and TLS settings') from None
 
 
@@ -100,7 +113,7 @@ def _read(response, count):
     try:
         return response.read(count)
     except (OSError, http.client.HTTPException):
-        raise Problem('hub_error', 'Hub transfer interrupted; retry with the same commit') from None
+        raise _RetryableHubError('hub_error', 'Hub transfer interrupted; retry with the same commit') from None
 
 
 def _unique(pairs):
@@ -128,10 +141,18 @@ def _url(info, file):
 
 
 def _metadata(url, file=None):
+    import time
     if file and file['size'] > _MAX_JSON:
         raise _invalid('Index exceeds the Hub metadata limit')
-    with _open(url) as response:
-        data = _read(response, _MAX_JSON + 1)
+    for attempt in range(_META_ATTEMPTS):
+        try:
+            with _open(url) as response:
+                data = _read(response, _MAX_JSON + 1)
+            break
+        except _RetryableHubError:
+            if attempt + 1 >= _META_ATTEMPTS:
+                raise
+            time.sleep(0.5 * (attempt + 1))
     if len(data) > _MAX_JSON:
         raise _invalid('Hub metadata exceeds 8 MiB')
     if file:
@@ -310,31 +331,47 @@ def _ranges(url, start, size, cancel):
     def fetch(left):
         right = min(left + _RANGE, size)
         data = bytearray()
-        for attempt in range(3):
+        for attempt in range(_RANGE_ATTEMPTS):
             _check(cancel)
             _check(stop)
             at = left + len(data)
-            with _open(url, at, right - 1) as response:
-                if response.status != 206 or response.headers.get('Content-Range') != f'bytes {at}-{right - 1}/{size}':
-                    raise Problem('integrity_error', 'Hub did not honor the requested range; check the network proxy')
-                while len(data) < right - left:
+            short = False
+            try:
+                with _open(url, at, right - 1) as response:
+                    if response.status != 206 or response.headers.get('Content-Range') != f'bytes {at}-{right - 1}/{size}':
+                        raise Problem('integrity_error', 'Hub did not honor the requested range; check the network proxy')
+                    while len(data) < right - left:
+                        _check(cancel)
+                        _check(stop)
+                        try:
+                            block = response.read(min(_CHUNK, right - left - len(data)))
+                        except (TimeoutError, ConnectionError, http.client.IncompleteRead, http.client.HTTPException, OSError):
+                            short = True
+                            break
+                        if not block:
+                            short = True
+                            break
+                        data.extend(block)
+                    if len(data) == right - left:
+                        if _read(response, 1):
+                            raise Problem('integrity_error', 'Oversized Hub range')
+                        return data
+            except (_RetryableHubError, TimeoutError, ConnectionError, http.client.HTTPException, OSError):
+                if attempt + 1 >= _RANGE_ATTEMPTS:
+                    raise
+                short = True
+            if attempt + 1 < _RANGE_ATTEMPTS:
+                delay = min(16, 1 << attempt)
+                end = time.monotonic() + delay
+                while time.monotonic() < end:
                     _check(cancel)
                     _check(stop)
-                    try:
-                        block = response.read(min(_CHUNK, right - left - len(data)))
-                    except (TimeoutError, ConnectionError, http.client.IncompleteRead):
+                    if cancel.wait(min(0.25, max(0.0, end - time.monotonic()))):
                         break
-                    except (OSError, http.client.HTTPException):
-                        raise Problem('hub_error', 'Hub transfer failed; resume with the same commit') from None
-                    if not block:
-                        break
-                    data.extend(block)
-                if len(data) == right - left:
-                    if _read(response, 1):
-                        raise Problem('integrity_error', 'Oversized Hub range')
-                    return data
-            if attempt < 2:
-                cancel.wait(1 << attempt)
+                _check(cancel)
+                _check(stop)
+            elif not short:
+                break
         raise Problem('hub_error', 'Short Hub range; repeat the same command to resume')
 
     with ThreadPoolExecutor(max_workers=_PREFETCH, thread_name_prefix='hub-range') as pool:
@@ -350,6 +387,8 @@ def _ranges(url, start, size, cancel):
                 yield pending.popleft().result()
         finally:
             stop.set()
+            for fut in pending:
+                fut.cancel()
 
 
 def _transfer(info, file, path, offset, done, progress, cancel, published):
@@ -370,30 +409,39 @@ def _transfer(info, file, path, offset, done, progress, cancel, published):
                 offset += len(block)
                 progress(done + offset, info['size'])
     elif offset < size:
-        with _open(_url(info, file), offset) as response:
-            if response.status == 206:
-                if response.headers.get('Content-Range') != f'bytes {offset}-{size - 1}/{size}':
-                    raise Problem('integrity_error', 'Unexpected Hub byte range')
-            elif response.status == 200:
-                if offset:  # Some proxies ignore Range. Never append a full response to a prefix.
-                    offset = 0
-                    digest = _digest(file)
-            else:
-                raise Problem('hub_error', 'Unexpected Hub response')
-            if response.headers.get('Content-Length', str(size - offset)) != str(size - offset):
-                raise Problem('integrity_error', 'Unexpected Hub content length')
-            with path.open('ab' if offset else 'wb') as stream:
-                while offset < size:
-                    _check(cancel)
-                    block = _read(response, min(_CHUNK, size - offset))
-                    if not block:
-                        raise Problem('hub_error', 'Short Hub transfer; repeat with the same commit to resume')
-                    stream.write(block)
-                    digest.update(block)
-                    offset += len(block)
-                    progress(done + offset, info['size'])
-                if _read(response, 1):
-                    raise Problem('integrity_error', 'Oversized Hub response')
+        for attempt in range(_STREAM_ATTEMPTS):
+            _check(cancel)
+            try:
+                with _open(_url(info, file), offset) as response:
+                    if response.status == 206:
+                        if response.headers.get('Content-Range') != f'bytes {offset}-{size - 1}/{size}':
+                            raise Problem('integrity_error', 'Unexpected Hub byte range')
+                    elif response.status == 200:
+                        if offset:  # Some proxies ignore Range. Never append a full response to a prefix.
+                            offset = 0
+                            digest = _digest(file)
+                    else:
+                        raise Problem('hub_error', 'Unexpected Hub response')
+                    if response.headers.get('Content-Length', str(size - offset)) != str(size - offset):
+                        raise Problem('integrity_error', 'Unexpected Hub content length')
+                    with path.open('ab' if offset else 'wb') as stream:
+                        while offset < size:
+                            _check(cancel)
+                            block = _read(response, min(_CHUNK, size - offset))
+                            if not block:
+                                raise _RetryableHubError('hub_error', 'Short Hub transfer; repeat with the same commit to resume')
+                            stream.write(block)
+                            digest.update(block)
+                            offset += len(block)
+                            progress(done + offset, info['size'])
+                        if _read(response, 1):
+                            raise Problem('integrity_error', 'Oversized Hub response')
+                break
+            except _RetryableHubError:
+                if attempt + 1 >= _STREAM_ATTEMPTS:
+                    raise
+                cancel.wait(min(16, 1 << attempt))
+                _check(cancel)
     elif not size and not published:
         path.touch()
     if not _matches(file, digest):

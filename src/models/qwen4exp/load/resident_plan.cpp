@@ -227,7 +227,11 @@ int resident_plan(Context& context) {
         bp::AutoInputs in;
         in.ram_total = basalt::platform::total_physical_memory();
         // the container-aware reading (a memory cap below the machine's RAM), the one the RAM copy is checked against
-        in.ram_available = o.resident_pin ? basalt::platform::pinnable_memory() : basalt::platform::available_memory();
+        basalt::platform::HostMemory hm;
+        const bool hm_ok = basalt::platform::host_available_memory(hm);
+        in.ram_available = hm_ok ? (o.resident_pin ? hm.pinnable : hm.available)
+                                 : (o.resident_pin ? basalt::platform::pinnable_memory() : basalt::platform::available_memory());
+        in.unpinnable_bytes = (o.resident_pin && hm_ok && hm.available > hm.pinnable) ? (hm.available - hm.pinnable) : 0;
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();

@@ -421,6 +421,8 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
             return {model::Status::Error, "ernie55: out of device memory loading " + name};
         }
         if (past > 0 && cudaMemset((uint8_t*) d.ptr + d.bytes, 0, past) != cudaSuccess) {
+            cudaFree(d.ptr);
+            d.ptr = nullptr;
             return {model::Status::Error, "ernie55: failed to zero read-past tail of " + name};
         }
         core::LoadItem it;
@@ -468,7 +470,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
             size_t free_b = 0, total_b = 0;
             {
                 core::OnDevice here(card_device(head_card()));
-                if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;   // probe failed: no cache
+                if (basalt::core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;   // probe failed: no cache
             }
             const uint64_t avail = free_b > reserve ? (uint64_t) free_b - reserve : 0;
             gpu_cache = avail >= (72ull << 30) ? 96 : avail >= (48ull << 30) ? 64 : avail >= (20ull << 30) ? 32 : 0;

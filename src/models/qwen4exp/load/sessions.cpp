@@ -202,6 +202,8 @@ int sessions(Context& context) {
         }
         solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0);
         if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+            cudaFree(sbuf);
+            sbuf = nullptr;
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
         }

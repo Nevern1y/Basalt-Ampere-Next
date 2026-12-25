@@ -166,6 +166,7 @@ int vision(Context& context) {
         void* tmp = nullptr;
         const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
         if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
+            if (tmp != nullptr) cudaFree(tmp);
             basalt::log::error("basalt generate", "the image encoder warm-up: %s", verr.empty() ? "out of device memory" : verr.c_str());
             return 1;
         }

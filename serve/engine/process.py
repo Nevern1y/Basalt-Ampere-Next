@@ -318,6 +318,8 @@ class ProcessEngine:
         self.pump, self.err_pump, self.log = None, None, None
         if "sleep_lock" not in self.__dict__:            # sleep, wake and close never overlap, across restarts too
             self.sleep_lock = threading.RLock()
+        if "wlock" not in self.__dict__:                 # serializes stdin writes, even before _start()
+            self.wlock = threading.Lock()
         self.ended, self.unloaded = True, True
         if "loading" not in self.__dict__:               # restart() holds these across its __init__ calls
             self.loading, self.load_status = False, {}
@@ -381,13 +383,15 @@ class ProcessEngine:
         proc = self.proc
         self.err_pump = None
         if sink:
-            threading.Thread(target=pump_lines, args=(proc.stderr, sink), daemon=True).start()
+            self.err_pump = threading.Thread(target=pump_lines, args=(proc.stderr, sink), daemon=True)
+            self.err_pump.start()
         elif stamped:                                   # the engine's stderr reaches its log with the time of each line
             self.err_pump = threading.Thread(target=pump_lines, args=(proc.stderr, stamped_writer(self.log)), daemon=True)
             self.err_pump.start()
         # the lines come from a thread up to READY, so the read can time out and the rest of the stream stays for _pump
         ready_q: queue.Queue = queue.Queue()
-        threading.Thread(target=self._ready_pump, args=(self.proc, ready_q, self.log), daemon=True).start()
+        self.ready_pump = threading.Thread(target=self._ready_pump, args=(self.proc, ready_q, self.log), daemon=True)
+        self.ready_pump.start()
         ready_deadline = time.monotonic() + ENGINE_READY_S
         timed_out = False
         while True:
@@ -491,7 +495,8 @@ class ProcessEngine:
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
-        self.wlock = threading.Lock()                   # serializes stdin writes
+        if "wlock" not in self.__dict__:
+            self.wlock = threading.Lock()               # serializes stdin writes
         self.console = ConsoleLines()                   # this process's XSLOT and XMAP figures
         self.conversation_totals = None
         self.pump = threading.Thread(target=self._pump, daemon=True)
@@ -1990,7 +1995,7 @@ class ProcessEngine:
         The engine answers at once, whatever it is doing. Returns (handle, tokens)."""
         with self.prompt_lock:                  # the answers come in the order the prompts were sent
             try:
-                with self.wlock:
+                with self.__dict__.setdefault("wlock", threading.Lock()):
                     q, gen, proc = self.prompt_q, self.gen, self.proc
                     if isinstance(ids, PromptText):
                         body = ids.text
@@ -2139,16 +2144,17 @@ class ProcessEngine:
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
-            if text is not None:
-                body = text.text
-                spans = text.byte_spans()
-                plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
-                clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
-                                      f"{len(body.encode('utf-8'))}{plain}\n{body}")
-            else:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-            self.proc.stdin.flush()
+            with self.__dict__.setdefault("wlock", threading.Lock()):
+                if text is not None:
+                    body = text.text
+                    spans = text.byte_spans()
+                    plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
+                    clip = " clip=1" if text.clip else ""
+                    self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+                                          f"{len(body.encode('utf-8'))}{plain}\n{body}")
+                else:
+                    self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+                self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died
             raise self._died() from None
         done = False
@@ -2165,8 +2171,9 @@ class ProcessEngine:
                     if not self.can_stop:
                         return                            # an engine that cannot stop early: STOP and drain below
                     try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
+                        with self.__dict__.setdefault("wlock", threading.Lock()):
+                            self.proc.stdin.write("STOP\n")
+                            self.proc.stdin.flush()
                     except OSError:
                         pass
                     soft_sent = True
@@ -2243,8 +2250,9 @@ class ProcessEngine:
             if not done:                                  # consumer left early: STOP and drain to DONE
                 if self.can_stop:
                     try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
+                        with self.__dict__.setdefault("wlock", threading.Lock()):
+                            self.proc.stdin.write("STOP\n")
+                            self.proc.stdin.flush()
                     except OSError:
                         pass
                 # never wait untimed: this holds the request FIFO. With STOP the whole drain gets the current
@@ -2310,9 +2318,10 @@ class ProcessEngine:
         try:
             if self.proc.poll() is None:
                 try:
-                    self.proc.stdin.write("QUIT\n")
-                    self.proc.stdin.flush()
-                    self.proc.stdin.close()  # the engine must see EOF before shutdown
+                    with self.__dict__.setdefault("wlock", threading.Lock()):
+                        self.proc.stdin.write("QUIT\n")
+                        self.proc.stdin.flush()
+                        self.proc.stdin.close()  # the engine must see EOF before shutdown
                     self.proc.wait(timeout=self.quit_s)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     self.proc.terminate()
@@ -2327,12 +2336,21 @@ class ProcessEngine:
             pass
         finally:
             if self.proc is not None and self.proc.poll() is not None:
+                ready_pump = getattr(self, "ready_pump", None)
+                if ready_pump is not None:
+                    ready_pump.join(timeout=2)
                 if self.pump is not None:
                     self.pump.join(timeout=2)
                 if self.err_pump is not None:
                     self.err_pump.join(timeout=2)
-                for stream in (self.proc.stdin, self.proc.stdout, getattr(self.proc, "stderr", None),
-                               self.log if self.log not in (None, subprocess.DEVNULL) else None):
+                stdout_alive = (ready_pump is not None and ready_pump.is_alive()) or (
+                    self.pump is not None and self.pump.is_alive())
+                stderr_alive = self.err_pump is not None and self.err_pump.is_alive()
+                streams = [self.proc.stdin,
+                           None if stdout_alive else self.proc.stdout,
+                           None if stderr_alive else getattr(self.proc, "stderr", None),
+                           self.log if self.log not in (None, subprocess.DEVNULL) else None]
+                for stream in streams:
                     if stream is not None and hasattr(stream, "close"):
                         try:
                             stream.close()              # buffered data may flush after exit

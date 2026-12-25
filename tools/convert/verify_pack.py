@@ -101,7 +101,9 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
+    import threading
     file_maps: dict[str, np.ndarray] = {}
+    file_maps_lock = threading.Lock()
     print(f"{pack}: {len(m.names())} sections, {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
     # sections: alignment and checksums
@@ -117,9 +119,12 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
 
     def section_view(name):
         fpath, off, size = m.section_location(name)
-        if fpath not in file_maps:
-            file_maps[fpath] = np.memmap(fpath, dtype=np.uint8, mode="r")
-        return file_maps[fpath][off:off + size]
+        with file_maps_lock:
+            mm = file_maps.get(fpath)
+            if mm is None:
+                mm = np.memmap(fpath, dtype=np.uint8, mode="r")
+                file_maps[fpath] = mm
+        return mm[off:off + size]
 
     # where each source tensor is: name -> (kind, args)
     # (the `gguf` section holds every tensor outside the experts and the own sections, so a float tensor is there and
@@ -305,4 +310,9 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         bad(f"meta.engram says {eng['bytes']} bytes, section {eng['section']} is {m.section(eng['section'])[1]}")
 
     print(f"verify: {'OK' if not problems else str(len(problems)) + ' problems'} in {time.time() - t0:.0f} s")
+    for mm in file_maps.values():
+        raw = getattr(mm, "_mmap", None)
+        if raw is not None:
+            raw.close()
+    src.close()
     return not problems

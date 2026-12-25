@@ -1,6 +1,7 @@
 // src/models/inkling2/copy_reserve.cpp - elastic expert-copy reserves, VRAM lending, and rollback for Inkling 2.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "models/inkling2/copy_heat.hpp"
@@ -405,6 +406,7 @@ bool InklingModel::give_room(uint64_t bytes) noexcept {
 
 // [vision] ENC runs between requests and windows: once every stream is idle, nothing reads the experts until refill.
 bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
+    const core::OnDevice on(device_);
     const auto t0 = std::chrono::steady_clock::now();
     if (!join_placement()) {
         err = "the card failed before the image encoder";
@@ -415,7 +417,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
     const uint64_t clamp = image_lend_clamp(spare_ != 0, elastic_keep());
     const uint64_t want = bytes + image_lend_keep(held_free(clamp), room0, clamp);
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
     if (has_spill_ && room0 < want && promoted() > 0) {
         const int64_t before = promoted();
         const int64_t before_total = card_copies();
@@ -428,7 +430,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
             err = "the expert copies could not go back to RAM for the image encoder";
             return false;
         }
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
     }
     for (size_t i = ranges_.size(); i-- > 0 && free_b < want;) {
         Range& r = ranges_[i];
@@ -444,7 +446,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
         }
         r.handle = 0;
         lent_ranges_.push_back({i, std::move(keep)});
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
     }
     lend_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (free_b >= want) return true;
@@ -456,6 +458,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
 }
 
 void InklingModel::refill() {
+    const core::OnDevice on(device_);
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t back = 0;
     for (auto it = lent_ranges_.rbegin(); it != lent_ranges_.rend(); ++it) {

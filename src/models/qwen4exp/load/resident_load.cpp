@@ -78,9 +78,12 @@ int resident_load(Context& context) {
             uint64_t room = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
             if (o.serve && basalt::core::exp_flag("safe_start") == 1 && !o.resident_budget_given && o.resident_soft) {
                 // Zero means an unbounded complement to the source, never pass a zero ceiling.
-                // The earlier plan prices the complement and spare slots. Recheck the
-                // live floor after staging, leaving room to park a conversation too.
-                const uint64_t parking = std::min<uint64_t>((uint64_t) o.conversation_cache_mib << 20, room / 4);
+                // The earlier plan prices the complement and spare slots. Only pre-reserve
+                // conversation parking from RAM left above the full expert complement so active
+                // experts are not evicted to SSD on 16–24 GB machines.
+                const uint64_t parking = room > complement
+                    ? std::min<uint64_t>({(uint64_t) o.conversation_cache_mib << 20, room - complement, room / 4})
+                    : 0;
                 resident_headroom += parking;
                 room = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
                 const auto budget = std::min(auto_resident_bytes, room);

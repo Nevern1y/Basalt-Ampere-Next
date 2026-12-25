@@ -548,6 +548,8 @@ def convert(a) -> None:
     if out.parent and not out.parent.exists():
         die(f"{out.parent} does not exist")
     max_part_gib = float(getattr(a, "max_part_gib", 0.0) or 0.0)
+    if not math.isfinite(max_part_gib) or max_part_gib < 0:
+        die(f"invalid --max-part-gib: {max_part_gib}")
     multipart = max_part_gib > 0 and not dry
     if multipart:
         max_part_bytes = int(max_part_gib * (1 << 30))
@@ -584,8 +586,8 @@ def convert(a) -> None:
                     if (bt.get("section"), bt.get("type_id"), bt.get("shape"), bt.get("bytes")) != \
                             (section, t.type_id, [int(d) for d in t.shape], size) or section not in base.sections:
                         die(f"{name}: its shard holds only the header, and {a.sections_from} has no section of that tensor")
-                    off, _ = base.section(section)
-                    job.file(section, a.sections_from, off, size)
+                    base_src, off, _ = base.section_location(section)
+                    job.file(section, base_src, off, size)
                     if not dry and w.entries[-1][3] != base.sections[section][2]:
                         die(f"section {section}: the copy's SHA-256 differs from {a.sections_from}'s")
                     copied.append(section)
@@ -613,8 +615,8 @@ def convert(a) -> None:
                 prefixes = ("vision/", "dspark/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
                 for name in base.names():
                     if name != "vision/text_vocab" and (name == "dfly" or name.startswith(prefixes)):
-                        off, size = base.section(name)
-                        job.file(name, a.sections_from, off, size)
+                        base_src, off, size = base.section_location(name)
+                        job.file(name, base_src, off, size)
                         if not dry and w.entries[-1][3] != base.sections[name][2]:
                             die(f"section {name}: the copy's SHA-256 differs from {a.sections_from}'s")
                         copied.append(name)
@@ -668,7 +670,7 @@ def convert(a) -> None:
             name = a.name or (arch.default_name(a.gguf[0], kv, bool(a.sections_from))
                               if arch.side_sections else arch.default_name(a.gguf[0], kv))
             meta = {
-                "format": "basalt", "version": 2, "name": name,
+                "format": "basalt", "version": 3 if multipart else 2, "name": name,
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": sources,
                 "gguf_kv": kv,
@@ -833,7 +835,7 @@ def from_checkpoint(a) -> None:
     if base is not None:
         old = base.read("experts.layout").decode("utf-8").splitlines()
         m = re.search(r"\(n_expert (\d+)", old[0])
-        n_layers = sum(1 for x in old if x.strip() and not x.startswith("#"))
+        n_layers = sum(1 for x in old if x.strip() and not x.startswith(("#", "e ")))
         if not m or int(m.group(1)) != experts.n_expert or n_layers != experts.n_layers:
             die(f"{src} has {n_layers} layers of {m.group(1) if m else '?'} experts, the checkpoint {experts.n_layers} "
                 f"of {experts.n_expert}")
@@ -885,7 +887,7 @@ def from_checkpoint(a) -> None:
             tuned_sha = None
             for name in (base.names() if base is not None else ()):
                 if name.startswith(("mtp/", "vision/")):
-                    off, size = base.section(name)
+                    base_src, off, size = base.section_location(name)
                     if name == "mtp/dense" and a.mtp_dense:
                         tuned = Path(a.mtp_dense)
                         if tuned.stat().st_size != size:
@@ -897,7 +899,7 @@ def from_checkpoint(a) -> None:
                         tuned_sha = h.hexdigest()
                         job.file(name, tuned)
                         continue
-                    job.file(name, src, off, size)
+                    job.file(name, base_src, off, size)
             if ck_mtp is not None:
                 job.chunks("mtp/dense", ck_mtp.dense_chunks())
                 job.bytes("mtp/dense.index", ck_mtp.dense_index())
@@ -945,7 +947,7 @@ def from_checkpoint(a) -> None:
                                "draft_vocab": draft_vocab is not None,
                                "dense": {"tuning": None}, "from": "checkpoint mtp.*"}
             if tuned_sha:
-                meta["mtp"] = {**meta["mtp"], "dense": {"tuning": "self_distilled", "sha256": tuned_sha}}
+                meta["mtp"] = {**(meta.get("mtp") or {}), "dense": {"tuning": "self_distilled", "sha256": tuned_sha}}
             used = sorted({t.how for t in dense_src.tensors.values()})
             srcs = list(dense_src.sources.values())
             meta["checkpoint"] = {
@@ -1042,7 +1044,7 @@ def from_exl3(a) -> None:
         die(str(e))
     old = base.read("experts.layout").decode("utf-8").splitlines()
     m = re.search(r"\(n_expert (\d+)", old[0])
-    n_layers = sum(1 for x in old if x.strip() and not x.startswith("#"))
+    n_layers = sum(1 for x in old if x.strip() and not x.startswith(("#", "e ")))
     if not m or int(m.group(1)) != experts.n_expert or n_layers != experts.n_layers:
         die(f"{src} has {n_layers} layers of {m.group(1) if m else '?'} experts, the checkpoint {experts.n_layers} "
             f"of {experts.n_expert}")
@@ -1079,9 +1081,7 @@ def from_exl3(a) -> None:
         except S.ConvertError as e:
             die(str(e))
     print(E.ngram_source(ngram, ck.dir, src.name, base_tensors[E.NGRAM_NAME]["type"], a.ngram_from_base), flush=True)
-    if partial.exists():
-        partial.unlink()
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     replaced = ("experts", "experts.layout", "meta", "dense", "dense.index", "gguf", "hc8")
     if template is not None:
@@ -1114,8 +1114,8 @@ def from_exl3(a) -> None:
                 elif name == "tokenizer/chat_template.jinja" and template is not None:
                     job.bytes(name, template.encode("utf-8"))
                 elif name not in replaced:
-                    off, size = base.section(name)
-                    job.file(name, src, off, size)
+                    base_src, off, size = base.section_location(name)
+                    job.file(name, base_src, off, size)
             job.hc8()   # from the dense sections written above, whatever order BASE lists them in
             if w.entries[[e[0] for e in w.entries].index("experts")][2] != experts.total:
                 die("the experts section is not the size its layout says")
@@ -1170,7 +1170,7 @@ def from_exl3(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
@@ -1186,7 +1186,7 @@ def requant_dense(a) -> None:
         die(f"missing input: {a.checkpoint}")
     base = ModelFile(str(src))
     meta = json.loads(base.read("meta"))
-    gguf_off, _ = base.section("gguf")
+    base_gguf_src, gguf_off, _ = base.section_location("gguf")
     tensors = meta["tensors"]
     gguf_tensors = {n: info for n, info in tensors.items() if info.get("section", "gguf") == "gguf"}
     try:
@@ -1205,8 +1205,8 @@ def requant_dense(a) -> None:
                 if name == "meta":
                     continue
                 if name != "gguf":
-                    off, size = base.section(name)
-                    job.file(name, src, off, size)
+                    base_src, off, size = base.section_location(name)
+                    job.file(name, base_src, off, size)
                     continue
                 t = time.time()
                 parts, sizes = [], {}
@@ -1214,10 +1214,10 @@ def requant_dense(a) -> None:
                     info = tensors[n]
                     if n in plan.plan:
                         sizes[n] = plan.nbytes(info)
-                        parts.append(Stream(sizes[n], plan.chunks(n, info, str(src), gguf_off, pool)))
+                        parts.append(Stream(sizes[n], plan.chunks(n, info, str(base_gguf_src), gguf_off, pool)))
                     else:
                         sizes[n] = info["bytes"]
-                        parts.append((str(src), gguf_off + info["offset"], info["bytes"]))
+                        parts.append((str(base_gguf_src), gguf_off + info["offset"], info["bytes"]))
                 offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
                 job._report("gguf", w.entries[-1][2], time.time() - t)
             new = {n: dict(tensors[n]) for n in tensors}

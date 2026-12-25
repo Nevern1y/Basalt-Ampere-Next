@@ -379,6 +379,14 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
                 err = buf;
                 bad = true;
             }
+            if (c == Conv::Copy && r.src_bytes != r.dst_bytes) {
+                char buf[320];
+                std::snprintf(buf, sizeof buf,
+                              "%s: a copied tensor has mismatched source/destination byte counts (%llu/%llu)",
+                              r.name.c_str(), (unsigned long long) r.src_bytes, (unsigned long long) r.dst_bytes);
+                err = buf;
+                bad = true;
+            }
             segs[n_segs++] = Seg{0, r.src_bytes, 0, r.dst_bytes, c};
         }
         for (int i = 0; i < n_segs && !bad; ++i) {

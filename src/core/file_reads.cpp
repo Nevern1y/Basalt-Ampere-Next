@@ -50,6 +50,7 @@ bool FileReads::open(const std::string& path, int fd, std::string& err) {
     if (direct_.open(path, why, kReaders, /*mapped_elsewhere=*/true)) {
         stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
         if (stage_ == nullptr) {
+            close();
             err = "cannot allocate the file read buffers";
             return false;
         }
@@ -59,6 +60,7 @@ bool FileReads::open(const std::string& path, int fd, std::string& err) {
     try {
         thread_ = std::thread([this] { run(); });
     } catch (const std::exception& e) {
+        close();
         err = std::string("cannot start the file read thread: ") + e.what();
         return false;
     }

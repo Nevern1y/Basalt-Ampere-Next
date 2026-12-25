@@ -447,6 +447,17 @@ int run_conversation_cache_test() {
         check(b[0] == 9 && b[big - 1] == 4, "a reused buffer is not zeroed");
         CheckpointBytes small(100, 3), copy = small;
         check(copy.size() == 100 && copy[99] == 3, "small buffers still copy and fill");
+        {
+            // Overflow guard: requesting SIZE_MAX must throw std::bad_alloc cleanly without underflowing the pool.
+            bool threw = false;
+            try {
+                CheckpointBytes::allocator_type a;
+                (void) a.allocate(SIZE_MAX);
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+            check(threw, "PooledAlloc::allocate(SIZE_MAX) throws std::bad_alloc");
+        }
     }
     {
         // reserved blocks are handed out, come back, and stay through a release

@@ -48,6 +48,7 @@ Verifier::~Verifier() {
     if (cs_) cudaStreamSynchronize(cs_);
     if (cm_) cudaStreamSynchronize(cm_);
     if (lz_s_) cudaStreamSynchronize(lz_s_);
+    if (l2a_s_) cudaStreamSynchronize(l2a_s_);
     if (ple_s_) cudaStreamSynchronize(ple_s_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
     if (sh_hi_) cudaStreamSynchronize(sh_hi_);

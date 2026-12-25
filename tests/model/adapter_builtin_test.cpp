@@ -221,6 +221,11 @@ int main() {
         model::FlagArgs args((int) argv.size(), argv.data(), i);
         check(!d->parse_flag(argv[1], args, *o, code), "a dense model does not take the routing flags");
     }
+    if (const model::ModelAdapter* m = model::find_adapter("qwen35moe")) {
+        const auto modes = m->gpu_modes();
+        check(modes.peer == 0 && modes.split == 0 && modes.tensor == 0,
+              "qwen35moe reports no multi-GPU modes directly from its adapter");
+    }
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
         const auto tf = e->tool_form();
         check(tf.call_open == "<ernie:tool_call>\n" && tf.call_close == "\n</ernie:tool_call>" &&

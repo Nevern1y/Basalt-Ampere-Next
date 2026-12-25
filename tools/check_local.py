@@ -10,16 +10,21 @@ import time
 
 def request(port, path, body=None, *, headers=None):
     client = http.client.HTTPConnection('127.0.0.1', port, timeout=1800)
-    client.request('GET' if body is None else 'POST', path, json.dumps(body).encode() if body is not None else None,
-                   headers or {'Content-Type': 'application/json'})
-    response = client.getresponse()
-    client.close()
-    return response
+    try:
+        client.request('GET' if body is None else 'POST', path, json.dumps(body).encode() if body is not None else None,
+                       headers or {'Content-Type': 'application/json'})
+        return client.getresponse()
+    finally:
+        client.close()
 
 
 def call(port, path, body=None):
     with request(port, path, body) as response:
-        result = json.loads(response.read())
+        raw = response.read()
+        try:
+            result = json.loads(raw)
+        except ValueError:
+            raise RuntimeError(f'{path}: HTTP {response.status}: non-JSON response') from None
         if response.status != 200:
             raise RuntimeError(f"{path}: HTTP {response.status}: {result.get('error', {}).get('code', 'server error')}")
         return result
@@ -56,7 +61,8 @@ def completion(port, alias, chat, tokens, *, headers=None, prompt=None):
             timings = event.get('timings') or timings
             for choice in event.get('choices', []):
                 delta = choice.get('delta') or {}
-                text = choice.get('text') or delta.get('content') or delta.get('reasoning_content')
+                parts = [choice.get('text'), delta.get('reasoning_content'), delta.get('content')]
+                text = ''.join(p for p in parts if p)
                 reason = choice.get('finish_reason') or reason
                 if text:
                     now = time.perf_counter()

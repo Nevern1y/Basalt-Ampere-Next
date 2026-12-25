@@ -98,7 +98,8 @@ def identify(path: Path) -> str:
 def _features(args, backend):
     if backend == 'basalt':
         return
-    native = ('expert_profile', 'kv_resident', 'pool_workers', 'adapt_swaps', 'queue_cost', 'short_read')
+    native = ('expert_profile', 'kv_resident', 'pool_workers', 'adapt_swaps', 'queue_cost', 'short_read',
+              'resident_budget_gib', 'ram_reserve_mib')
     flags = [name for name in native if getattr(args, name) not in (None, '')]
     flags += [name for name in ('dm_a3b', 'vram_value', 'q8_index', 'ampere_top8', 'no_branch_cache') if getattr(args, name)]
     if args.spec not in (None, 0):

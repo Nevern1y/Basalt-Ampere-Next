@@ -139,7 +139,7 @@ class Monitor:
                     record["http_status"] = 200          # SSE replies never go through _json
                 if record["state"] != "error":
                     record["state"] = "completed"
-                if not record["timings"]:
+                if not record["timings"] and record["state"] == "completed":
                     last = getattr(self.svc, "last_timings", None)
                     if isinstance(last, dict):
                         record["timings"] = dict(last)

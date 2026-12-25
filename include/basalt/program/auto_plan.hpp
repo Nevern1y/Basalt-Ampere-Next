@@ -42,6 +42,7 @@ struct AutoInputs {
     uint64_t extra_full = 0;              ///< optional copies beside complement_full (lent slots, adapt spares): kept as far as RAM allows
     uint64_t extra_peer_excl = 0;         ///< the same beside complement_peer_excl
     uint64_t floor_bytes = 0;             ///< RAM that stays free beside the copy: the reserve and the driver's tracking of its pages
+    uint64_t unpinnable_bytes = 0;        ///< available RAM that cannot be pinned (e.g. CMA), available to the OS file cache
     basalt::core::FileCache file_cache;   ///< what experts left in the file need of the OS file cache, kept free beside the floor
     AutoGiven given;
 };

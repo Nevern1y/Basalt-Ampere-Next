@@ -279,7 +279,8 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
         const int takes[3] = {m.peer, m.split, m.tensor};
         for (int i = 0; i < 3; ++i)
             if (takes[i] > 0) runs += (runs.empty() ? "" : " or ") + std::string(names[i]);
-        return head + " does not run it" + (c.mode == GpuMode::Tensor ? " (not built)" : "") + "; it runs " + runs;
+        return head + " does not run it" + (c.mode == GpuMode::Tensor ? " (not built)" : "") +
+               (runs.empty() ? std::string() : "; it runs " + runs);
     }
     if ((int) c.cards.size() > most)
         return head + " takes at most " + std::to_string(most) + " cards" +
@@ -306,9 +307,10 @@ std::vector<GpuCard> visible_gpus(bool& known) {
         GpuCard c;
         c.token = w;
         if (all_digits(w)) {
-            const size_t i = (size_t) std::atoi(w.c_str());
-            if (i < nv.cards.size()) c = nv.cards[i];
-            else c.smi = (int) i;
+            const int smi = std::atoi(w.c_str());
+            c.smi = smi;
+            for (const GpuCard& card : nv.cards)
+                if (card.smi == smi) { c = card; break; }
             c.token = w;
         } else {
             for (size_t i = 0; i < nv.uuids.size(); ++i)

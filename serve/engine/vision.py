@@ -274,14 +274,18 @@ class Vision:
             except (OSError, ValueError):               # killed under the read
                 got.put("")
 
-        threading.Thread(target=read, daemon=True).start()
+        th = threading.Thread(target=read, daemon=True)
+        th.start()
         try:
             return got.get(timeout=timeout)
         except queue.Empty:
             try:
                 proc.kill()
-            except OSError:
+                if hasattr(proc, "wait"):
+                    proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
+            th.join(timeout=2)
             raise RuntimeError(f"{what}: it said nothing for {timeout:.0f} s") from None
 
     video = None                                        # "on <release> ..." or "off <reason>", from the encoder
@@ -697,7 +701,7 @@ class EngineVision(Vision):
         with self.lock:
             for i, (data, rkey) in enumerate(zip(images, rkeys)):
                 nkey = raw_keys.get(rkey)
-                if nkey is not None and nkey in self.cache:
+                if nkey is not None and nkey in self.cache and self._read_verified(nkey) is not None:
                     keys.append(nkey)
                     datas[nkey] = data
                 elif nkey is not None:

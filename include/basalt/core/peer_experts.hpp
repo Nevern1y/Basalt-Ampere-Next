@@ -187,8 +187,9 @@ public:
     /// Keeps (layer, expert) in its slot (adapt does not evict it) until `reassign` takes the slot: its bytes are
     /// being copied out.
     void hold(int64_t layer, int64_t expert) { hold_[(size_t) (layer * n_expert_ + expert)] = 1; }
-    /// Copies (layer, expert)'s bytes from the peer's slot into `dst` on device 0 (queued on `stream`).
-    bool copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err);
+    void unhold(int64_t layer, int64_t expert) { hold_[(size_t) (layer * n_expert_ + expert)] = 0; }
+    /// Copies (layer, expert)'s bytes from the peer's slot into `dst` on `dst_dev` (queued on `stream`).
+    bool copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err, int dst_dev = 0);
     /// PEER_PROMOTE: `in` of `layer` moved to the primary, which gave up `out` of `lout` (`blob`: its bytes in host
     /// memory, a blob of the same size).  The slot `in` held takes `out`, resident at `apply_pending`.  Call only
     /// between verify windows.

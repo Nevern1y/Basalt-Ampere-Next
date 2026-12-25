@@ -400,5 +400,21 @@ class TestCMakeInvariants(unittest.TestCase):
         self.assertIn("/Zc:preprocessor", vision)
 
 
+class TestModelFileAndModernFixes(unittest.TestCase):
+    def test_part1_regex_requires_two_digits(self):
+        import model_file
+        self.assertIsNone(model_file._PART1_RE.match("model-1.basalt"))
+        self.assertIsNotNone(model_file._PART1_RE.match("model-01.basalt"))
+        self.assertIsNotNone(model_file._PART1_RE.match("model-001.basalt"))
+
+    def test_modern_bf16_rejects_non_finite(self):
+        import numpy as np
+        sys.path.insert(0, str(ROOT / "tools" / "convert"))
+        import modern
+        for bad in (np.nan, np.inf, -np.inf):
+            with self.assertRaises(ValueError):
+                modern._bf16(np.array([bad], dtype="<f4"))
+
+
 if __name__ == "__main__":
     unittest.main()

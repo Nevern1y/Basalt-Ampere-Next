@@ -384,16 +384,21 @@ class Service:
         return self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
 
     def free_vram_mib(self) -> int | None:
-        """Free VRAM on the first GPU from NVML; None when unreadable (nothing is then refused)."""
+        """Minimum free VRAM across all configured GPUs from NVML; None when unreadable."""
         try:
             from serve.util.telemetry import _Nvml
-            nv = _Nvml(int(getattr(self, "gpu_index", 0) or 0))
-            if not nv.ok():
-                return None
-            m = nv.Mem()
-            if nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) != 0:
-                return None
-            return int(m.free >> 20)
+            indices = list(getattr(self, "gpu_indices", None) or [int(getattr(self, "gpu_index", 0) or 0)])
+            best = None
+            for idx in indices:
+                nv = _Nvml(int(idx))
+                if not nv.ok():
+                    continue
+                m = nv.Mem()
+                if nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) != 0:
+                    continue
+                free_mib = int(m.free >> 20)
+                best = free_mib if best is None else min(best, free_mib)
+            return best
         except Exception:
             return None
 
@@ -913,8 +918,8 @@ class Service:
             print(f"[server] {name or 'model'} sleeps after {self.idle_sleep_s:g} s idle", flush=True)
 
         def loop():
-            while True:
-                time.sleep(max(1.0, min(30.0, self.idle_sleep_s / 4)))
+            wait_s = max(1.0, min(30.0, self.idle_sleep_s / 4))
+            while not self.stopping.wait(wait_s):
                 try:
                     self.sleep(idle_for=self.idle_sleep_s)
                 except EngineDied as e:                 # the next request starts it again
@@ -2311,7 +2316,8 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        last_evs = cut(parser.finish())
+        tail_utf8 = detok.flush()
+        last_evs = (cut(parser.feed(tail_utf8)) if tail_utf8 else []) + cut(parser.finish())
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"
         if lp_channels is not None:
@@ -2575,6 +2581,11 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
+        tail_utf8 = detok.flush()
+        if tail_utf8:
+            piece = stops.feed(tail_utf8) if stops is not None else tail_utf8
+            if piece:
+                yield "piece", piece
         if stops is not None and stops.hit is None and stops.held:
             yield "piece", stops.flush()                # the held tail was not a stop string
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
@@ -2590,8 +2601,7 @@ class Service:
             st.update(generated=n, phase="answering", tail=(st.get("tail", "") + piece)[-40:])
             if st.get("first_token") is None:
                 st["first_token"] = now
-            if par:
-                rate.append((now, n))
+            rate.append((now, n))
 
 
 def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:

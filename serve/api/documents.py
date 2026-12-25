@@ -29,9 +29,26 @@ MIN_SCAN_PIXELS = 64 * 64           # a smaller image on a page without text is 
 SPARSE_TEXT = 200                   # a page with less text is read with its main image too (a stamped scan, a slide)
 MIN_PICTURE_PIXELS = 512 * 512      # the main image of a page that has some text must be this large
 _CACHE_ENTRIES = 32
+_CACHE_BYTES = 64 << 20
 
-_cache: OrderedDict[str, tuple] = OrderedDict()
+_cache: OrderedDict[str, tuple[int, tuple]] = OrderedDict()
+_cache_bytes = 0
 _cache_lock = threading.Lock()
+
+
+def _cached_size(items: tuple) -> int:
+    total = 0
+    for item in items:
+        if isinstance(item, dict):
+            val = item.get("text")
+            if isinstance(val, str):
+                total += len(val.encode("utf-8"))
+            data = item.get("data")
+            if isinstance(data, (bytes, bytearray)):
+                total += len(data)
+            elif isinstance(data, str):
+                total += len(data)
+    return total
 _request = threading.local()                # the image-source policy of the request this thread serves
 _parses = threading.Semaphore(2)            # PDFs are parsed outside the request turn: this bounds the CPU and memory
 _OFFICE_TYPES = {"application/vnd.openxmlformats-officedocument.wordprocessingml.document": "Word (.docx)",
@@ -219,16 +236,27 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
             raise ValueError(f"document {name!r} is not a PDF (it does not start with %PDF-)")
         key = f"pdf:{hashlib.sha256(data).hexdigest()}:{want!r}"
         with _cache_lock:
-            hit = _cache.get(key)
-            if hit is not None:
+            entry = _cache.get(key)
+            if entry is not None:
                 _cache.move_to_end(key)
+                hit = entry[1]
+            else:
+                hit = None
         if hit is None:
             with _parses:
                 hit = _read_pdf(data, name, want)
-            with _cache_lock:
-                _cache[key] = hit
-                while len(_cache) > _CACHE_ENTRIES:
-                    _cache.popitem(last=False)
+            entry_bytes = _cached_size(hit[2])
+            if entry_bytes <= _CACHE_BYTES:
+                global _cache_bytes
+                with _cache_lock:
+                    old = _cache.pop(key, None)
+                    if old is not None:
+                        _cache_bytes -= old[0]
+                    _cache[key] = (entry_bytes, hit)
+                    _cache_bytes += entry_bytes
+                    while len(_cache) > _CACHE_ENTRIES or _cache_bytes > _CACHE_BYTES:
+                        _, (old_bytes, _) = _cache.popitem(last=False)
+                        _cache_bytes -= old_bytes
         pages, read, items = hit
         return _framed(name, pages, read, context, items)
     if want is not None:

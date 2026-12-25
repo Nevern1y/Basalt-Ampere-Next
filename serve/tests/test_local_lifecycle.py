@@ -179,5 +179,22 @@ class Loopback(unittest.TestCase):
         self.assertFalse(psutil.wait_procs(tree, timeout=2)[1])
 
 
+class ManagerIdleLock(unittest.TestCase):
+    def test_unload_if_idle_for_rechecks_last_used(self):
+        mgr = Manager()
+        mgr.state = 'ready'
+        mgr.last_used = time.monotonic() - 10
+        self.assertFalse(mgr.unload(if_idle_for=300))
+        self.assertEqual(mgr.state, 'ready')
+
+        called = threading.Event()
+        mgr.last_used = time.monotonic() - 400
+        mgr._stop = lambda: called.set()
+        mgr._check = lambda alias: None
+        self.assertTrue(mgr.unload(if_idle_for=300))
+        self.assertTrue(called.is_set())
+        self.assertEqual(mgr.state, 'registered')
+
+
 if __name__ == '__main__':
     unittest.main()

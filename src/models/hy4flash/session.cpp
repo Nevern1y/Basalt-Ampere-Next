@@ -180,6 +180,7 @@ public:
     explicit Session(Hy4Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
         const core::OnDevice on(m_.device());
+        images_done();
         settle_early();
         ring_join();
         drain_prefetch();
@@ -227,7 +228,11 @@ public:
         cpu_act_ = nullptr;
         for (void* p : bufs_) cudaFree(p);
         if (d_hist_) cudaFree(d_hist_);   // the sampler's buffers: card 1's while split (the head card is current at use)
-        if (split_ && cs_[1].d_hist) cudaFree(cs_[1].d_hist);
+        if (split_ && cs_[1].d_hist) {
+            const core::OnDevice on1(m_.card_device(1));
+            cudaFree(cs_[1].d_hist);
+            cs_[1].d_hist = nullptr;
+        }
         for (void* p : pinned_) cudaFreeHost(p);
         if (hand_.h[0]) cudaFreeHost(hand_.h[0]);
         if (hand_.h[1]) cudaFreeHost(hand_.h[1]);
@@ -1231,11 +1236,12 @@ public:
         // the room of every slot the tier lends; images_done gives them back with their experts
         for (int step = 0; enc.needs_region(plan); ++step) {
             if (enc.reserve(plan, err)) break;
-            if (!tier_ || step == 2) return {model::Status::Error, "hy4flash: " + err};
+            if (!tier_ || step == 3) return {model::Status::Error, "hy4flash: " + err};
             cudaStreamSynchronize(stream_);
             if (step == 0) tier_->shrink();
+            else if (step == 1 && tier_->partial_lend() && tier_->lend(enc.region_bytes(plan))) vis_lent_ = true;
             else {
-                if (!tier_->partial_lend() || !tier_->lend(enc.region_bytes(plan))) tier_->lend_all();
+                tier_->lend_all();
                 vis_lent_ = true;
             }
             vis_shrunk_ = true;

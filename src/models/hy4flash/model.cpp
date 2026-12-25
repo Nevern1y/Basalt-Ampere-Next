@@ -224,21 +224,7 @@ uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     return t.bytes;
 }
 
-/// Makes `dev` the current card while it lives and puts the previous one back on the way out; reads the card wrong, it touches nothing.
-class OnDevice {
-public:
-    explicit OnDevice(int dev) : dev_(dev) {
-        got_ = cudaGetDevice(&prev_) == cudaSuccess;
-        if (got_ && prev_ != dev_) (void) cudaSetDevice(dev_);
-    }
-    OnDevice(const OnDevice&) = delete;
-    OnDevice& operator=(const OnDevice&) = delete;
-    ~OnDevice() { if (got_ && prev_ != dev_) (void) cudaSetDevice(prev_); }
-
-private:
-    int prev_ = -1, dev_;
-    bool got_ = false;
-};
+using core::OnDevice;
 
 }  // namespace
 
@@ -275,7 +261,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     for (const model::GpuCards::Card& card : c.cards) {
         OnDevice here(card.device);
         size_t free_b = 0, total_b = 0;
-        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        const uint64_t r = basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
         split_room_.push_back(r);
         room_total += r;
     }
@@ -511,7 +497,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                     if (card_of(l) == c && !g.swa[(size_t) l]) ++sparse;
                 OnDevice here(card_device(c));
                 size_t free_b = 0, total_b = 0;
-                basalt::core::gpu_mem_info(&free_b, &total_b);
+                basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
                 const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, fp8_);
                 if (!p.error.empty())
                     return {model::Status::Error, "hy4flash: card " + std::to_string(c) + ": " + p.error};
@@ -520,7 +506,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             ctx_ = least;
         } else {
             size_t free_b = 0, total_b = 0;
-            basalt::core::gpu_mem_info(&free_b, &total_b);
+            basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
             int sparse = 0;
             for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
             const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, fp8_);
@@ -560,7 +546,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     const auto card_free = [&](int c, uint64_t& free_b) {
         OnDevice here(card_device(c));
         size_t f = 0, t = 0;
-        if (basalt::core::gpu_mem_info(&f, &t) != cudaSuccess) {
+        if (basalt::core::gpu_spendable_mem_info(&f, &t) != cudaSuccess) {
             r = {model::Status::Error, "hy4flash: cannot query the free device memory"};
             return false;
         }

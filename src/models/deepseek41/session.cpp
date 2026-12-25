@@ -878,7 +878,7 @@ public:
         // leave, else in the room of all its copies; images_done gives it back. The room is read on the encoder's card.
         const auto above_floor = [&] {
             size_t free_b = 0, total_b = 0;
-            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return true;
+            if (basalt::core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess) return true;
             return !t0 || free_b >= t0->free_floor();
         };
         const auto lend = [&] {
@@ -930,6 +930,7 @@ public:
         }
         if (!vis_borrowed_) return;
         vis_borrowed_ = false;
+        const core::OnDevice on0(m_.card_device(0));
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         vis_.reset();
         std::string e;

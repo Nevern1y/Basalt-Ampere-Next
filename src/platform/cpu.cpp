@@ -491,11 +491,20 @@ std::vector<std::vector<int>> cpu_l3_groups() {
 }
 
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
-    if (cpus.empty()) return false;
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    for (int c : cpus) CPU_SET(c, &set);
-    return pthread_setaffinity_np(th.native_handle(), sizeof set, &set) == 0;
+    if (!th.joinable() || cpus.empty()) return false;
+    int max_cpu = -1;
+    for (int c : cpus) {
+        if (c < 0) return false;
+        if (c > max_cpu) max_cpu = c;
+    }
+    const size_t nbytes = CPU_ALLOC_SIZE((size_t) max_cpu + 1);
+    cpu_set_t* set = CPU_ALLOC((size_t) max_cpu + 1);
+    if (!set) return false;
+    CPU_ZERO_S(nbytes, set);
+    for (int c : cpus) CPU_SET_S((size_t) c, nbytes, set);
+    const int rc = pthread_setaffinity_np(th.native_handle(), nbytes, set);
+    CPU_FREE(set);
+    return rc == 0;
 }
 
 int current_cpu() { return sched_getcpu(); }

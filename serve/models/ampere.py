@@ -102,7 +102,7 @@ def plan(meta: dict, sizes: dict[str, int], total_mib: int, free_mib: int, avail
         fixed += (slots - 1) * (recurrent + 16 * MIB)
     # The native RAM planner keeps 2 GiB for the OS, 2 for late allocations, and a file-cache floor
     # when experts spill. Reserve host staging and the selected checkpoint pool before budgeting KV.
-    file_floor = min(4096 * MIB, sizes.get('experts', 0))
+    file_floor = min(1024 * MIB, sizes.get('experts', 0))
     host = (4096 + 512) * MIB + file_floor + embed + (sizes['vision/mmproj'] if use_vision else 0)
     if scenario != 'benchmark':
         host += (384 if scenario == 'low-ram' else 512) * MIB

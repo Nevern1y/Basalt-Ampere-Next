@@ -91,6 +91,17 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
     if (!ok) {
+        // Roll back any newly mapped segments so shared.pool never leaks VRAM quota.
+        uint64_t rolled_back = 0;
+        for (size_t i = 0; i < arrays_.size(); ++i) {
+            const uint64_t before = arrays_[i]->backed();
+            const uint64_t prev_want = want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity());
+            if (before > prev_want) {
+                arrays_[i]->trim(prev_want);
+                rolled_back += before - arrays_[i]->backed();
+            }
+        }
+        if (rolled_back > 0) shared.pool.give(rolled_back);
         if (backed_ == 0) shared.pool.give(extra);
         refused = true;
         err = "the KV cells could not be mapped (" + err + ")";

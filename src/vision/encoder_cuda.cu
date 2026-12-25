@@ -148,11 +148,13 @@ struct CudaEncoder::Impl {
     __half *qh = nullptr, *kh = nullptr, *vh = nullptr;
 
     struct StreamSyncOnFail {
-        cudaStream_t s;
+        cudaStream_t s = nullptr;
+        cudaStream_t cs = nullptr;
         bool ok = false;
         ~StreamSyncOnFail() {
-            if (!ok && s) {
-                (void) cudaStreamSynchronize(s);
+            if (!ok) {
+                if (cs) (void) cudaStreamSynchronize(cs);
+                if (s) (void) cudaStreamSynchronize(s);
                 (void) cudaGetLastError();
             }
         }
@@ -161,6 +163,7 @@ struct CudaEncoder::Impl {
     void fail(const std::string& s) { err = s; }
     ~Impl() {
         const basalt::core::OnDevice od(device);
+        if (copy_stream) (void) cudaStreamSynchronize(copy_stream);
         if (stream) (void) cudaStreamSynchronize(stream);
         if (own) {
             cudaFree(own);
@@ -657,7 +660,8 @@ struct CudaEncoder::Impl {
 
     void detach() {
         const basalt::core::OnDevice od(device);
-        if (stream) cudaStreamSynchronize(stream);
+        if (copy_stream) (void) cudaStreamSynchronize(copy_stream);
+        if (stream) (void) cudaStreamSynchronize(stream);
         arena = nullptr;
         arena_size = 0;
         nmax = 0;
@@ -853,14 +857,18 @@ struct CudaEncoder::Impl {
     // The pooled tower on a picture of whole cells: its bytes go to the device, which cuts them into bf16 patch rows in pool
     // order; after the layers each cell's k * k rows (consecutive) become one.
     bool run_pool(const Image& img, std::vector<float>& out, const TapFn& tap) {
-        const int cell = patch * K, gx = img.w / patch, gy = img.h / patch, n = gx * gy, m = n / (K * K);
-        if (img.w <= 0 || img.h <= 0 || img.w % cell || img.h % cell || img.rgb.size() != (size_t) img.w * img.h * 3 || n > nmax ||
-            gx > tables || gy > tables) {
+        const int cell = patch * K, gx = img.w / patch, gy = img.h / patch;
+        const int64_t n64 = (int64_t) gx * (int64_t) gy;
+        if (img.w <= 0 || img.h <= 0 || img.w % cell || img.h % cell ||
+            (size_t) img.w > SIZE_MAX / 3 / (size_t) img.h ||
+            img.rgb.size() != (size_t) img.w * (size_t) img.h * 3 ||
+            n64 <= 0 || n64 > nmax || gx > tables || gy > tables) {
             fail("image outside the sized range");
             return false;
         }
+        const int n = (int) n64, m = n / (K * K);
         const basalt::core::OnDevice od(device);
-        StreamSyncOnFail guard{stream};
+        StreamSyncOnFail guard{stream, copy_stream};
         auto host_tap = [&](const std::string& name, const void* dev, size_t count, bool bf) -> bool {
             if (!tap) return true;
             CK(cudaStreamSynchronize(stream));

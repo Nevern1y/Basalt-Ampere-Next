@@ -85,13 +85,17 @@ void PeerExperts::close() {
         if (evict_ev_) cudaEventDestroy(evict_ev_);
         if (stream_) cudaStreamDestroy(stream_);
         if (refill_) cudaStreamDestroy(refill_);
-        for (cudaEvent_t e : marks_) cudaEventDestroy(e);
+        for (cudaEvent_t e : marks_) if (e) cudaEventDestroy(e);
         if (fetch_) cudaStreamSynchronize(fetch_);
         if (scratch_base_) cudaFree(scratch_base_);
         if (d_fplan_) cudaFree(d_fplan_);
         if (h_fplan_) cudaFreeHost(h_fplan_);
         if (fetch_ev_) cudaEventDestroy(fetch_ev_);
         if (fetch_) cudaStreamDestroy(fetch_);
+    }
+    if (fsrc_ != nullptr) {
+        for (const Evict& x : evicting_)
+            if (x.off != kHasPlace) fsrc_->spare_return(x.layer, x.off);
     }
     scratch_base_ = nullptr;
     scratch_.clear();
@@ -723,6 +727,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         // exclusive: a victim without a RAM place is copied into a free one first (it stays resident and computing
         // meanwhile); one that has a place already (a slot reassigned from the primary) needs no copy.  Either way
         // the slot is refilled at apply_pending, once the copy has landed
+        const size_t ev0 = evicting_.size();
         for (const Swap& s : swaps) {
             const int32_t slot = res_[(size_t) (s.lout * n_expert_ + s.out)];
             if (slot < 0 || !fsrc_->has_resident(s.layer, s.in)) continue;
@@ -733,6 +738,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
                 if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.lout),
                                         cudaMemcpyDeviceToHost, refill_), "evict", err)) {
                     fsrc_->spare_return(s.lout, off);
+                    if (evicting_.size() > ev0) (void) cudaEventRecord(evict_ev_, refill_);
                     return false;
                 }
             }
@@ -740,14 +746,17 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         }
         return evicting_.empty() || ck(cudaEventRecord(evict_ev_, refill_), "evict event", err);
     }
+    const size_t p0 = pending_.size();
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.lout * n_expert_ + s.out);
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
-                                refill_), "refill", err))
+                                refill_), "refill", err)) {
+            if (pending_.size() > p0) (void) cudaEventRecord(refill_ev_, refill_);
             return false;
+        }
         res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
@@ -810,10 +819,10 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
     return ck(cudaEventRecord(refill_ev_, refill_), "reassign event", err);
 }
 
-bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err) {
+bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err, int dst_dev) {
     const uint8_t* p = slot_ptr(layer, expert);
     if (p == nullptr) { err = "peer experts: an expert to copy out is not resident"; return false; }
-    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
+    return ck(cudaMemcpyPeerAsync(dst, dst_dev, p, device_, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
                                   stream), "copy to the primary", err);
 }
 
@@ -900,13 +909,21 @@ bool PeerExperts::sleep(std::string& err) {
     if (!lend(0, asleep_, err)) return false;
     On on(device_);
     if (cache_.shrink(0, err)) return true;
-    std::string e2;   // the slots kept their bytes: they are the tier again
-    give_back_wait(asleep_, e2);
+    std::string e2;   // only restore slots that remain mapped after a partial shrink failure
+    std::vector<std::pair<int32_t, int32_t>> restore;
+    const int32_t live = cache_.slots();
+    for (const auto& [idx, slot] : asleep_)
+        if (slot >= 0 && slot < live) restore.emplace_back(idx, slot);
+    asleep_.erase(std::remove_if(asleep_.begin(), asleep_.end(),
+                                 [live](const auto& p) { return p.second >= 0 && p.second < live; }),
+                  asleep_.end());
+    give_back_wait(restore, e2);
     return false;
 }
 
 bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_t)> ready) {
     if (asleep_.empty()) return true;
+    if (wake_thread_.joinable()) { err = "peer experts: wake already in progress"; return false; }
     {
         On on(device_);
         if (!cache_.grow(std::numeric_limits<int64_t>::max(), err)) return false;   // every segment, the last one too

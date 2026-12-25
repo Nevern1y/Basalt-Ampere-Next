@@ -118,6 +118,7 @@ private:
     uint64_t queue_bytes_ = 0, writing_bytes_ = 0, clock_ = 0, next_id_ = 0;
     bool stop_ = false, busy_ = false;
     Stats stats_;
+    mutable std::mutex read_bufs_mu_;
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept
     std::thread thread_;
     int64_t row_cells_ = 1;

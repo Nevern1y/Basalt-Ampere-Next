@@ -80,12 +80,20 @@ ExpertTier::~ExpertTier() {
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
     n_layers_ = s_.n_layers;
     n_expert_ = s_.n_expert;
+    if (n_layers_ <= 0 || n_expert_ <= 0 || (int) s_.layers.size() != n_layers_) {
+        err = s_.name + ": invalid expert tier dimensions";
+        return false;
+    }
     uint64_t one_each = 0, one_each_ram = 0, max_blob = 0;   // bytes of one slot in every layer, of one RAM place in every layer
     for (const ExpertTierSpec::Layer& e : s_.layers) {
         const uint64_t aligned = (e.blob_bytes + 255) / 256 * 256;
         one_each += aligned;
         one_each_ram += e.blob_bytes;
         max_blob = std::max(max_blob, aligned);
+    }
+    if (one_each == 0 || one_each_ram == 0) {
+        err = s_.name + ": expert tier layers are empty";
+        return false;
     }
     if (s_.fetch_scratch > 0 && max_blob > 0) {
         if (cudaEventCreateWithFlags(&fetch_done_ev_, cudaEventDisableTiming) == cudaSuccess &&
@@ -271,6 +279,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             return false;
         }
     act_ = (uint8_t*) platform::alloc_aligned(act_stride_ * kMaxRows, 64);
+    if (act_ == nullptr) {
+        err = s_.name + ": out of host memory for the CPU rows' buffer";
+        return false;
+    }
     const kernels::cpu::PoolAffinity affinity = s_.pool_affinity_given ? s_.pool_affinity : kernels::cpu::PoolAffinity::All;
     if (s_.shared_pool)
         pool_ = s_.shared_pool;   // the second card's tier joins the first's pool: the workers run once for both cards
@@ -1863,11 +1875,13 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
     unsigned long long c[8] = {};
-    if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
-        for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
-            basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
-    else
-        cudaGetLastError();
+    if (route_counts_ != nullptr) {
+        if (basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
+            for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
+                basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
+        else
+            (void) cudaGetLastError();
+    }
 }
 
 }  // namespace basalt::core

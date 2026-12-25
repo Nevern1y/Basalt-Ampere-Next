@@ -199,10 +199,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorize():
             return
-        chat = self.path == '/v1/chat/completions'
+        path = self.path.split('?', 1)[0]
+        chat = path == '/v1/chat/completions'
         server = self.server
         try:
-            require(chat or self.path == '/v1/completions', 'Unknown endpoint.')
+            require(chat or path == '/v1/completions', 'Unknown endpoint.')
             length = int(self.headers.get('Content-Length', '0'))
             require(0 < length <= 4 << 20, 'Invalid request length.')
             body = json.loads(self.rfile.read(length))
@@ -250,7 +251,8 @@ class Handler(BaseHTTPRequestHandler):
             n = ids.shape[-1]
             usage = dict(prompt_tokens=n, completion_tokens=out.count, total_tokens=n + out.count)
             eos = config.eos_token_id
-            reason = 'stop' if out.stopped or out.last in (eos if isinstance(eos, list) else [eos]) else 'length'
+            eos_list = (eos if isinstance(eos, list) else [eos]) if eos is not None else []
+            reason = 'stop' if out.stopped or out.last in eos_list else 'length'
             if streaming:
                 event([choice('', reason)])
                 if body.get('stream_options', {}).get('include_usage'):

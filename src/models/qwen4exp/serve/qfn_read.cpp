@@ -22,13 +22,13 @@ constexpr int kFullRing = 1 << 20;
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool QfnRead::refill_issue(PfPart& p, std::string& e, bool assign) {
+    (void) assign;
     const basalt::core::OnDevice on(p.dev);
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
         const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
         if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
             return false;
-        if (assign) rt_.host_res[(size_t) i] = slot;
     }
     return true;
 }
@@ -36,6 +36,7 @@ bool QfnRead::refill_issue(PfPart& p, std::string& e, bool assign) {
 bool QfnRead::refill_wait(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
     if (!p.cache->sync_queued(e)) return false;
+    for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
     p.lent.clear();
     p.lent_chunk = 0;
     return true;
@@ -245,26 +246,41 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             // lends them again; the new loan's refill brings their experts back after the prompt
             if (!ov_copied) {
                 serve_loans::LoanSplit split = serve_loans::split_loan(p.lent, first);
-                for (const auto& [i, slot] : split.again) rt_.host_res[(size_t) i] = slot;
                 again = std::move(split.again);
                 p.lent = std::move(split.back);
             }
             // only this participant's loan goes back: `refill` would return the other participants'
             // loans too, and their buffers are still laid out in their caches - marking those slots
             // resident again would hand the next window a prompt buffer in place of an expert
-            if (!refill_one(p, e)) return false;
+            if (!refill_one(p, e)) {
+                p.lent.insert(p.lent.end(), again.begin(), again.end());
+                return false;
+            }
         }
         const basalt::core::OnDevice on(p.dev);
+        auto restore_again = [&]() {
+            if (!again.empty()) {
+                p.lent.insert(p.lent.end(), again.begin(), again.end());
+                again.clear();
+            }
+        };
         if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {
             rt_.ba_join();   // no adaptive copy lands in a slot it moves
-            if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
-            if (!rt_.move_routed_below(first, "prompt loan", e, &again)) return false;
+            if (!rt_.xq_drain()) { restore_again(); e = "an adaptive refill failed"; return false; }
+            if (!rt_.move_routed_below(first, "prompt loan", e, &again)) { restore_again(); return false; }
             any = true;
         }
         if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
-            if (!p.sp->relayout(want, p.cache->device_slot(first), rt_.part_bytes(p, first), e)) return false;
+            if (!p.sp->relayout(want, p.cache->device_slot(first), rt_.part_bytes(p, first), e)) {
+                restore_again();
+                return false;
+            }
             free_own(p);   // the layout has left its own memory
             p.first_now = first;
+        }
+        if (!again.empty()) {
+            p.lent.insert(p.lent.end(), again.begin(), again.end());
+            again.clear();
         }
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only
             for (int64_t ex = 0; ex < rt_.g.n_expert; ++ex) {

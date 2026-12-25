@@ -380,7 +380,8 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
         const std::string sub = rel.substr(rel.rfind('/', 0) == 0 ? 1 : 0);
         if (sub.empty()) return top;
         auto path = (top / sub).lexically_normal();
-        if (path.string().rfind(top.string(), 0) != 0 || !std::filesystem::is_directory(path)) return top;
+        std::error_code ec;
+        if (path.string().rfind(top.string(), 0) != 0 || !std::filesystem::is_directory(path, ec) || ec) return top;
         return path;
     };
     if (!v1_path.empty()) {
@@ -612,37 +613,53 @@ void release_free_heap() {
 }
 
 namespace {
-std::atomic<bool> g_guard_on{false};
-std::atomic<RamLevel> g_guard_level{RamLevel::Ok};
-std::atomic<uint64_t> g_guard_floor{0};
-std::atomic<uint64_t> g_guard_drops{0};
-std::atomic<bool> g_guard_paused{false};
-std::mutex g_guard_mu;   // the reading behind the level
-uint64_t g_guard_avail = 0;
-MemoryStalls g_guard_stalls;
-std::mutex g_judge_mu;   // one judgement at a time: the guard's thread, or an unpause
-RamLevel g_judged = RamLevel::Ok;   // the level the last judgement left (under g_judge_mu)
-BelowFloorClock g_below;            // how long the reading has been below the floor (under g_judge_mu)
+struct GuardState {
+    std::atomic<bool> on{false};
+    std::atomic<RamLevel> level{RamLevel::Ok};
+    std::atomic<uint64_t> floor{0};
+    std::atomic<uint64_t> drops{0};
+    std::atomic<bool> paused{false};
+    std::mutex mu;         // the reading behind the level
+    uint64_t avail = 0;
+    MemoryStalls stalls;
+    std::mutex judge_mu;   // one judgement at a time: the guard's thread, or an unpause
+    RamLevel judged = RamLevel::Ok;   // the level the last judgement left (under judge_mu)
+    BelowFloorClock below;            // how long the reading has been below the floor (under judge_mu)
+#if defined(_WIN32)
+    std::mutex reclaim_mu;            // held per chunk, so a withdrawn view is not touched afterwards
+    const void* reclaim_base = nullptr;
+    uint64_t reclaim_bytes = 0;
+    uint64_t reclaim_cursor = 0;
+#endif
+};
+
+// Intentionally leaked: the RAM guard thread runs for the life of the process and must not touch destroyed mutexes
+// during static teardown at exit.
+GuardState& guard_state() {
+    static GuardState* const s = new GuardState();
+    return *s;
+}
 
 // Judges the reading `avail` against the floor: sets the level, counts a drop below the floor, logs a change.
 void guard_judge(uint64_t avail) {
-    std::lock_guard<std::mutex> judge(g_judge_mu);
-    const uint64_t floor = g_guard_floor.load();
+    GuardState& g = guard_state();
+    std::lock_guard<std::mutex> judge(g.judge_mu);
+    const uint64_t floor = g.floor.load();
     const uint64_t hard = ram_hard_floor(floor);
     // the stall reading only matters below the floor
     const MemoryStalls stalls = ram_below_floor(avail, floor) ? memory_stalls() : MemoryStalls{};
-    const uint64_t below_ms = g_below.update(
+    const uint64_t below_ms = g.below.update(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
         ram_below_floor(avail, floor));
     const RamLevel level = ram_level(avail, floor, hard, stalls, below_ms);
-    const RamLevel was = g_judged;
+    const RamLevel was = g.judged;
     {
-        std::lock_guard<std::mutex> lock(g_guard_mu);
-        g_guard_avail = avail;
-        g_guard_stalls = stalls;
+        std::lock_guard<std::mutex> lock(g.mu);
+        g.avail = avail;
+        g.stalls = stalls;
     }
-    if (was == RamLevel::Ok && level != RamLevel::Ok) g_guard_drops.fetch_add(1);
-    g_guard_level = level;
+    if (was == RamLevel::Ok && level != RamLevel::Ok) g.drops.fetch_add(1);
+    g.level = level;
     const unsigned long long mib = (unsigned long long) (avail >> 20);
     if (was == RamLevel::Ok && level != RamLevel::Ok)
         basalt::log::warn("basalt", "RAM low: %llu MiB free < %llu MiB guard", mib, (unsigned long long) (floor >> 20));
@@ -655,29 +672,26 @@ void guard_judge(uint64_t avail) {
     if (level == RamLevel::Low && was == RamLevel::Critical)
         basalt::log::info("basalt", "RAM low, no longer critical: %llu MiB free", mib);
     if (level == RamLevel::Ok && was != RamLevel::Ok) basalt::log::info("basalt", "RAM back: %llu MiB free", mib);
-    g_judged = level;
+    g.judged = level;
 }
 #if defined(_WIN32)
 constexpr uint64_t kReclaimLead = 1ull << 30;       // how far above the floor the guard gives the view back
 constexpr uint64_t kReclaimChunk = 256ull << 20;    // bytes given back per lock hold
-std::mutex g_reclaim_mu;                            // held per chunk, so a withdrawn view is not touched afterwards
-const void* g_reclaim_base = nullptr;
-uint64_t g_reclaim_bytes = 0;
 
 // Sweep at most once, stopping at the measured target. A full trim of a large
 // weight mapping makes every layer fault again even for a small shortfall.
-uint64_t g_reclaim_cursor = 0;
 void reclaim_view_now(uint64_t target) {
+    GuardState& g = guard_state();
     uint64_t remaining = UINT64_MAX;
     while (remaining) {
         {
-            std::lock_guard<std::mutex> lock(g_reclaim_mu);
-            if (!g_reclaim_base) return;
-            remaining = std::min(remaining, g_reclaim_bytes);
-            const uint64_t span = std::min({remaining, kReclaimChunk, g_reclaim_bytes - g_reclaim_cursor});
-            drop_mapped_view(g_reclaim_base, g_reclaim_bytes, g_reclaim_cursor, span);
-            g_reclaim_cursor += span;
-            if (g_reclaim_cursor == g_reclaim_bytes) g_reclaim_cursor = 0;
+            std::lock_guard<std::mutex> lock(g.reclaim_mu);
+            if (!g.reclaim_base) return;
+            remaining = std::min(remaining, g.reclaim_bytes);
+            const uint64_t span = std::min({remaining, kReclaimChunk, g.reclaim_bytes - g.reclaim_cursor});
+            drop_mapped_view(g.reclaim_base, g.reclaim_bytes, g.reclaim_cursor, span);
+            g.reclaim_cursor += span;
+            if (g.reclaim_cursor == g.reclaim_bytes) g.reclaim_cursor = 0;
             remaining -= span;
         }
         if (available_memory() >= target) return;
@@ -698,40 +712,43 @@ void reclaim_for_capture(uint64_t target) {
 
 void ram_guard_reclaim_view(const void* base, uint64_t bytes) {
 #if defined(_WIN32)
-    std::lock_guard<std::mutex> lock(g_reclaim_mu);
-    g_reclaim_base = bytes > 0 ? base : nullptr;
-    g_reclaim_bytes = g_reclaim_base != nullptr ? bytes : 0;
-    g_reclaim_cursor = 0;
+    GuardState& g = guard_state();
+    std::lock_guard<std::mutex> lock(g.reclaim_mu);
+    g.reclaim_base = bytes > 0 ? base : nullptr;
+    g.reclaim_bytes = g.reclaim_base != nullptr ? bytes : 0;
+    g.reclaim_cursor = 0;
 #else
     (void) base, (void) bytes;   // MemAvailable already counts a view's pages
 #endif
 }
 
 void start_ram_guard(uint64_t floor_bytes) {
-    g_guard_floor = floor_bytes;
-    if (g_guard_on.exchange(true)) return;
+    GuardState& g = guard_state();
+    g.floor = floor_bytes;
+    if (g.on.exchange(true)) return;
     std::thread([] {
+        GuardState& g = guard_state();
 #if defined(_WIN32)
         bool logged_reclaim = false;
         uint64_t avail_after = 0;   // the reading right after the last give-back
         auto last_reclaim = std::chrono::steady_clock::now();
 #endif
         for (;;) {
-            if (g_guard_paused.load()) {
+            if (g.paused.load()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
             uint64_t avail = available_memory();
 #if defined(_WIN32)
-            const uint64_t floor = g_guard_floor.load();
+            const uint64_t floor = g.floor.load();
             // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
             const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - last_reclaim).count();
             if (reclaim_due(avail, floor, kReclaimLead, avail_after, (uint64_t) since)) {
                 bool have;
                 {
-                    std::lock_guard<std::mutex> lock(g_reclaim_mu);
-                    have = g_reclaim_base != nullptr;
+                    std::lock_guard<std::mutex> lock(g.reclaim_mu);
+                    have = g.reclaim_base != nullptr;
                 }
                 if (have) {
                     if (!logged_reclaim) {
@@ -753,27 +770,29 @@ void start_ram_guard(uint64_t floor_bytes) {
 }
 
 RamLevel ram_guard_level(uint64_t* avail, uint64_t* floor, MemoryStalls* stalls) {
+    GuardState& g = guard_state();
     if (avail || stalls) {
-        std::lock_guard<std::mutex> lock(g_guard_mu);
-        if (avail) *avail = g_guard_avail;
-        if (stalls) *stalls = g_guard_stalls;
+        std::lock_guard<std::mutex> lock(g.mu);
+        if (avail) *avail = g.avail;
+        if (stalls) *stalls = g.stalls;
     }
-    if (floor) *floor = g_guard_floor.load();
-    return g_guard_level.load(std::memory_order_relaxed);
+    if (floor) *floor = g.floor.load();
+    return g.level.load(std::memory_order_relaxed);
 }
 
-uint64_t ram_guard_drops() { return g_guard_drops.load(); }
+uint64_t ram_guard_drops() { return guard_state().drops.load(); }
 
 void ram_guard_pause(bool paused) {
+    GuardState& g = guard_state();
     if (paused) {
-        g_guard_paused = true;
+        g.paused = true;
         return;
     }
-    if (g_guard_paused.load()) {
-        std::lock_guard<std::mutex> judge(g_judge_mu);
-        g_below = BelowFloorClock{};   // a sleep is not time spent below the floor
+    if (g.paused.load()) {
+        std::lock_guard<std::mutex> judge(g.judge_mu);
+        g.below = BelowFloorClock{};   // a sleep is not time spent below the floor
     }
-    if (g_guard_paused.exchange(false) && g_guard_on.load()) guard_judge(available_memory());
+    if (g.paused.exchange(false) && g.on.load()) guard_judge(available_memory());
 }
 
 #if defined(_WIN32)

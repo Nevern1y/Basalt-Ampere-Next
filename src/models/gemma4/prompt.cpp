@@ -191,7 +191,8 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         const size_t bytes = 2 * (size_t) most * m.stage_slot() + 4096;
         if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess || cudaMemset(staging_, 0, bytes) != cudaSuccess) {
             cudaGetLastError();
-            staging_ = nullptr;
+            if (staging_) { cudaFree(staging_); staging_ = nullptr; }
+            stage_n_ = 0;
             if (m.stage_experts() > 0) tier->grow();
             err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
             return false;
@@ -214,6 +215,7 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
     if (cudaMemcpyAsync(tabs_, tab.data(), tab.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaStreamSynchronize(st) != cudaSuccess) {
         cudaGetLastError();
+        end();
         err = "cannot write the prompt's expert tables";
         return false;
     }

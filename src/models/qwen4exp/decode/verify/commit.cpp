@@ -151,7 +151,8 @@ bool Verifier::capture_commit(std::string& err) {
     }
     if (ce != cudaSuccess || !place_graph(commit_exec_, stale_commit_, graph, 0)) {
         if (graph) cudaGraphDestroy(graph);
-        err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
+        err = std::string("verify: commit capture: ") +
+              (ce != cudaSuccess ? cudaGetErrorString(ce) : "could not instantiate commit graph");
         return false;
     }
     cudaGraphDestroy(graph);

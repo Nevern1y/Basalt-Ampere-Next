@@ -177,10 +177,10 @@ class Gateway(RequestBody):
                 worker = manager.worker
             if not worker or worker.selection.backend != 'basalt':
                 raise Problem('unsupported_feature', 'Native telemetry unavailable')
-            return self._relay(worker, raw, False)
+            return self._relay(worker, raw, False, watch_disconnect=True)
         generate = post and path in GENERATION
         with manager.request(alias, load=generate, validate=lambda item: validate(item, path, data)) as worker:
-            self._relay(worker, raw, generate)
+            self._relay(worker, raw, generate, watch_disconnect=generate)
 
     @staticmethod
     def _object(raw):
@@ -237,9 +237,11 @@ class Gateway(RequestBody):
             return self._json(native or {'object': 'list', 'data': models, 'models': models})
         return self._json(native or row)
 
-    def _relay(self, worker, raw, generate):
+    def _relay(self, worker, raw, generate, *, watch_disconnect=False):
         conn = http.client.HTTPConnection('127.0.0.1', worker.port, timeout=1800)
         done = threading.Event()
+        sock_lock = threading.Lock()
+        watcher = None
         cancelled = False
         try:
             headers = worker.headers
@@ -255,16 +257,18 @@ class Gateway(RequestBody):
                 while not done.wait(.2):
                     if self._client_gone():
                         cancelled = True
-                        try:
-                            sock.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
+                        with sock_lock:
+                            try:
+                                sock.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
                         return
 
-            if generate:
+            if watch_disconnect:
                 if self._client_gone():
                     return
-                threading.Thread(target=disconnect, daemon=True, name='local-cancel').start()
+                watcher = threading.Thread(target=disconnect, daemon=True, name='local-cancel')
+                watcher.start()
             conn.request(self.command, self.path, raw, headers)
             with conn.getresponse() as response:
                 self.send_response(response.status)
@@ -292,4 +296,7 @@ class Gateway(RequestBody):
                             manager.generated = True
         finally:
             done.set()
-            conn.close()
+            if watcher is not None:
+                watcher.join(timeout=2)
+            with sock_lock:
+                conn.close()

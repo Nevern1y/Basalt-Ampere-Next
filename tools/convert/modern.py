@@ -65,6 +65,7 @@ def _read(f, at, n):
 
 def _bf16(x):
     import numpy as np
+    _need(np.isfinite(x).all(), 'non-finite BF16 weight')
     # Round the FP32 product to BF16, ties to even (including signed zero).
     u = x.view('<u4')
     words = ((u + 0x7fff + ((u >> 16) & 1)) >> 16).astype('<u2')
@@ -137,13 +138,15 @@ def _header_sha256(path: str) -> tuple[int, str]:
 
 class _Image:
     def __init__(self, m, meta):
+        _need(not getattr(m, 'is_manifest', False) and len(getattr(m, 'part_paths', (m.path,))) == 1,
+              'single-file source pack required for Ampere execution image')
         self.m = m
         self.meta = dict(meta)
         self.key = _key(m)
         self.src_path = os.path.realpath(m.path)
         self.src_file_bytes, self.src_header_sha = _header_sha256(self.src_path)
         self.parts = {}
-        self.sizes = {k: n for k, (_, n, _) in m.sections.items() if k not in _ROW}
+        self.sizes = {k: n for k, (_, n, _) in m.sections.items() if k not in _ROW and k != 'parts'}
         self.indexes = {}
         self.tensors = dict(meta['tensors'])
         self.meta['tensors'] = self.tensors
@@ -191,7 +194,7 @@ class _Image:
         self.total = end
 
     def _experts(self):
-        rows = _index(self.m, 'experts.layout')
+        rows = [r for r in _index(self.m, 'experts.layout') if r[0] != 'e']
         _need(len(rows) == self.layers, 'expert layer count')
         at, types = 0, set()
         for layer, record in enumerate(rows):
@@ -426,7 +429,7 @@ def prepare(path: Path, cache: Path) -> Path:
         except FileExistsError:
             if not image.cached(cache):
                 raise
-        except PermissionError:
+        except OSError:
             if target.exists():
                 if not image.cached(cache):
                     raise

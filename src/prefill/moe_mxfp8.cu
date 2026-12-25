@@ -486,7 +486,10 @@ void run(const Product& p, void* stream) {
     }
     static std::atomic<bool> raised[64];
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        basalt::log::error("basalt", "prefill mxfp8: invalid CUDA device %d", dev);
+        std::exit(1);
+    }
     if (!raised[dev].load(std::memory_order_acquire)) {
         auto opt = [](auto fn) {
             if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess) {

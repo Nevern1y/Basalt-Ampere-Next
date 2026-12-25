@@ -377,7 +377,7 @@ def debug_trace_words(debug: bool, known, margs: list[str]) -> list[str]:
     return [] if any(w == "--trace-ring" or w.startswith("--trace-ring=") for w in margs) else ["--trace-ring"]
 
 
-def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
+def build_model(a, cfg: dict, logs, multi: bool, known, stop: threading.Event | None = None) -> Service:
     """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
     turn too."""
     from serve.engine import modelfile
@@ -444,7 +444,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)
             threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
-                             kwargs={"on_line": echo_engine_line,
+                             kwargs={"on_line": echo_engine_line, "stop": stop,
                                      "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
         else:
             ProcessEngine.stderr_sink = lambda line: logs.add("eng", line)
@@ -720,7 +720,7 @@ def main() -> int:
             cfgs[i]["shared_items"], cfgs[i]["name_width"] = shared_items, width
             try:
                 configs = replica_configs(cfgs[i])
-                replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known) for cfg in configs]
+                replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known, stop=stopped) for cfg in configs]
                 s = replicas[0]
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})
@@ -820,7 +820,7 @@ def main() -> int:
         if not rc:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
         services = list(router.services)
-        closers = [router.stop, httpd.shutdown]
+        closers = [httpd.shutdown, httpd.server_close, router.stop]
         for s in router.engines:
             closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
         for close in filter(None, closers):

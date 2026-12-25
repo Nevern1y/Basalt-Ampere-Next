@@ -50,6 +50,7 @@ struct PooledAlloc {
     T* allocate(size_t n) {
         const size_t bytes = n * sizeof(T);
         if (bytes >= kMinBytes) {
+            if (bytes > (std::numeric_limits<size_t>::max)() - (kAlign - 1)) throw std::bad_alloc();
             Pool& p = pool();
             std::lock_guard<std::mutex> lk(p.mu);
             size_t at = p.blocks.size();   // a locked block of this size first, else any
@@ -58,30 +59,34 @@ struct PooledAlloc {
                 if (locked_at(p, p.blocks[i].ptr)) { at = i; break; }
                 if (at == p.blocks.size()) at = i;
             }
-            if (pinned_only_ && (at == p.blocks.size() || !locked_at(p, p.blocks[at].ptr))) throw std::bad_alloc();
-            if (at == p.blocks.size()) {   // else the smallest reserved piece that holds it, a locked one first
+            if (at == p.blocks.size() || (pinned_only_ && !locked_at(p, p.blocks[at].ptr))) {
+                // Else the smallest reserved piece that holds it, a locked one first.
+                size_t split_at = p.blocks.size();
                 for (size_t i = 0; i < p.blocks.size(); ++i) {
                     const Block& c = p.blocks[i];
                     if (c.bytes < bytes || !in(p.reserved, c.ptr)) continue;
-                    if (at == p.blocks.size()) { at = i; continue; }
-                    const Block& o = p.blocks[at];
-                    const bool cl = locked_at(p, c.ptr), ol = locked_at(p, o.ptr);
-                    if (cl != ol ? cl : c.bytes < o.bytes) at = i;
+                    const bool cl = locked_at(p, c.ptr);
+                    if (pinned_only_ && !cl) continue;
+                    if (split_at == p.blocks.size()) { split_at = i; continue; }
+                    const Block& o = p.blocks[split_at];
+                    const bool ol = locked_at(p, o.ptr);
+                    if (cl != ol ? cl : c.bytes < o.bytes) split_at = i;
                 }
-                if (at < p.blocks.size()) {
-                    Block& c = p.blocks[at];
+                if (split_at < p.blocks.size()) {
+                    Block& c = p.blocks[split_at];
                     T* r = static_cast<T*>(c.ptr);
                     const size_t take = (bytes + kAlign - 1) / kAlign * kAlign;
-                    if (c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
+                    if (take <= c.bytes && c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
                         c.ptr = static_cast<uint8_t*>(c.ptr) + take;
                         c.bytes -= take;
                         p.out[r] = take;
                     } else {
                         if (c.bytes != bytes) p.out[r] = c.bytes;
-                        p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) at);
+                        p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) split_at);
                     }
                     return r;
                 }
+                if (pinned_only_) throw std::bad_alloc();
             }
             if (at < p.blocks.size()) {
                 T* r = static_cast<T*>(p.blocks[at].ptr);

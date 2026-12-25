@@ -25,7 +25,7 @@ from serve.models import admission
 
 def _path(args):
     return os.pathsep.join((str(ROOT / 'deps/nvidia/cuda_runtime/bin/x64'), str(args.engine_bin.parent),
-                            str(ROOT / 'bin'), os.environ['PATH']))
+                            str(ROOT / 'bin'), os.environ.get('PATH', '')))
 
 
 def _probe(path, args, extra, env):
@@ -370,6 +370,7 @@ def environment(path, args, plan) -> dict[str, str]:
     facts = ['basalt-v2', plan['artifact_id'], plan['version'], plan['architecture'], plan['dialect'],
              plan['gpu_mode'], args.gpu_share, plan['flags'], plan['vision'], plan['profile_digest'],
              args.scenario, args.vram_tier, args.min_free_ram_gib, args.min_free_vram_mib,
+             getattr(args, 'resident_budget_gib', None), getattr(args, 'ram_reserve_mib', None),
              [(d['uuid'], d['pci'], d['compute_cap'], d['total_mib']) for d in cards],
              stamp.st_size, stamp.st_mtime_ns, psutil.virtual_memory().total,
              psutil.cpu_count(False), psutil.cpu_count(), os.environ.get('PROCESSOR_IDENTIFIER')]

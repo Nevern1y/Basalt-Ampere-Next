@@ -884,7 +884,7 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         uint32_t w[2] = {0, 0};
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            unsigned short c;
+            unsigned short c = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
             c = (unsigned short) (e2m1_rn(v[2 * j] * inv) | (e2m1_rn(v[2 * j + 1] * inv) << 4));
 #endif

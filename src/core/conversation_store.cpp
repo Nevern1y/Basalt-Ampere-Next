@@ -454,7 +454,8 @@ struct Part {
 // Reads the parts with a few threads (each its own aligned buffer of kPiece bytes from `bufs`, allocated on first
 // use and kept); false at the first failed read or block hash, with the file it was in.
 bool read_parts(const std::vector<Source>& files, const std::vector<Part>& parts, uint64_t& bytes_read,
-                std::string& error, size_t& bad_file, std::vector<std::unique_ptr<Aligned>>& bufs) {
+                std::string& error, size_t& bad_file, std::mutex& bufs_mu,
+                std::vector<std::unique_ptr<Aligned>>& bufs) {
     struct Piece { const Part* part; uint64_t from, to; };   // [from, to): whole blocks of one section
     std::vector<Piece> pieces;
     for (const Part& p : parts) {
@@ -467,7 +468,27 @@ bool read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
     std::atomic<uint64_t> got{0};
     std::mutex emu;
     const int n_threads = (int) std::min<size_t>(kReaders, std::max<size_t>(1, pieces.size()));
-    while ((int) bufs.size() < n_threads) bufs.push_back(std::make_unique<Aligned>(kPiece));
+    std::vector<std::unique_ptr<Aligned>> checked_out((size_t) n_threads);
+    {
+        std::lock_guard<std::mutex> lk(bufs_mu);
+        for (int t = 0; t < n_threads; ++t) {
+            if (!bufs.empty()) {
+                checked_out[(size_t) t] = std::move(bufs.back());
+                bufs.pop_back();
+            } else {
+                checked_out[(size_t) t] = std::make_unique<Aligned>(kPiece);
+            }
+        }
+    }
+    struct ReturnBufs {
+        std::mutex& mu;
+        std::vector<std::unique_ptr<Aligned>>& dst;
+        std::vector<std::unique_ptr<Aligned>>& src;
+        ~ReturnBufs() {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto& b : src) if (b) dst.push_back(std::move(b));
+        }
+    } return_bufs{bufs_mu, bufs, checked_out};
     auto fail = [&](const char* why, size_t file) {
         failed = true;
         std::lock_guard<std::mutex> lk(emu);
@@ -475,7 +496,7 @@ bool read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
         bad_file = file;
     };
     auto work = [&](int t) {
-        Aligned& buf = *bufs[(size_t) t];
+        Aligned& buf = *checked_out[(size_t) t];
         if (!buf.p) { fail("no read buffer", SIZE_MAX); return; }
         for (;;) {
             const size_t i = next.fetch_add(1);
@@ -499,9 +520,17 @@ bool read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
         }
     };
     std::vector<std::thread> pool;
-    for (int t = 1; t < n_threads; ++t) pool.emplace_back(work, t);
-    work(0);
-    for (auto& t : pool) t.join();
+    struct JoinAll {
+        std::vector<std::thread>& ts;
+        ~JoinAll() { for (auto& t : ts) if (t.joinable()) t.join(); }
+    } join_all{pool};
+    try {
+        for (int t = 1; t < n_threads; ++t) pool.emplace_back(work, t);
+    } catch (const std::exception& e) {
+        fail((std::string("thread spawn failed: ") + e.what()).c_str(), SIZE_MAX);
+    }
+    if (!failed) work(0);
+    for (auto& t : pool) if (t.joinable()) t.join();
     bytes_read += got;
     return !failed;
 }
@@ -615,7 +644,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                                     std::memcpy(reinterpret_cast<uint8_t*>(e->blocks.data()) + at, p, n); }};
                     uint64_t read = 0;
                     size_t bad = 0;
-                    ok = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, read_bufs_);
+                    ok = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, read_bufs_mu_, read_bufs_);
                 }
                 ok = ok && key_of(e->ids, e->imgs, e->head.cvec != 0) == e->head.key;
                 for (int64_t c : e->checks) ok = ok && c > 0 && c <= e->head.n_ids;
@@ -1130,7 +1159,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     size_t bad = SIZE_MAX;
     std::vector<Source> sources;
     for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
-    if (!read_parts(sources, parts, read, error, bad, read_bufs_)) return fail(error, bad);
+    if (!read_parts(sources, parts, read, error, bad, read_bufs_mu_, read_bufs_)) return fail(error, bad);
     auto source_of = [&](int j) {
         return j >= 0 && (size_t) j < kinds.size() ? (ConversationCheckpoint::Source) kinds[(size_t) j]
                                                       : ConversationCheckpoint::kTurnEnd;

@@ -1896,7 +1896,8 @@ class OutputParser(CodeTracker):
                 try:
                     call = parse_tool_call(body, self.schemas.get(name))
                 except ValueError:
-                    out.append(Event("content", CALL_START + body + CALL_END))
+                    if not self.stream_tools or self.scall is None:
+                        out.append(Event("content", CALL_START + body + CALL_END))
                     self._reset_scan()
                     self.state, self.lead = "content", True
                     continue

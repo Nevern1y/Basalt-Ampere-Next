@@ -33,7 +33,7 @@ ENTRY = struct.Struct("<64sQQ32sII8s")         # 128 bytes (v2 leaves trailing 1
 MAX_SECTIONS = (HEADER_BYTES - HEADER.size) // ENTRY.size
 COPY_CHUNK = 64 << 20
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_PART1_RE = re.compile(r"^(.*-)(0*1)(\.basalt)$", re.IGNORECASE)
+_PART1_RE = re.compile(r"^(.*-)(0+1)(\.basalt)$", re.IGNORECASE)
 
 
 def _align(n: int) -> int:
@@ -334,6 +334,7 @@ class MultiPartModelWriter:
         return n
 
     def add_parts(self, name: str, parts, align: int = TENSOR_ALIGN) -> list[int]:
+        parts = list(parts)
         est = 0
         for part in parts:
             est = (est + align - 1) // align * align
@@ -656,9 +657,9 @@ class ModelFile:
                 if not os.path.isfile(sib):
                     raise ValueError(f"{sib}: missing")
                 s_actual, s_head = _read_header(sib)
-                s_magic, s_ver, s_n, s_fbytes, s_pidx, s_pcnt, s_pid, *_ = HEADER.unpack_from(s_head, 0)
+                s_magic, s_ver, s_n, s_fbytes, s_pidx, s_pcnt, s_pid, s_flags, s_res = HEADER.unpack_from(s_head, 0)
                 if (s_magic != MAGIC or s_ver != VERSION_V3 or s_pidx != p
-                        or s_pcnt != part_count or s_pid != pack_id):
+                        or s_pcnt != part_count or s_pid != pack_id or s_flags != 0 or any(s_res)):
                     raise ValueError(f"{sib}: not this pack")
                 if s_fbytes < HEADER_BYTES or s_actual < s_fbytes:
                     raise ValueError(f"{sib}: truncated")
@@ -693,7 +694,7 @@ class ModelFile:
                 if self.is_manifest:
                     if not any(to == off and ts == size and td == digest for _, to, ts, td in table):
                         raise ValueError(f"{path}: external section {key} does not match any section in {self.part_paths[sec_part - 1]}")
-                elif table:
+                else:
                     if not any(tn == key and to == off and ts == size and td == digest for tn, to, ts, td in table):
                         raise ValueError(f"{path}: section {key} disagrees with part {sec_part}")
             if key == "meta" and (not size or size > 64 << 20):

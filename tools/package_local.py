@@ -52,7 +52,7 @@ def _check_inventory(caps, metadata):
         model, shape = shapes[entry['id']]
         if not model['registered']:
             continue
-        if (entry['maxGpus'] > max(1, *model['max_cards'].values())
+        if (entry['maxGpus'] > max(model['max_cards'].values(), default=1)
                 or ('image' in entry['input'] and not model['vision'])
                 or (entry['type'] == 'moe') != (shape['experts'] != 0)):
             raise ValueError(f"Published capabilities exceed the adapter for {entry['id']}")
@@ -86,7 +86,9 @@ def stage(args, dest, version):
         shutil.copy2(binaries / (name + EXT), dest / 'bin' / (name + EXT))
     toolkit = Path(cfg['CMAKE_CUDA_COMPILER']).resolve().parents[1]
     if WINDOWS:
-        for lib in ('cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll'):
+        cuda_ver = compiler(build, 'CUDA').split()[1]
+        cuda_major = cuda_ver.split('.')[0]
+        for lib in (f'cudart64_{cuda_major}.dll', f'cublas64_{cuda_major}.dll', f'cublasLt64_{cuda_major}.dll'):
             source = next(d / lib for d in (toolkit / 'bin/x64', toolkit / 'bin') if (d / lib).is_file())
             shutil.copyfile(source, dest / 'bin' / lib)
         shutil.copyfile(toolkit / 'EULA.txt', dest / 'CUDA-EULA.txt')
@@ -113,7 +115,7 @@ def stage(args, dest, version):
         if f.parent.name.endswith('.dist-info'):
             # pip generates per-install script paths above the target directory. These scripts are not shipped.
             lines = f.read_text(encoding='utf-8').splitlines()
-            f.write_text(''.join(row + '\n' for row in lines if not row.startswith('../')), encoding='utf-8')
+            f.write_text(''.join(row + '\n' for row in lines if not row.startswith('../')), encoding='utf-8', newline='\n')
     packages = {p.name: p.version for p in distributions(path=[str(deps)])}
     manifest = dict(version=version, platform=platform.system(), machine=platform.machine(), python=platform.python_version(),
                     cuda=compiler(build, 'CUDA'), cxx=compiler(build, 'CXX'), targets=caps['build_archs'], models=ids,
@@ -121,8 +123,11 @@ def stage(args, dest, version):
                     licenses=['LICENSE', 'THIRD_PARTY_LICENSES', 'serve/web/fonts/OFL.txt', 'deps/*.dist-info/licenses/'] +
                              (['CUDA-EULA.txt'] if WINDOWS else []))
     (dest / 'manifest.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-    files = sorted(f for f in dest.rglob('*') if f.is_file())
-    if any(f.is_symlink() or f.suffix.lower() in {'.basalt', '.gguf', '.safetensors', '.fitq', '.pyc', '.log', '.pem', '.key'}
+    all_entries = sorted(dest.rglob('*'))
+    if any(f.is_symlink() for f in all_entries):
+        raise ValueError('Unexpected symlink in release payload')
+    files = [f for f in all_entries if f.is_file()]
+    if any(f.suffix.lower() in {'.basalt', '.gguf', '.safetensors', '.fitq', '.pyc', '.log', '.pem', '.key'}
            or f.name in ('direct_url.json', '.env') for f in files):
         raise ValueError('Unexpected release payload')
     (dest / 'MANIFEST.sha256').write_text(''.join(f'{sha(f)}  {f.relative_to(dest).as_posix()}\n' for f in files),

@@ -34,7 +34,9 @@ def collect_logs(root, cwd, started, include_root_state):
     for base in (cwd, root / 'state' if include_root_state else None):
         if base is None or not base.is_dir():
             continue
-        for path in base.rglob('*.log'):
+        for path in sorted(base.rglob('*.log')):
+            if 'plan-state' in path.parts:
+                continue
             try:
                 if path.stat().st_mtime >= started - 2:
                     paths.append(path)
@@ -304,7 +306,7 @@ def _fixed_server(root, arm, opts, port, env):
             '--expert-cache', str(opts.expert_cache), '--resident-budget-gib', str(opts.resident_budget_gib)]
     if plan['profile']:
         name = plan['profile'] + '.prof'
-        profile = next((d / name for d in (root / 'data/profiles', root / 'configs') if (d / name).is_file()), None)
+        profile = next((d / name for d in (root / 'configs', root / 'data/profiles') if (d / name).is_file()), None)
         if not profile or hashlib.sha256(profile.read_bytes()).hexdigest() != plan['profile_digest']:
             raise RuntimeError('Both distributions must contain the same ranking profile')
         argv += ['--expert-profile', str(profile)]
@@ -377,22 +379,40 @@ def leg(root, arm, opts, run_index, work_root):
             stop.set()
             monitor.join()
             if p.poll() is None:
-                child_pids = [c.pid for c in psutil.Process(p.pid).children(recursive=True)]
+                try:
+                    child_pids = [c.pid for c in psutil.Process(p.pid).children(recursive=True)]
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    child_pids = []
                 if os.name == 'nt':
                     p.send_signal(signal.CTRL_BREAK_EVENT)
                 else:
                     p.terminate()
-            exit_code = p.wait(timeout=60)
+            try:
+                exit_code = p.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                exit_code = p.wait(timeout=20)
         leftover = []
         for pid in child_pids:
             try:
                 proc = psutil.Process(pid)
                 if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
                     leftover.append(pid)
-            except psutil.NoSuchProcess:
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
         if leftover:
-            psutil.wait_procs([psutil.Process(pid) for pid in leftover if psutil.pid_exists(pid)], timeout=10)
+            procs = []
+            for pid in leftover:
+                try:
+                    procs.append(psutil.Process(pid))
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+            _, alive = psutil.wait_procs(procs, timeout=10)
+            for proc in alive:
+                try:
+                    proc.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
         vram_after = gpu_used(opts.gpu)
         for _ in range(10):
             if vram_before is None or vram_after is None or vram_after <= vram_before + 256:
@@ -428,7 +448,8 @@ def leg(root, arm, opts, run_index, work_root):
                 prefill_ms=sum(r['prefill_ms'] for r in rows), decode_ms=sum(r['decode_ms'] for r in rows),
                 accepted=sum(r['accepted'] for r in rows), fresh=sum(r['fresh'] for r in rows),
                 reused=sum(r['reused'] for r in rows),
-                tok_s=1000 * sum(r['accepted'] for r in rows) / sum(r['decode_ms'] for r in rows),
+                tok_s=(1000 * sum(r['accepted'] for r in rows) / sum(r['decode_ms'] for r in rows)
+                       if sum(r['decode_ms'] for r in rows) > 0 else 0.0),
                 unloaded=not unload['loaded'], exit_code=exit_code, leftover_pids=leftover, rows=rows)
 
 
@@ -480,7 +501,7 @@ def summarize(legs, opts):
                 cache_reuse_match=cache_reuse and cache_match, process_clean=clean,
                 engines={arm: sorted({x['engine'] for x in rows}) for arm, rows in arms.items()}, metrics=summary,
                 ratio_new_over_old=ratios,
-                ok=not diffs and quality and stable and cache_reuse and cache_match and clean)
+                ok=not diffs and quality and stable and repeat and cache_reuse and cache_match and clean)
 
 
 def main():
@@ -540,15 +561,18 @@ def main():
     summary = summarize(legs, opts)
     summary['artifact_id'] = artifact_id(m)
     if opts.fixed_plan:
+        warnings = []
         if any('gpu_cache_slots' not in leg['placement'] or 'spec' not in leg['server_settings'] for leg in legs):
             raise RuntimeError('Missing server settings or placement; cannot compare fixed runs')
         if any(leg['placement'].get('cache_resizes') for leg in legs):
             summary['ok'] = False
-            summary['warning'] = 'Expert cache resized after placement; request fewer slots to keep the desktop reserve.'
+            warnings.append('Expert cache resized after placement; request fewer slots to keep the desktop reserve.')
         baseline = [leg['vram_before_mib'] for leg in legs]
         if None in baseline or max(baseline) - min(baseline) > 256:
             summary['ok'] = False
-            summary['warning'] = 'Background GPU usage unavailable or varied by more than 256 MiB; repeat on an idle device.'
+            warnings.append('Background GPU usage unavailable or varied by more than 256 MiB; repeat on an idle device.')
+        if warnings:
+            summary['warning'] = ' '.join(warnings)
     print(json.dumps(summary), flush=True)
     if not summary['ok']:
         sys.exit(1)

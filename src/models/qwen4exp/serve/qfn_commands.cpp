@@ -141,6 +141,7 @@ QfnEngine::~QfnEngine() {
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
         if (pair_snap != nullptr) { cudaFree(pair_snap); pair_snap = nullptr; }
+        if (vis_tmp_ != nullptr) { cudaFree(vis_tmp_); vis_tmp_ = nullptr; }
     }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
@@ -172,6 +173,7 @@ QfnEngine::~QfnEngine() {
 }
 
 void QfnEngine::at_exit() {
+    vis_detach();
     ba_join();
     apply_pending(true);
     (void) xq_drain();

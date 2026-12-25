@@ -731,7 +731,7 @@ bool FileExpertSource::plan_cache_complement(
                 if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
                 const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
                 if (offsets[i] == kNoComplement || ranked[i] != kNoComplement) continue;   // on a GPU, or twice
-                const uint64_t b = layer_strides[(size_t) pr.first];
+                const uint64_t b = plan_expert_bytes != nullptr ? (*plan_expert_bytes)[i] : layer_strides[(size_t) pr.first];
                 if (b > pack_bytes - at) continue;
                 ranked[i] = at;
                 at += b;
@@ -884,8 +884,8 @@ bool FileExpertSource::plan_cache_complement(
             if (offsets[index] == kNoComplement) continue;
             LoadItem it;
             it.file = load_file;
-            it.off = file_off_ + layer_offsets_[(size_t) layer] + (uint64_t) expert * layer_blob_bytes_[(size_t) layer];
-            it.bytes = layer_blob_bytes_[(size_t) layer];
+            it.off = file_off_ + blob_off_at(layer, expert);
+            it.bytes = blob_bytes_at(layer, expert);
             it.host = (uint8_t*) host + offsets[index];
             it.count = on_gpu[index] ? 0 : it.bytes;
             read_bytes += it.bytes;
@@ -1053,7 +1053,7 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
     uint64_t total = 0;
     for (const auto& [l, e] : experts) {
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) { err = "an expert outside the model"; return false; }
-        total += layer_blob_bytes_[(size_t) l];
+        total += blob_bytes_at(l, e);
     }
     if (total == 0) return true;
     // the RAM left over keeps the homes reserve free above the reserve (what the guard stops a request at)
@@ -1345,7 +1345,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err) {
 }
 
 uint8_t* FileExpertSource::spare_take(int64_t layer, uint64_t& off) {
-    if (!complement_ready_ || layer < 0 || layer >= n_layers_) return nullptr;
+    if (!complement_ready_ || !expert_bytes_.empty() || layer < 0 || layer >= n_layers_) return nullptr;
     const uint64_t need = layer_blob_bytes_[(size_t) layer];
     size_t pick = spare_free_.size();
     for (size_t i = spare_free_.size(); i-- > 0;)   // a place outside the homes first: those regions can then be freed
@@ -1364,7 +1364,7 @@ bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {
     if (!complement_ready_ || layer < 0 || out < 0 || layer >= n_layers_ || out >= n_expert_) return false;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (i >= complement_offsets_.size() || complement_offsets_[i] != kNoComplement ||
-        host_at(off, layer_blob_bytes_[(size_t) layer]) == nullptr) return false;
+        host_at(off, blob_bytes_at(layer, out)) == nullptr) return false;
     complement_offsets_[i] = off;
     ++exchanges_;
     ++places_gen_;
@@ -1382,8 +1382,8 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
 }
 
 bool FileExpertSource::equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const {
-    if (bytes == nullptr || layer < 0 || layer >= n_layers_) return false;
-    std::vector<uint8_t> f((size_t) layer_blob_bytes_[(size_t) layer]);
+    if (bytes == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    std::vector<uint8_t> f((size_t) blob_bytes_at(layer, expert));
     return copy_from_files(layer, expert, f.data()) && std::memcmp(f.data(), bytes, f.size()) == 0;
 }
 
@@ -1398,6 +1398,8 @@ uint8_t* FileExpertSource::exchange_buffer(int64_t q) const {
 
 bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
     if (!has_resident(layer, in) || has_resident(layer, out) || exchange_buffer(q) == nullptr) return false;
+    const uint64_t in_bytes = blob_bytes_at(layer, in);
+    if (in_bytes != blob_bytes_at(layer, out)) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (override_.empty()) override_.assign((size_t) blobs_, nullptr);
@@ -1405,7 +1407,7 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
     for (const Exchange& x : staged_)
         if (x.in == i_in || x.q == q) return false;
     override_[i_out] = exchange_buffer(q);
-    staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) layer]});
+    staged_.push_back({i_in, i_out, q, in_bytes});
     return true;
 }
 
@@ -1532,10 +1534,15 @@ void FileExpertSource::repin_join() {
 // Each range registered by itself: the whole arena (as loaded), or the ranges of an earlier WAKE.
 void FileExpertSource::unregister_complement() {
     if (complement_allocation_.allocation_pinned()) return;
-    if (unpinned_ || complement_arena_ == nullptr) return;
+    if (complement_arena_ == nullptr) return;
     if (pin_units_.size() >= 2 && pin_state_) {
         for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
-            if (pin_state_[i].load() == 1) (void) cudaHostUnregister((uint8_t*) complement_arena_ + pin_units_[i]);
+            if (pin_state_[i].load() == 1) {
+                (void) cudaHostUnregister((uint8_t*) complement_arena_ + pin_units_[i]);
+                pin_state_[i].store(0);
+            }
+    } else if (unpinned_) {
+        return;
     } else if (!complement_slice_at_.empty()) {
         for (uint64_t off : complement_slice_at_) (void) cudaHostUnregister((uint8_t*) complement_arena_ + off);
     } else {
@@ -1624,6 +1631,9 @@ bool FileExpertSource::repin_finish(std::string& err) {
     if (!pin_state_) { err = "the RAM copy was not registered again"; return false; }
     for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
         if (pin_state_[i].load() != 1) {
+            unregister_complement();
+            pin_state_.reset();
+            pin_units_.clear();
             err = "the driver refused to register the RAM copy again";
             return false;
         }
@@ -1637,7 +1647,7 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     const uint64_t off = complement_offsets_[index];
     if (off < complement_bytes_ && complement_device_ == nullptr) return nullptr;
     if (off >= homes_start()) {
-        const int r = detail::home_region_find(homes_, off, layer_blob_bytes_[(size_t) layer]);
+        const int r = detail::home_region_find(homes_, off, blob_bytes_at(layer, expert));
         return r >= 0 ? homes_[(size_t) r].device + (size_t) (off - homes_[(size_t) r].base) : nullptr;
     }
     if (off >= complement_bytes_) return top_device_ + (size_t) (off - complement_bytes_);
@@ -1756,8 +1766,12 @@ int FileExpertSource::poll_ram_promotions() {
         for (size_t k = 0; k < ssd_inflight_.size(); ++k) {
             const SsdPromote& p = ssd_inflight_[k];
             uint8_t* dst = const_cast<uint8_t*>(host_at(p.off, p.bytes));
-            if (dst == nullptr || complement_offsets_[p.out] != p.off || complement_offsets_[p.in] != kNoComplement)
+            const int64_t l = (int64_t) (p.in / (size_t) n_expert_);
+            const size_t cls = (size_t) ssd_layer_class_[(size_t) l];
+            if (dst == nullptr || complement_offsets_[p.out] != p.off || complement_offsets_[p.in] != kNoComplement) {
+                ssd_s3_.rollback_admit(cls, p.in, p.out, false);
                 continue;
+            }
             std::memcpy(dst, ssd_stage_ + k * (size_t) ssd_stage_stride_, (size_t) p.bytes);
             complement_offsets_[p.in] = p.off;
             complement_offsets_[p.out] = kNoComplement;
@@ -1766,6 +1780,10 @@ int FileExpertSource::poll_ram_promotions() {
             ++landed;
         }
     } else {
+        for (const SsdPromote& p : ssd_inflight_) {
+            const int64_t l = (int64_t) (p.in / (size_t) n_expert_);
+            ssd_s3_.rollback_admit((size_t) ssd_layer_class_[(size_t) l], p.in, p.out, false);
+        }
         basalt::log::warn("basalt", "FileExpertSource: async SSD promotion failed: %s", rerr.c_str());
     }
     ssd_inflight_.clear();

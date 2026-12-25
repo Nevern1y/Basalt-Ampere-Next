@@ -186,22 +186,43 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     const int nfull = std::min(count, MR - count);
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
         const cudaStream_t st = rt.ver.stream();
+        bool ok = true;
         for (int ci = 0; ci < count; ++ci) {
             QfnSession& s = *ss[ord[ci]];
             s.n_dr_ = 0;
             if (ci < nfull) {
-                if (!rt.dflash2.draft(s.b_, anchors != nullptr ? anchors[ord[ci]] : rt.win_out[s.r0_ + s.kept_ - 1], pos[ord[ci]], st, err)) return {Status::Error, err};
+                if (!rt.dflash2.draft(s.b_, anchors != nullptr ? anchors[ord[ci]] : rt.win_out[s.r0_ + s.kept_ - 1], pos[ord[ci]], st, err)) {
+                    ok = false;
+                    break;
+                }
                 s.n_dr_ = rt.dflash2.take(st, s.dr_, s.dp_, MR);
-                if (s.n_dr_ < 0) return {Status::Error, "dflash2: draft stream failed"};
+                if (s.n_dr_ < 0) {
+                    err = "dflash2: draft stream failed";
+                    ok = false;
+                    break;
+                }
                 s.since_draft_ = 0;
             } else {
                 ++s.since_draft_;
             }
         }
         rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-        if (!rt.commit_settle(err)) return {Status::Error, err};
+        std::string settle_err;
+        const bool settled = rt.commit_settle(settle_err);
+        if (!ok) return {Status::Error, err};
+        if (!settled) return {Status::Error, settle_err};
         return {};
     }
+    struct MtpCleanup {
+        QfnEngine& rt;
+        bool active = true;
+        ~MtpCleanup() {
+            if (!active) return;
+            rt.mtp.set_ple_session(rt.rsp);
+            std::string dummy;
+            (void) rt.commit_settle(dummy);
+        }
+    } mtp_cleanup{rt};
     const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
@@ -226,7 +247,12 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
         }
     }
     rt.mtp.set_ple_session(rt.rsp);
-    if (!rt.mtp.idle(err)) return {Status::Error, err};   // (the kept rows are copied)
+    mtp_cleanup.active = false;
+    if (!rt.mtp.idle(err)) {
+        std::string settle_err;
+        (void) rt.commit_settle(settle_err);
+        return {Status::Error, err};
+    }   // (the kept rows are copied)
     rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     if (!rt.commit_settle(err)) return {Status::Error, err};
     return {};
@@ -265,10 +291,14 @@ Result QfnSession::copy_logits(int row, float* out) {
 }
 
 Result QfnSession::resample_row(int row, const float* bias, int32_t& token) {
+    if (bias == nullptr) return {Status::Error, "qwen4exp: resample_row requires a bias vector"};
     if (solo_now()) {
+        if (row < 0 || row >= basalt::kernels::kVerifySegMaxT)
+            return {Status::Error, "qwen4exp: a draw outside the solo window"};
         std::string err;
         const std::vector<float> b(bias, bias + e_.n_vocab);
         if (!e_.ver.resample_row(row, e_.solo_pos_, b, token, err)) return {Status::Error, err};
+        e_.solo_out[row] = token;
         return {};
     }
     if (row < 0 || row >= rows_) return {Status::Error, "qwen4exp: a draw outside the slot's window"};

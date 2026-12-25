@@ -93,7 +93,7 @@ double probe_h2d_gbps(std::string* samples) {
 uint64_t card_free_bytes(int device) {
     const OnDevice on(device);
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+    if (basalt::core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess) {
         (void) cudaGetLastError();
         return 0;
     }

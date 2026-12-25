@@ -248,6 +248,7 @@ DeviceInfo device_info(int ordinal) {
     }
     DeviceInfo d;
     d.ordinal = ordinal;
+    const OnDevice on(ordinal);
     check(cudaSetDevice(ordinal), "cudaSetDevice");
 
     cudaDeviceProp p{};

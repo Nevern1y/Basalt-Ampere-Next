@@ -55,20 +55,34 @@ class Detokenizer:
     def __init__(self, tok):
         self.tok, self.ids, self.sent = tok, [], 0
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
+        self._held = False
 
     def pending(self) -> bool:
         """A character is split across the tokens so far: its first bytes are held."""
         if self.inc is not None:
             return bool(self.inc.getstate()[0])
-        return self.tok.decode(self.ids).endswith("\ufffd")
+        return self._held
 
     def push(self, t: int) -> str:
         if self.inc is not None:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)
         text = self.tok.decode(self.ids)
-        if text.endswith("�"):
+        if text.endswith("\ufffd") and self.tok.decode(self.ids[-1:]) == "\ufffd":
+            self._held = True
             return ""
+        self._held = False
+        delta, self.sent = text[self.sent:], len(text)
+        return delta
+
+    def flush(self) -> str:
+        """Flush any trailing incomplete multi-byte UTF-8 sequence as replacement characters."""
+        if self.inc is not None:
+            return self.inc.decode(b"", final=True)
+        if not self._held:
+            return ""
+        self._held = False
+        text = self.tok.decode(self.ids)
         delta, self.sent = text[self.sent:], len(text)
         return delta
 

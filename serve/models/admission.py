@@ -171,7 +171,7 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
         tier = 0
     host = (4096 + (0 if args.scenario == 'benchmark' else 384 if args.scenario == 'low-ram' else 512)) * MIB + embed
     if not dense_stack and not spill_to_ram:
-        host += min(4096 * MIB, experts)
+        host += min(1024 * MIB, experts)
     if vision:
         host += sizes.get('vision/mmproj', 0)
     draft = sum(v for k, v in sizes.items() if k.startswith(('mtp/', 'dspark', 'dfly'))) if spec >= 2 else 0
@@ -273,6 +273,10 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
         spec = 0
     if args.pool_workers is not None:
         flags += ['--pool-workers', str(args.pool_workers)]
+    if getattr(args, 'resident_budget_gib', None) is not None:
+        flags += ['--resident-budget-gib', f'{args.resident_budget_gib:g}']
+    if getattr(args, 'ram_reserve_mib', None) is not None:
+        flags += ['--ram-reserve-mib', str(args.ram_reserve_mib)]
     if args.reproducible:
         flags.append('--reproducible')
     for card, cost in zip(cards, costs):

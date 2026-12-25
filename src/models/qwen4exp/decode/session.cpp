@@ -516,7 +516,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                 if (!capture(/*post=*/false, &gr.preP[k - 1][l], "preP", /*half=*/0, /*stage_prefix=*/k))
                     return fail();
         }
-        ++gr.n;
+        gr.n = l + 1;
         if (qsa) ++qsa_index;
     }
     gr.captured = true;

@@ -1219,7 +1219,7 @@ public:
         cudaGetDevice(&was);
         cudaSetDevice(device);
         size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;
+        if (basalt::core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;
         cudaSetDevice(was);
         return free_b;
     }
@@ -2471,6 +2471,10 @@ private:
                     if (cudaMallocHost((void**) &cpu_rows_, (size_t) kCpuMaxRows * L * sizeof(float)) != cudaSuccess ||
                         cudaMallocHost((void**) &cpu_x_, (size_t) kCpuShortLimit * L * sizeof(float)) != cudaSuccess ||
                         !(cpu_act_ = (uint8_t*) platform::alloc_aligned((size_t) kCpuShortLimit * kernels::cpu::kNativeActBytes, 64))) {
+                        (void) cudaGetLastError();
+                        if (cpu_rows_) { cudaFreeHost(cpu_rows_); cpu_rows_ = nullptr; }
+                        if (cpu_x_) { cudaFreeHost(cpu_x_); cpu_x_ = nullptr; }
+                        if (cpu_act_) { platform::free_aligned(cpu_act_); cpu_act_ = nullptr; }
                         err = "ernie55: out of host memory for short-prompt CPU share";
                         return false;
                     }
@@ -3343,8 +3347,11 @@ private:
     bool stage_rows(const int32_t* tokens, int64_t pos0, int T, std::string& err) {
         const int H = g_.n_embd;
         if (!h_stage_pos_ && (!ck(cudaMallocHost(&h_stage_pos_, kMaxDecodeWindow * sizeof(int32_t)), "stage pos", err) ||
-                              !ck(cudaMallocHost(&h_stage_emb_, (size_t) kMaxDecodeWindow * H * sizeof(float)), "stage emb", err)))
+                              !ck(cudaMallocHost(&h_stage_emb_, (size_t) kMaxDecodeWindow * H * sizeof(float)), "stage emb", err))) {
+            if (h_stage_pos_) { cudaFreeHost(h_stage_pos_); h_stage_pos_ = nullptr; }
+            if (h_stage_emb_) { cudaFreeHost(h_stage_emb_); h_stage_emb_ = nullptr; }
             return false;
+        }
         for (int t = 0; t < T; ++t) {
             h_stage_pos_[t] = (int32_t) (pos0 + t);
             if (!m_.embedding_row(tokens[t], h_stage_emb_ + (size_t) t * H)) {

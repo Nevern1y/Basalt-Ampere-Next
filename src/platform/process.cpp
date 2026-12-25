@@ -378,10 +378,14 @@ void child_close(Child& c) {
 }
 
 namespace {
-Child g_stop_child;   // the child a stop signal ends: the run's engine, while it is running
+std::atomic<void*> g_stop_handle{nullptr};
+std::atomic<int64_t> g_stop_id{-1};
 
 void on_stop_signal(int) noexcept {
-    if (g_stop_child.id > 0 || g_stop_child.handle != nullptr) child_terminate(g_stop_child);
+    Child c;
+    c.handle = g_stop_handle.load(std::memory_order_acquire);
+    c.id = g_stop_id.load(std::memory_order_acquire);
+    if (c.id > 0 || c.handle != nullptr) child_terminate(c);
     // The child has been told; this process does not wait for it to finish writing.
 #if defined(_WIN32)
     _exit(130);
@@ -391,8 +395,14 @@ void on_stop_signal(int) noexcept {
 }
 }  // namespace
 
-void set_stop_child(const Child& c) { g_stop_child = c; }
-void clear_stop_child() { g_stop_child = Child{}; }
+void set_stop_child(const Child& c) {
+    g_stop_id.store(c.id, std::memory_order_release);
+    g_stop_handle.store(c.handle, std::memory_order_release);
+}
+void clear_stop_child() {
+    g_stop_handle.store(nullptr, std::memory_order_release);
+    g_stop_id.store(-1, std::memory_order_release);
+}
 
 void install_child_stop_signals() {
     (void) std::signal(SIGINT, on_stop_signal);

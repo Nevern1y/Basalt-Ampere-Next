@@ -52,7 +52,7 @@ def _environment(selection, home, temp):
     if selection.backend == 'basalt':
         env['PYTHONPATH'] = os.pathsep.join([str(ROOT), str(ROOT / 'deps'), str(ROOT / 'tools'),
                                              *filter(None, os.environ.get('PYTHONPATH', '').split(os.pathsep))])
-        env['PATH'] = os.pathsep.join([str(selection.args.engine_bin.parent), str(ROOT / 'bin'), env['PATH']])
+        env['PATH'] = os.pathsep.join([str(selection.args.engine_bin.parent), str(ROOT / 'bin'), env.get('PATH', '')])
         env.update(runner('basalt').environment(selection.path, selection.args, selection.facts))
     elif selection.backend == 'llama':
         env['CUDA_VISIBLE_DEVICES'] = ','.join(d['uuid'] for d in selection.facts['devices'])
@@ -239,14 +239,19 @@ class Manager:
             if load or selection.backend == 'basalt' and (selection.args.inspect or not selection.facts.get('conversion')):
                 self._start(load)
 
-    def unload(self, alias=None):
+    def unload(self, alias=None, *, if_idle_for=None):
         with self._change():
+            if if_idle_for is not None:
+                with self.lock:
+                    if self.state != 'ready' or time.monotonic() - self.last_used < if_idle_for:
+                        return False
             self._check(alias)
             self._stop()
             with self.lock:
                 self.state = 'registered'
                 self.error = None
                 self.generated = False
+            return True
 
     def _check(self, alias):
         if not self.selected or alias is not None and alias != self.selected.args.alias:
@@ -335,7 +340,10 @@ class Manager:
             with self.lock:
                 if self.state != 'ready' or self.active or self.changing or time.monotonic() - self.last_used < 300:
                     continue
-                self.unload()
+            try:
+                self.unload(if_idle_for=300)
+            except Problem:
+                continue
 
     def close(self):
         self.stopping.set()

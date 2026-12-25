@@ -556,7 +556,7 @@ bool ModelFile::open(const std::string& path, std::string& err) {
     }
 
     // ---- version 3: composite manifest sidecar or sibling multi-part pack
-    if (h.part_index < 1 || h.part_count < 1 || h.part_index > h.part_count) {
+    if (h.part_index < 1 || h.part_count < 1 || h.part_count > kMaxSections || h.part_index > h.part_count) {
         err = path + ": invalid v3 part_index/part_count (" + std::to_string(h.part_index) + "/" +
               std::to_string(h.part_count) + ")";
         return false;
@@ -619,8 +619,8 @@ bool ModelFile::open(const std::string& path, std::string& err) {
         }
         namespace fs = std::filesystem;
         std::error_code ec;
-        const fs::path base_dir = fs::weakly_canonical(path_from_utf8(path_).parent_path(), ec);
-        if (ec) { err = path + ": cannot resolve parent directory"; return false; }
+        const fs::path base_dir = fs::weakly_canonical(fs::absolute(path_from_utf8(path_), ec).parent_path(), ec);
+        if (ec || base_dir.empty()) { err = path + ": cannot resolve parent directory"; return false; }
         for (const Json& item : parr->items) {
             if (!item.is_object()) { err = path + ": invalid entry in 'parts' manifest"; return false; }
             const Json* jp = item.get("part");
@@ -718,6 +718,10 @@ bool ModelFile::open(const std::string& path, std::string& err) {
             }
             if (sh.file_bytes < kHeaderBytes || s_actual < sh.file_bytes) {
                 err = sib + ": truncated";
+                return false;
+            }
+            if (sh.flags != 0 || !all_zero(sh.reserved, sizeof sh.reserved)) {
+                err = sib + ": unsupported v3 sibling flags or non-zero reserved bytes";
                 return false;
             }
             if (sh.n_sections > kMaxSections) {

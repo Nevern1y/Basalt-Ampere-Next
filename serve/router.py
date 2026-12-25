@@ -318,11 +318,20 @@ class Router:
         """Shutdown: the waiting requests get an error and no swap starts."""
         with self.cv:
             self.stopping = True
+            stop_ev = getattr(self, "_stop_ev", None)
             current = self.current
             for turn in self.queue:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
             self.queue.clear()
             self.cv.notify_all()
+        if stop_ev is not None:
+            stop_ev.set()
+        guard_t = getattr(self, "_guard_thread", None)
+        if guard_t is not None and guard_t is not threading.current_thread():
+            guard_t.join(timeout=5)
+        worker_t = getattr(self, "worker", None)
+        if worker_t is not None and worker_t is not threading.current_thread():
+            worker_t.join(timeout=5)
         for svc in self.engines:
             svc.stop()
         with self.cv:
@@ -617,8 +626,6 @@ class Router:
                     replica.swap_out()
                 except Exception as cleanup:
                     print(f"[server] warning: ending {new.model} replica failed ({cleanup})", flush=True)
-                    with self.cv:
-                        self.current = new
             return e
         finally:
             for replica in replicas:
@@ -697,8 +704,12 @@ class Router:
 
     def start_guard(self) -> None:
         """Keep the machine's RAM above the floor while models are parked."""
+        stop_ev = getattr(self, "_stop_ev", None)
+        if stop_ev is None:
+            stop_ev = threading.Event()
+            self._stop_ev = stop_ev
         def loop():
-            while not self.stopping:
-                time.sleep(GUARD_BEAT_S)
+            while not self.stopping and not stop_ev.wait(GUARD_BEAT_S):
                 self.guard_once()
-        threading.Thread(target=loop, daemon=True, name="park-guard").start()
+        self._guard_thread = threading.Thread(target=loop, daemon=True, name="park-guard")
+        self._guard_thread.start()

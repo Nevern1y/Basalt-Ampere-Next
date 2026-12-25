@@ -171,8 +171,12 @@ class Tokenizer:
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
+        token_types = list(md.get("tokenizer.ggml.token_type") or []) or None
+        if token_types is not None and len(token_types) != len(md["tokenizer.ggml.tokens"]):
+            raise ValueError("tokenizer.ggml.token_type length (%d) does not match tokens (%d)"
+                             % (len(token_types), len(md["tokenizer.ggml.tokens"])))
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
-                   list(md.get("tokenizer.ggml.token_type") or []) or None,
+                   token_types,
                    md.get("tokenizer.ggml.pre", "qwen35"), special)
 
     # -------------------------------------------------------------- the algorithm
@@ -312,7 +316,7 @@ class Tokenizer:
             if n_spans:
                 while j < n_spans and spans[j][1] <= start:
                     j += 1
-                if j < n_spans and spans[j][0] <= start:
+                if j < n_spans and spans[j][0] < m.end():
                     continue
             if start > pos:
                 out.extend(self._encode_plain(text[pos:start]))

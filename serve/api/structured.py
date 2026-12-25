@@ -26,15 +26,17 @@ def check_format(response_format) -> bool:
     if spec["schema"].get("type") != "object":
         raise ValueError("response_format schema must have type object at its root")
 
-    def check_refs(node):
+    def check_refs(node, depth=0):
+        if depth > 32:
+            raise ValueError("response_format schema nesting exceeds maximum depth (32)")
         if isinstance(node, dict):
             for key, value in node.items():
-                if key in ("$ref", "$dynamicRef") and isinstance(value, str) and not value.startswith("#"):
+                if key in ("$ref", "$dynamicRef", "$recursiveRef") and isinstance(value, str) and not value.startswith("#"):
                     raise ValueError("response_format supports only local schema references (#...)")
-                check_refs(value)
+                check_refs(value, depth + 1)
         elif isinstance(node, list):
             for value in node:
-                check_refs(value)
+                check_refs(value, depth + 1)
     check_refs(spec["schema"])
     return True
 

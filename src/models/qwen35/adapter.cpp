@@ -127,7 +127,7 @@ model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const d
     for (size_t i = 0; i < devices.size(); ++i) {
         size_t free_b = 0, total = 0;
         const core::OnDevice on(devices[i]);
-        basalt::core::gpu_mem_info(&free_b, &total);
+        basalt::core::gpu_spendable_mem_info(&free_b, &total);
         const uint64_t keep = i == 0 ? reserve : kMargin;
         s.room.push_back(free_b > keep ? free_b - keep : 0);
     }
@@ -362,7 +362,7 @@ private:
             d.present = true;
         }
         size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
         basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB of embedding in page-locked RAM; "
                           "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) tensor_payload_bytes(*te) / 1073741824.0,
                           (double) free_b / 1073741824.0);
@@ -874,7 +874,9 @@ public:
     }
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
-    program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
+    program::GpuModes gpu_modes() const override {
+        return moe_ ? program::GpuModes{0, 0, 0} : program::GpuModes{2, 8, 0};
+    }
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         (void) code;

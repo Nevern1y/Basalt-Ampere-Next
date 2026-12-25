@@ -690,7 +690,7 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
     if (cudaHostAlloc((void**) &L.hand_mem, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
         cudaHostGetDevicePointer(&dptr, L.hand_mem, 0) != cudaSuccess) {
         (void) cudaGetLastError();
-        L.hand_mem = nullptr;
+        if (L.hand_mem) { cudaFreeHost(L.hand_mem); L.hand_mem = nullptr; }
         return fail("out of page-locked memory for its hand-off");
     }
     std::memset(L.hand_mem, 0, bytes);
@@ -710,6 +710,7 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
 }
 
 bool attach_split_chain(Model& m, const int* devs, const int* bounds, const Weights* ws, int n_cards, std::string& err) {
+    const core::OnDevice restore(devs[0]);
     Model* cur = &m;
     int parent = devs[0];
     for (int c = 1; c < n_cards; ++c) {
@@ -722,7 +723,6 @@ bool attach_split_chain(Model& m, const int* devs, const int* bounds, const Weig
         cur = cur->split_model;
         parent = devs[c];
     }
-    cudaSetDevice(devs[0]);
     return true;
 }
 

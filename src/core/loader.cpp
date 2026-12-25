@@ -743,9 +743,17 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         std::atomic<size_t> next{0};
         const int n = (int) std::min<size_t>((size_t) n_workers, tasks.size());
         std::vector<std::thread> pool;
-        for (int i = 1; i < n; ++i) pool.emplace_back(work, i, std::cref(tasks), std::ref(next));
-        work(0, tasks, next);
-        for (auto& t : pool) t.join();
+        struct JoinAll {
+            std::vector<std::thread>& ts;
+            ~JoinAll() { for (auto& t : ts) if (t.joinable()) t.join(); }
+        } join_all{pool};
+        try {
+            for (int i = 1; i < n; ++i) pool.emplace_back(work, i, std::cref(tasks), std::ref(next));
+        } catch (const std::exception& e) {
+            fail(std::string("worker thread spawn failed: ") + e.what());
+        }
+        if (!failed.load()) work(0, tasks, next);
+        for (auto& t : pool) if (t.joinable()) t.join();
     }
     if (any_dev) (void) cudaSetDevice(prev_device);
     if (failed.load()) {

@@ -131,7 +131,6 @@ std::string model_json(const program::ModelShape& shape, const program::ModelSha
     const auto* adapter = model::find_adapter(id);
     const auto* p = policy(id);
     auto m = adapter ? adapter->gpu_modes() : program::GpuModes{};
-    if (id == "qwen35moe") m = {};   // its routed layers cannot be split or staged on a peer
     std::string modes = adapter ? "one" : "";
     if (m.peer) modes += " peer";
     if (m.split) modes += " split";

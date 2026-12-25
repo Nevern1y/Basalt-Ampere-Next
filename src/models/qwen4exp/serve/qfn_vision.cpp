@@ -166,34 +166,67 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
 
 // ---- the encoder
 
-// The encoder works in the last slots of the expert cache, as a prompt read's buffers do: the experts there are marked
-// missing meanwhile, and vis_detach gives each its expert back from RAM.
+// The encoder uses spare GPU 0 VRAM when available (works identically in single-GPU, peer, and split modes);
+// otherwise it borrows the last slots of GPU 0's expert cache, and vis_detach gives each its expert back.
 bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
-    if (pf_parts.size() != 1 || pf_parts[0].first < 0 || !stages.empty()) {
-        e = "the in-engine image encoder needs one GPU's expert cache with a prompt lend region";
-        return false;
-    }
     if (vis_attached_tokens >= tokens) return true;
     if (vis_attached_tokens > 0) vis_detach();
     ba_join();
     if (!ver.wait_commit(e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
+    const basalt::core::OnDevice on0(0);
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    // Path A: allocate a temporary arena from free GPU 0 VRAM without borrowing expert-cache slots.
+    const size_t arena = vis_enc.arena_bytes(tokens);
+    const uint64_t reserve = std::max<uint64_t>((uint64_t) o.vram_reserve_mib << 20, 256ull << 20);
+    size_t free_b = 0, total_b = 0;
+    if (arena > 0 && basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess &&
+        free_b >= arena + reserve) {
+        void* tmp = nullptr;
+        if (cudaMalloc(&tmp, arena) == cudaSuccess) {
+            std::string eerr;
+            if (!vis_enc.attach(tmp, arena, (int) tokens, eerr)) {
+                (void) cudaFree(tmp);
+                e = eerr.empty() ? "the encoder could not be placed" : eerr;
+                return false;
+            }
+            vis_tmp_ = tmp;
+            vis_attached_tokens = tokens;
+            return true;
+        }
+        (void) cudaGetLastError();
+    }
+    // Path B: borrow the tail of GPU 0's expert cache (scoped strictly to GPU 0's layer range [lb, le)).
+    if (pf_parts.empty() || pf_parts[0].cache == nullptr) {
+        e = "the in-engine image encoder needs spare GPU 0 VRAM or an expert cache to borrow";
+        return false;
+    }
     PfPart& p = pf_parts[0];
     if (!p.lent.empty()) { e = "a prompt's loan is still out"; return false; }
-    const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));
+    const int64_t k = serve_loans::cache_slots_for(*p.cache, arena);
+    const size_t begin = (size_t) p.lb * (size_t) g.n_expert;
+    const size_t end = std::min(host_res.size(), (size_t) p.le * (size_t) g.n_expert);
+    std::vector<int32_t> layer_res(host_res.begin() + (ptrdiff_t) begin, host_res.begin() + (ptrdiff_t) end);
     // the room: the cache's tail down to the first slot whose expert has no RAM copy to refill it from (never less than
     // the prompt path's loan region, which always has one)
     std::vector<uint8_t> in_ram;
     if (srcp == &src && src.complement_ready()) {
-        in_ram.resize(host_res.size());
-        for (size_t i = 0; i < host_res.size(); ++i)
-            in_ram[i] = src.resident_blob((int64_t) i / g.n_expert, (int64_t) i % g.n_expert) != nullptr;
+        in_ram.resize(layer_res.size());
+        for (size_t j = 0; j < layer_res.size(); ++j) {
+            const size_t i = begin + j;
+            in_ram[j] = src.resident_blob((int64_t) i / g.n_expert, (int64_t) i % g.n_expert) != nullptr;
+        }
     }
-    const int64_t floor = basalt::program::image_lend_floor(host_res, in_ram, p.cache->slots());
-    const int64_t room = p.cache->slots() - std::min<int64_t>(floor, p.first);
+    const int64_t floor = basalt::program::image_lend_floor(layer_res, in_ram, p.cache->slots());
+    int64_t lend_floor = p.first >= 0 ? std::min<int64_t>(floor, p.first) : floor;
+    int64_t room = p.cache->slots() - lend_floor;
+    if (p.first < 0 && k > room && srcp != nullptr && k <= p.cache->slots()) {
+        // Without a prompt lend floor (e.g. split mode where GPU 0 keeps its own prompt buffers),
+        // non-RAM experts can still be refilled from the mapped file source.
+        room = p.cache->slots();
+    }
     if (k <= 0 || k > room) {
         e = "the image needs " + std::to_string((long long) k) + " expert-cache slots and " + std::to_string((long long) room) +
             " can be lent";
@@ -221,11 +254,20 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
 
 // the lent slots get their experts back from RAM, in the same slots, then the table goes up again
 void QfnEngine::vis_detach() {
-    if (pf_parts.empty()) return;
-    PfPart& p = pf_parts[0];
+    const basalt::core::OnDevice on0(0);
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
+    if (vis_tmp_ != nullptr) {
+        (void) cudaFree(vis_tmp_);
+        vis_tmp_ = nullptr;
+        return;
+    }
+    if (pf_parts.empty()) return;
+    PfPart& p = pf_parts[0];
+    if (p.lent.empty()) return;
     std::string e;
+    std::vector<std::pair<int32_t, int32_t>> filled;
+    filled.reserve(p.lent.size());
     for (const auto& [i, slot] : p.lent) {
         const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
         const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
@@ -233,12 +275,13 @@ void QfnEngine::vis_detach() {
             basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
             return;
         }
-        host_res[(size_t) i] = slot;
+        filled.emplace_back(i, slot);
     }
-    if (!p.lent.empty() && !p.cache->sync_queued(e)) {
+    if (!p.cache->sync_queued(e)) {
         basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
         return;
     }
+    for (const auto& [i, slot] : filled) host_res[(size_t) i] = slot;
     p.lent.clear();
     p.lent_chunk = 0;
     p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
@@ -246,7 +289,9 @@ void QfnEngine::vis_detach() {
 }
 
 bool QfnEngine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
-    if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
+    const basalt::vision::Geometry geo = vision_geometry();
+    const int64_t step = (int64_t) std::max(1, geo.patch * geo.merge);
+    if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / step) * (sz.h / step), 1), e)) return false;
     if (!vis_enc.encode(patches, sz, rows)) {
         e = "the vision encoder failed: " + vis_enc.last_error();
         return false;

@@ -305,6 +305,8 @@ bool decode_drafter(Model& m, std::string& err) {
         void *p = nullptr, *t = nullptr;
         if (cudaMalloc(&p, std::max<size_t>(need_p, 1) * 4) != cudaSuccess || cudaMalloc(&t, need_t * 4) != cudaSuccess ||
             cudaMemset(t, 0, need_t * 4) != cudaSuccess) {
+            if (p) cudaFree(p);
+            if (t) cudaFree(t);
             err = m.o.arch + ": out of device memory for the drafter's workspace";
             return false;
         }
@@ -404,6 +406,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
 }
 
 Model::~Model() {
+    const core::OnDevice on(dev);
     if (pre_stream) cudaStreamDestroy(pre_stream);
     if (clear_stream) cudaStreamDestroy(clear_stream);
     if (pre_in) cudaEventDestroy(pre_in);
@@ -586,6 +589,8 @@ bool decode_planes(Model& m, std::string& err) {
         void *p = nullptr, *t = nullptr;
         if (cudaMalloc(&p, std::max<size_t>(need_p, 1) * 4) != cudaSuccess || cudaMalloc(&t, need_t * 4) != cudaSuccess ||
             cudaMemset(t, 0, need_t * 4) != cudaSuccess) {
+            if (p) cudaFree(p);
+            if (t) cudaFree(t);
             err = m.o.arch + ": out of device memory for the decode windows' workspace";
             return false;
         }
@@ -773,7 +778,7 @@ uint64_t pool_position_bytes(const Model& m) {
 }
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
-    core::gpu_mem_info(&free_b, &total_b);
+    core::gpu_spendable_mem_info(&free_b, &total_b);
     const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
     return free_b > spare ? free_b - spare : 0;
 }

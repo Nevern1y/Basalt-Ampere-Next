@@ -154,6 +154,7 @@ bool QfnEngine::cache_regrow(std::string& e) {
                !(peer.valid() && peer.has(l, ex));
     };
     std::vector<std::pair<int32_t, int32_t>> keep_out;
+    std::vector<std::pair<int64_t, int32_t>> staged;
     std::string ferr;
     for (const auto& [i, slot] : vram_evicted) {
         if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
@@ -168,17 +169,18 @@ bool QfnEngine::cache_regrow(std::string& e) {
                 if (u > best) { best = u; pick = j; }
             }
         }
-        if (pick < 0) continue;
+        if (pick < 0) { keep_out.emplace_back(i, slot); continue; }
         const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
         if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
                 (int64_t) basalt::kernels::cpu::expert_layout().blob_size(layer, pick % g.n_expert))) {
             e = "elastic KV: refilling the cache failed: " + ferr;
             return false;
         }
-        host_res[(size_t) pick] = slot;
+        staged.emplace_back(pick, slot);
     }
-    vram_evicted.swap(keep_out);
     if (!xcache.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
+    for (const auto& [pick, slot] : staged) host_res[(size_t) pick] = slot;
+    vram_evicted.swap(keep_out);
     res_upload();
     relend();
     return true;
@@ -379,9 +381,10 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         }
         const int64_t cache_before = xcache.mapped_bytes();
         if (keep >= cache_before) return fail_room();
-        if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
-        if (!xcache.shrink(keep, e)) return false;
-        if (xcache.mapped_bytes() >= cache_before) return fail_room();
+        const bool moved = kv_keep_routed;
+        if (moved && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
+        if (!xcache.shrink(keep, e)) { if (moved) res_upload(); return false; }
+        if (xcache.mapped_bytes() >= cache_before) { if (moved) res_upload(); return fail_room(); }
         const int64_t live = xcache.slots();
         std::vector<int32_t> off;
         for (size_t i = 0; i < host_res.size(); ++i)
@@ -431,8 +434,9 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e) {
         e = "the batch window's graphs would take the expert cache below the slots the next prompt chunk needs";
         return false;
     }
-    if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "batch window graphs", e)) return false;
-    if (!xcache.shrink(keep, e)) return false;
+    const bool moved = kv_keep_routed;
+    if (moved && !move_routed_below(xcache.slots_after_shrink(keep), "batch window graphs", e)) return false;
+    if (!xcache.shrink(keep, e)) { if (moved) res_upload(); return false; }
     const int64_t live = xcache.slots();
     std::vector<int32_t> off;
     for (size_t i = 0; i < host_res.size(); ++i)

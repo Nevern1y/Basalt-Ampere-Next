@@ -514,7 +514,7 @@ def make_handler(target: Service | Router):
                 return
             if path == "/api/monitor":
                 if not self._authorized():
-                    return self._json(401, {"error": {"message": "unauthorized"}})
+                    return
                 q = parse_qs(urlsplit(self.path).query)
                 rid = (q.get("id") or [None])[0]
                 data = gather(router.services, rid)
@@ -841,7 +841,7 @@ def make_handler(target: Service | Router):
                     self._json(e.status, responses_error_body(str(e)))
                 else:
                     self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
-            except ValueError as e:
+            except (ValueError, RecursionError) as e:
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
                 else:
@@ -1332,9 +1332,9 @@ def make_handler(target: Service | Router):
                 sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
             if stop is not None:
                 sampling["stop"] = stop
-            sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
             self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
             self._take_turn(bool(req.get("stream")), prompt=prompt)
+            sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
             ctx = self.svc.engine.max_context
             if ctx <= 0:
                 ctx = getattr(self.svc.engine, "known_ctx", 0)
@@ -1371,6 +1371,8 @@ def make_handler(target: Service | Router):
                         text.append(piece)
                     elif done is not None:
                         tail = done
+                if tail is None:
+                    return
                 d, full = tail
                 stop_hit = d.get("stop_sequence")
                 body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
@@ -1381,11 +1383,15 @@ def make_handler(target: Service | Router):
                        "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                                  "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
                 return self._json(200, out)
-            self._sse()
-            head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
-            tail = suffix if echo and suffix else ""
+            gen = pieces()
             try:
-                for piece, done in pieces():
+                first = next(gen, None)
+                self._sse()
+                head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
+                tail = suffix if echo and suffix else ""
+                item = first
+                while item is not None:
+                    piece, done = item
                     if piece:
                         self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
                         head = ""
@@ -1400,8 +1406,11 @@ def make_handler(target: Service | Router):
                     else:
                         self.wfile.write(b": keep-alive\n\n")
                     self.wfile.flush()
-            except ClientGone:
+                    item = next(gen, None)
+            except (ClientGone, OSError):
                 pass
+            finally:
+                gen.close()
 
         def _kobold_generate(self, req):
             """KoboldCpp's POST /api/v1/generate (sync) and /api/extra/generate/stream (SSE): the horde worker's
@@ -1413,7 +1422,12 @@ def make_handler(target: Service | Router):
             prompt = req.get("prompt")
             if not isinstance(prompt, str):
                 raise ValueError("prompt: a string")
-            max_new = int(req.get("max_length") or 0)
+            raw_max = req.get("max_length")
+            if raw_max is not None and (isinstance(raw_max, bool) or not isinstance(raw_max, int)):
+                raise ValueError("max_length: an integer")
+            max_new = int(raw_max or 0)
+            if max_new < 0:
+                raise ValueError("max_length: must be non-negative")
             sampling = self._sampling_from_raw(req, kobold=True)
             spec = self._request_grammar(req)
             if spec is not None:
@@ -1442,7 +1456,7 @@ def make_handler(target: Service | Router):
 
             def kept_stop(done):
                 """The stop string the text keeps: koboldcpp leaves it in only with trim_stop false."""
-                return (done.get("stop_sequence") or "") if trim_stop is False else ""
+                return (done.get("stop_sequence") or "") if done and trim_stop is False else ""
 
             def collect():
                 text, done = [], None
@@ -1456,11 +1470,17 @@ def make_handler(target: Service | Router):
 
             if not kobold_stream:
                 text, done = collect()
+                if done is None:
+                    return
                 return self._json(200, {"results": [{"text": text + kept_stop(done)}]})
-            self._sse()
+            gen = self.svc.run_raw(prompt_text, max_new, sampling, cancel,
+                                   session=self._session_id(req), live=self.live)
             try:
-                for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                                                session=self._session_id(req), live=self.live):
+                first = next(gen, None)
+                self._sse()
+                item = first
+                while item is not None:
+                    kind, x = item
                     if kind == "piece":
                         pieces.append(x)
                         self.wfile.write(b"data: " + json.dumps({"token": x}).encode() + b"\n\n")
@@ -1471,8 +1491,11 @@ def make_handler(target: Service | Router):
                         self.wfile.write(b"data: " + json.dumps({"text": text, "events": None,
                                                                  "finish_reason": x["finish"]}).encode() + b"\n\n")
                     self.wfile.flush()
-            except ClientGone:
+                    item = next(gen, None)
+            except (ClientGone, OSError):
                 pass
+            finally:
+                gen.close()
 
         def _tokenize(self, req):
             """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless

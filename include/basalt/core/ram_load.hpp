@@ -121,7 +121,7 @@ struct FileCache {
 };
 
 /// The least RAM left to the OS file cache while any expert is read from the file.
-inline constexpr uint64_t kMinFileCacheBytes = 4ull << 30;
+inline constexpr uint64_t kMinFileCacheBytes = 1ull << 30;
 
 /// The file cache's floor while `file_bytes` of `want_bytes` experts are read from the file: one prompt chunk's reads
 /// and the file-held share of two layers (the one computed and the one read ahead), at least kMinFileCacheBytes; 0

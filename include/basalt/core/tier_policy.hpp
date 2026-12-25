@@ -508,6 +508,31 @@ public:
         return victim;
     }
 
+    /// Reverts a failed/skipped promotion so residency tags stay aligned with the backing RAM table.
+    void rollback_admit(size_t cls, size_t in_item, size_t victim_item, bool was_ghost) {
+        if (cls >= classes_.size()) return;
+        ClassQueues& cq = classes_[cls];
+        if (in_item < n_items_ && (tag_[in_item] == kSmall || tag_[in_item] == kMain)) {
+            erase_from_queue(cq.small_q, in_item);
+            erase_from_queue(cq.main_q, in_item);
+            freq_[in_item] = 0;
+            if (was_ghost) push_ghost(cq, in_item);
+            else tag_[in_item] = kOut;
+        }
+        if (victim_item < n_items_ && tag_[victim_item] != kSmall && tag_[victim_item] != kMain) {
+            if (tag_[victim_item] == kGhost) erase_from_queue(cq.ghost_q, victim_item);
+            class_of_[victim_item] = (uint16_t) cls;
+            freq_[victim_item] = 0;
+            if (cq.main_q.size() < cq.main_cap) {
+                tag_[victim_item] = kMain;
+                cq.main_q.push_back(victim_item);
+            } else {
+                tag_[victim_item] = kSmall;
+                cq.small_q.push_back(victim_item);
+            }
+        }
+    }
+
 private:
     struct ClassQueues {
         size_t total_cap = 0;

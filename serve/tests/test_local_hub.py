@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -135,6 +136,63 @@ class Hub(unittest.TestCase):
             self.assertEqual(b''.join(hub._ranges('unused', 0, 6, self.event)), b'abcdef')
         self.assertEqual(starts, [0, 3])
 
+    def test_ranges_retries_transient_open_errors_and_stops_on_non_retryable(self):
+        calls = []
+        def flaky_open(url, start, end):
+            calls.append(start)
+            if len(calls) <= 2:
+                raise hub._RetryableHubError('hub_error', 'Cannot reach the Hub; check network and TLS settings')
+            r = Response(b'abcdef')
+            r.status = 206
+            r.headers = {'Content-Range': f'bytes {start}-{end}/6'}
+            return r
+        with patch.object(hub, '_open', side_effect=flaky_open), patch.object(self.event, 'wait'):
+            self.assertEqual(b''.join(hub._ranges('unused', 0, 6, self.event)), b'abcdef')
+        self.assertEqual(calls, [0, 0, 0])
+
+        # Non-retryable error in _ranges fails immediately without retrying.
+        n_calls = [0]
+        def forbidden(url, start, end):
+            n_calls[0] += 1
+            raise Problem('hub_access', 'denied')
+        with patch.object(hub, '_open', side_effect=forbidden):
+            with self.assertRaises(Problem) as ctx:
+                list(hub._ranges('unused', 0, 6, self.event))
+            self.assertEqual(ctx.exception.code, 'hub_access')
+        self.assertEqual(n_calls[0], 1)
+
+        # Cancel during backoff aborts cleanly.
+        def always_flaky(url, start, end):
+            raise hub._RetryableHubError('hub_error', 'down')
+        def wait_cancel(_secs):
+            self.event.set()
+            return True
+        with patch.object(hub, '_open', side_effect=always_flaky), patch.object(self.event, 'wait', side_effect=wait_cancel):
+            with self.assertRaises(Problem) as ctx:
+                list(hub._ranges('unused', 0, 6, self.event))
+            self.assertEqual(ctx.exception.code, 'cancelled')
+        self.event.clear()
+
+    def test_single_stream_retries_transient_drop(self):
+        info = hub.describe('o/r', 'main', 'f.basalt')
+        attempts = [0]
+        class DropOnceResponse(Response):
+            def read(self, count):
+                if attempts[0] == 1:
+                    raise OSError('reset mid-stream')
+                return super().read(count)
+        def fetch(url, offset=0):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                return DropOnceResponse(self.files['f.basalt'], offset)
+            if attempts[0] == 2:
+                raise hub._RetryableHubError('hub_error', 'transient')
+            return Response(self.files['f.basalt'], offset)
+        with patch.object(hub, '_open', side_effect=fetch), patch.object(self.event, 'wait'):
+            path = self.download(info)
+        self.assertEqual(path.read_bytes(), self.files['f.basalt'])
+        self.assertEqual(attempts[0], 3)
+
     def test_lock_space_and_hash_failure(self):
         info = hub.describe('o/r', 'main', 'f.basalt')
         with patch.object(hub.shutil, 'disk_usage') as usage:
@@ -170,6 +228,23 @@ class Credentials(unittest.TestCase):
             with self.assertRaises(Problem):
                 follow(req, None, 302, '', {}, target)
 
+    def test_open_classifies_transient_vs_non_retryable_errors(self):
+        with patch.dict(os.environ, HF_HUB_OFFLINE='0'), patch.object(hub, 'build_opener') as op:
+            op.return_value.open.side_effect = OSError('connection reset')
+            with self.assertRaises(hub._RetryableHubError):
+                hub._open('https://huggingface.co/test')
+            op.return_value.open.side_effect = HTTPError('https://huggingface.co/test', 503, 'unavailable', {}, None)
+            with self.assertRaises(hub._RetryableHubError):
+                hub._open('https://huggingface.co/test')
+            op.return_value.open.side_effect = HTTPError('https://huggingface.co/test', 429, 'rate limit', {}, None)
+            with self.assertRaises(hub._RetryableHubError):
+                hub._open('https://huggingface.co/test')
+            op.return_value.open.side_effect = HTTPError('https://huggingface.co/test', 404, 'missing', {}, None)
+            with self.assertRaises(Problem) as ctx:
+                hub._open('https://huggingface.co/test')
+            self.assertNotIsInstance(ctx.exception, hub._RetryableHubError)
+            self.assertEqual(ctx.exception.code, 'hub_not_found')
+
     def test_gated_diagnostic_excludes_tokens_and_signed_urls(self):
         with patch.dict(os.environ, HF_TOKEN='hf_private', HF_HUB_OFFLINE='0'), patch.object(hub, 'build_opener') as op:
             op.return_value.open.side_effect = HTTPError('https://host/?signature=secret', 403, 'denied', {}, None)
@@ -178,6 +253,24 @@ class Credentials(unittest.TestCase):
             self.assertEqual(caught.exception.code, 'hub_access')
             self.assertNotIn('hf_private', str(caught.exception))
             self.assertNotIn('secret', str(caught.exception))
+
+    def test_ranges_backoff_exits_promptly_on_cancel(self):
+        cancel = threading.Event()
+        calls = 0
+
+        def fail_open(url, start=0, end=None):
+            nonlocal calls
+            calls += 1
+            cancel.set()
+            raise hub._RetryableHubError('transient')
+
+        with patch.object(hub, '_open', side_effect=fail_open):
+            started = time.monotonic()
+            with self.assertRaises(Problem) as caught:
+                list(hub._ranges('https://huggingface.co/test', 0, hub._RANGE, cancel))
+            self.assertEqual(caught.exception.code, 'cancelled')
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertEqual(calls, 1)
 
 
 if __name__ == '__main__':

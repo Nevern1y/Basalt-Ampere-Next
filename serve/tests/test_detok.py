@@ -87,6 +87,29 @@ class Detok(unittest.TestCase):
         self.assertLess(late / 100, 0.0002, "a token after 16K tokens costs more than 0.2 ms")
         self.assertLess(late, early * 5 + 0.002)
 
+    def test_flush_incomplete_utf8(self):
+        # Incremental byte-backed detokenizer flushes trailing partial UTF-8 sequence.
+        raw_byte = next(t for t in range(len(self.tok.tokens)) if len(self.tok.token_bytes(t)) == 1
+                        and self.tok.token_bytes(t)[0] >= 0xC2 and self.tok.token_bytes(t)[0] <= 0xDF)
+        d = Detokenizer(self.tok)
+        self.assertIsNotNone(d.inc)
+        self.assertEqual(d.push(raw_byte), "")
+        self.assertTrue(d.pending())
+        self.assertEqual(d.flush(), "\ufffd")
+        self.assertFalse(d.pending())
+
+        # Fallback detokenizer without token_bytes flushes trailing held U+FFFD.
+        class NoBytesTok:
+            def decode(self, ids):
+                return b"".join(bytes([0xC3]) if i == 0 else b"a" for i in ids).decode("utf-8", errors="replace")
+
+        fb = Detokenizer(NoBytesTok())
+        self.assertIsNone(fb.inc)
+        self.assertEqual(fb.push(0), "")
+        self.assertTrue(fb.pending())
+        self.assertEqual(fb.flush(), "\ufffd")
+        self.assertFalse(fb.pending())
+
 
 # ------------------------------------------------------------------ the heap BPE for long words
 _REAL = []

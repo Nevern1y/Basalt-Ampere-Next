@@ -69,7 +69,10 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     put(2 * max_t_ - 1, p + a);   // p + a: draft 0's cell
     for (int j = 1; j < max_steps; ++j)
         put(max_t_ + j - 1, p + a + j);
-    for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
+    for (int j = 0; j < max_steps; ++j) {
+        ((volatile int32_t*) h_out_)[j] = -1;
+        ((volatile float*) h_prob_)[j] = 0.0f;
+    }
     h_row_[0] = a;
     h_row_[1] = 0;
     // slot 2 is reserved: the row layout is fixed by the graphs that copy it
@@ -115,6 +118,13 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
             basalt::platform::load_fence();   // the token was seen: its probability is read after it
         };
         wait_step(0);
+        if (((volatile int32_t*) h_out_)[0] < 0) {
+            const cudaError_t se = cudaStreamSynchronize(cs_);
+            cs_busy_ = false;
+            err = se != cudaSuccess ? std::string("mtp draft: ") + cudaGetErrorString(se)
+                                    : std::string("mtp draft: step 0 ended without writing a token");
+            return false;
+        }
         // every draft arrived: the graph's kernels are done, only its skipped steps' conditional nodes remain
         bool arrived = cond && ((volatile int32_t*) h_out_)[0] >= 0;
         drafts[0] = ((volatile int32_t*) h_out_)[0];

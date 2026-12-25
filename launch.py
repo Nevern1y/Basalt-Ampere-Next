@@ -35,6 +35,7 @@ def _configured(parser, args, overrides):
     known = server_options(parser)
     base = args.config.resolve().parent
     argv = []
+    merged = {}
     for where, section in [('server', raw.get('server', {})), ('engine', raw.get('engine', {})), ('models', matches[0])]:
         if not isinstance(section, dict):
             raise ValueError(f'{where} must be an object')
@@ -44,16 +45,21 @@ def _configured(parser, args, overrides):
                 continue
             if (name not in known or name in ('install', 'examples', 'repo', 'download', 'allow-downloads', 'revision',
                     'engine-bin', 'components', 'state', 'download-dir', 'entry', 'inspect', 'plan', 'json', 'library')
-                    or (where == 'server') != (name == 'port') or name in ('alias', 'model') and where != 'models'):
+                    or (where == 'server') != (name == 'port') or (name in ('alias', 'model') and where != 'models')
+                    or (name == 'artifact' and where == 'engine')):
                 raise ValueError(f'{where}.{key} is not a launcher option; use basalt serve --config for native server settings')
-            if name == 'expert-profile':
-                value = str(base / Path(value).expanduser())
-            if name == 'vision' and value == 'dynamic':
-                value = 'on'
-            if name == 'vision' and value in ('on', 'auto'):
-                argv += ['--vision', value]
-            else:
-                argv.extend(option_words(where, key, value, known[name], base))
+            merged[name] = (where, key, value)
+    for name, (where, key, value) in merged.items():
+        if name == 'expert-profile':
+            if not value:
+                continue
+            value = str(base / Path(value).expanduser())
+        if name == 'vision' and value == 'dynamic':
+            value = 'on'
+        if name == 'vision' and value in ('on', 'auto'):
+            argv += ['--vision', value]
+        else:
+            argv.extend(option_words(where, key, value, known[name], base))
     return parser.parse_args(argv + overrides)
 
 
@@ -72,8 +78,11 @@ def arguments(argv=None):
     parser.add_argument('--gpu', default=os.environ.get('BASALT_GPU'), help='0, 1,0, all or cpu; default depends on backend')
     parser.add_argument('--vram-tier', default=os.environ.get('BASALT_VRAM_TIER', 'auto'),
                         help='auto, or a lower planning capacity in GiB; does not emulate hardware')
-    for key in ('kv-resident', 'spec', 'vram-reserve-mib', 'min-free-vram-mib', 'min-free-ram-gib', 'pool-workers', 'port'):
+    for key in ('kv-resident', 'spec', 'vram-reserve-mib', 'min-free-vram-mib', 'min-free-ram-gib', 'ram-reserve-mib', 'pool-workers', 'port'):
         parser.add_argument('--' + key, type=int, default=os.environ.get('BASALT_' + key.upper().replace('-', '_')))
+    parser.add_argument('--resident-budget-gib', type=float,
+                        default=os.environ.get('BASALT_RESIDENT_BUDGET_GIB'),
+                        help='cap RAM expert tier at N GiB (hottest first, native Basalt only)')
     parser.add_argument('--max-context', type=int, default=os.environ.get('BASALT_MAX_CONTEXT', '0'), help='0: size for this pack and available memory')
     parser.add_argument('--vision', choices=('auto', 'on', 'off'), default=os.environ.get('BASALT_VISION', 'auto'))
     parser.add_argument('--adapt-swaps', type=int, help='manual expert migration limit per base round, 0 disables swaps')
@@ -124,8 +133,12 @@ def arguments(argv=None):
         parser.error('--inspect only registers local artifacts')
     if args.scenario not in SCENARIOS or args.vision not in ('auto', 'on', 'off'):
         parser.error('invalid BASALT_SCENARIO or BASALT_VISION')
-    if any(v is not None and v < 0 for v in (args.min_free_ram_gib, args.min_free_vram_mib, args.pool_workers)):
-        parser.error('Minimum free memory and worker count must be nonnegative')
+    if any(v is not None and v < 0 for v in (args.min_free_ram_gib, args.min_free_vram_mib, args.ram_reserve_mib, args.pool_workers)):
+        parser.error('Minimum free memory, RAM reserve, and worker count must be nonnegative')
+    if args.resident_budget_gib is not None:
+        import math
+        if not math.isfinite(args.resident_budget_gib) or args.resident_budget_gib <= 0:
+            parser.error('--resident-budget-gib must be a finite number > 0')
     if args.adapt_swaps is not None and not 0 <= args.adapt_swaps <= 2**29 - 1:
         parser.error('--adapt-swaps must be a nonnegative base round size')
     if args.max_running is not None and not 1 <= args.max_running <= 64:
