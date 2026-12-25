@@ -52,7 +52,7 @@ def _check_inventory(caps, metadata):
         model, shape = shapes[entry['id']]
         if not model['registered']:
             continue
-        if (entry['maxGpus'] > max(model['max_cards'].values(), default=1)
+        if (entry['maxGpus'] > max(1, *model['max_cards'].values())
                 or ('image' in entry['input'] and not model['vision'])
                 or (entry['type'] == 'moe') != (shape['experts'] != 0)):
             raise ValueError(f"Published capabilities exceed the adapter for {entry['id']}")
