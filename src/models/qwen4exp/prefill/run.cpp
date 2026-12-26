@@ -31,6 +31,11 @@ bool Prefill::Run::execute() {
     // The PLE rows of a chunk are read from the model file on the host (an SSD read per missed row): the chunk
     // after this one is read on a thread while the GPU runs this one, into the other of two buffers.  The rows
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
+    // Defense-in-depth: ensure any elastic host VMM KV pool covers [0, pos0 + n) before prefill writes to it.
+    if (core::session_host_kv_cells(ss) >= 0 && !core::session_host_kv_map(ss, pos0 + n, err)) {
+        err = "prefill: host KV: " + err;
+        return false;
+    }
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         Chunk chunk(*this, c0);

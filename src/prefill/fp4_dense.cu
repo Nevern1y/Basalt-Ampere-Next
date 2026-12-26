@@ -578,7 +578,7 @@ template <bool SWIGLU> __device__ __forceinline__ int ada_row(int wrw, int f) {
     else return 64 * wrw + 8 * f;
 }
 
-template <bool SWIGLU, bool ADD, bool BF = false>
+template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
 __global__ __launch_bounds__(kAdaThreads, 1) void kernel_ada(const __grid_constant__ AdaParams p) {
 #ifndef FP4_ADA_PASS
     __trap();   // 9.0 and up run kernel
@@ -731,6 +731,12 @@ __global__ __launch_bounds__(kAdaThreads, 1) void kernel_ada(const __grid_consta
                         const float uu = __fmul_rn(acc[mt][f + 4][2 * h + e], au);
                         v[e] = __fmul_rn(kernels::silu_quotient(gg), uu);
                     }
+                    if constexpr (F32) {
+                        if (live)
+                            *reinterpret_cast<float2*>(reinterpret_cast<float*>(p.hdst) + (int64_t) t * p.ld + row_begin +
+                                                       32 * wrw + 8 * f + 2 * c) = make_float2(v[0], v[1]);
+                        continue;
+                    }
                     const __nv_bfloat162 hv = __floats2bfloat162_rn(v[0], v[1]);   // the amax is of the stored values
                     m = fmaxf(m, fmaxf(fabsf(__low2float(hv)), fabsf(__high2float(hv))));
                     if (live) *reinterpret_cast<__nv_bfloat162*>(p.hdst + (int64_t) t * p.ld + row_begin + 32 * wrw + 8 * f + 2 * c) = hv;
@@ -789,7 +795,8 @@ __global__ __launch_bounds__(kAdaThreads, 1) void kernel_ada(const __grid_consta
 template <bool NORM, bool AMAX = false, class In = float, class Xn = float>
 __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
                                 float* __restrict__ gs, int cols, int64_t ld, int64_t rows, const float* __restrict__ nw = nullptr,
-                                float eps = 0.0f, Xn* __restrict__ xn = nullptr, const float* __restrict__ rowmax = nullptr) {
+                                float eps = 0.0f, Xn* __restrict__ xn = nullptr, const float* __restrict__ rowmax = nullptr,
+                                const float* __restrict__ input_scale = nullptr) {
     const int lane = threadIdx.x & 31;
     const int64_t r = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int nb = cols / 16, ktiles = cols / 256;
@@ -840,7 +847,9 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         return v;
     };
     float amax = 0.0f;
-    if (AMAX) {
+    if (input_scale) {
+        amax = 0.0f;
+    } else if (AMAX) {
         amax = rowmax[r];
     } else {
         for (int b = lane; b < nb; b += 32) {
@@ -863,7 +872,7 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     }
-    const float g = amax * (1.0f / (6.0f * 448.0f));
+    const float g = input_scale ? *input_scale : amax * (1.0f / (6.0f * 448.0f));
     if (lane == 0) gs[r] = g;
     const float raw_inv_g = g > 0.0f ? 1.0f / g : 0.0f;
     const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
@@ -956,7 +965,7 @@ bool tma_device() {
     return k == 2;
 }
 
-template <bool SWIGLU, bool ADD, bool BF>
+template <bool SWIGLU, bool ADD, bool BF, bool F32 = false>
 void launch_ada(const Params& q, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens,
                 cudaStream_t s) {
     constexpr int loaded = SWIGLU ? kAdaBR / 2 : kAdaBR;
@@ -965,7 +974,7 @@ void launch_ada(const Params& q, const void* w0, const void* w1, int64_t rows, i
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
     if (!configured[dev].load(std::memory_order_acquire)) {
-        ck(cudaFuncSetAttribute(kernel_ada<SWIGLU, ADD, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAdaSmem), "smem");
+        ck(cudaFuncSetAttribute(kernel_ada<SWIGLU, ADD, BF, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAdaSmem), "smem");
         configured[dev].store(true, std::memory_order_release);
     }
     AdaParams p{};
@@ -985,7 +994,7 @@ void launch_ada(const Params& q, const void* w0, const void* w1, int64_t rows, i
     p.tokens = (int) tokens;
     p.tok_tiles = (int) ((tokens + kAdaBT - 1) / kAdaBT);
     const int64_t row_tiles = (rows + loaded - 1) / loaded;
-    kernel_ada<SWIGLU, ADD, BF><<<(unsigned) (row_tiles * p.tok_tiles), kAdaThreads, kAdaSmem, s>>>(p);
+    kernel_ada<SWIGLU, ADD, BF, F32><<<(unsigned) (row_tiles * p.tok_tiles), kAdaThreads, kAdaSmem, s>>>(p);
     ck(cudaGetLastError(), "product (8.9)");
 }
 
@@ -1140,6 +1149,36 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
     ck(cudaGetLastError(), "rms_norm_quantize");
 }
 
+void quantize_static(const float* x, int64_t rows, int64_t cols, int64_t ld, const float* input_scale, void* act, float* gs,
+                     void* stream) {
+    if (rows <= 0) return;
+    if (cols % 256 || (ld & 3) || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
+        basalt::log::error("basalt", "fp4 dense: quantize_static %lld columns, ld %lld", (long long) cols, (long long) ld);
+        std::exit(1);
+    }
+    uint8_t* codes = (uint8_t*) act;
+    uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
+    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
+    quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
+                                                                    (float*) nullptr, nullptr, input_scale);
+    ck(cudaGetLastError(), "quantize_static");
+}
+
+void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t rows, int64_t cols, const float* input_scale,
+                              void* act, float* gs, void* stream) {
+    if (rows <= 0) return;
+    if (cols % 256 || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
+        basalt::log::error("basalt", "fp4 dense: rms_norm_quantize_static %lld columns", (long long) cols);
+        std::exit(1);
+    }
+    uint8_t* codes = (uint8_t*) act;
+    uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
+    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
+    quantize_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps,
+                                                                   (float*) nullptr, nullptr, input_scale);
+    ck(cudaGetLastError(), "rms_norm_quantize_static");
+}
+
 void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
             const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream, float* amax) {
     check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu", true, gs);
@@ -1153,6 +1192,34 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
     p.hdst = reinterpret_cast<__nv_bfloat16*>(dst);
     p.ld = ld;
     launch<true, false>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
+}
+
+void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
+                const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream) {
+    check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu_f32");
+    Params p{};
+    p.gs = gs;
+    p.ws[0] = s_gate;
+    p.ws[1] = s_up;
+    p.hdst = reinterpret_cast<__nv_bfloat16*>(dst);
+    p.ld = ld;
+    launch_ada<true, false, false, true>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
+}
+
+void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows,
+                            int64_t K, const void* act, const float* gs, int64_t tokens, const float* input_scale, void* out,
+                            float* out_gs, void* stream) {
+    check(w_gate, w_up, rows, K, tokens, act, out, rows, "swiglu_quantize_static");
+    if (rows % 256 || out == act || out_gs == gs) {
+        basalt::log::error("basalt", "fp4 dense: swiglu_quantize_static: %lld rows, or its output over its input", (long long) rows);
+        std::exit(1);
+    }
+    float* f32 = nullptr;
+    ck(cudaMallocAsync((void**) &f32, (size_t) tokens * (size_t) rows * sizeof(float), (cudaStream_t) stream),
+       "swiglu scratch");
+    swiglu_f32(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, f32, rows, stream);
+    quantize_static(f32, tokens, rows, rows, input_scale, out, out_gs, stream);
+    ck(cudaFreeAsync(f32, (cudaStream_t) stream), "swiglu scratch");
 }
 
 }  // namespace basalt::prefill::fp4_dense

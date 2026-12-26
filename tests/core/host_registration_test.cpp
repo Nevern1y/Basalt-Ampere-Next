@@ -109,6 +109,20 @@ int main() {
     RamPin none = pin_ram(host, 0, chunk, {}, false);
     require(none.registered_bytes == 0 && none.slices == 0, "zero-byte registration was attempted");
     unpin_ram(host, none);
+    if (known) {
+        // Reserving the entire reported allowance leaves zero pin budget for extra registrations.
+        const uint64_t huge_reserve = allowance + (1ull << 30);
+        RamPin reserved = pin_ram(host, 3 * chunk, 0, {0, chunk, 2 * chunk, 3 * chunk}, true, &device, huge_reserve);
+        require(reserved.capped && reserved.registered_bytes == 0 && device == nullptr,
+                "pin_reserve_extra did not cap registration to zero");
+        require(reserved.cap_why.find("host KV") != std::string::npos,
+                "pin_reserve_extra reason missing from cap_why");
+        unpin_ram(host, reserved);
+        RamAllocation reserved_alloc;
+        require(reserved_alloc.allocate(chunk, true, true, huge_reserve), "fallback ordinary allocation failed");
+        require(!reserved_alloc.allocation_pinned(), "pin_reserve_extra should skip host VMM when over budget");
+        reserved_alloc.reset();
+    }
     basalt::platform::free_aligned(host);
 
     // Both tier layouts use the same owner, including ordinary registration and move/cleanup of a loaded span.

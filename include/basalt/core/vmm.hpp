@@ -14,6 +14,8 @@ namespace basalt::core::vmm {
 bool supported();
 /// The allocation granularity of the current device (every size and offset below is a multiple of it); 0 on failure.
 uint64_t granularity();
+/// Maximum bytes in one host VMM backing allocation (avoids driver single-allocation limits).
+inline constexpr uint64_t kHostPieceBytes = 2ull << 30;
 /// The minimum host allocation granularity on the current device, or 0 without host VMM.
 uint64_t host_granularity();
 /// CUDA-pinned system memory accessible to the CPU and current GPU; other GPUs may copy through host endpoints.
@@ -27,6 +29,9 @@ void release_range(uint8_t* va, uint64_t bytes);
 /// Returns the handle (0 on failure). `out_of_memory`, when given, is set when the failure was the device lacking the
 /// memory and nothing was allocated or mapped; any other failure may leave the range in an unknown state.
 unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr);
+/// Backs `[va, va + bytes)` with a new pinned host NUMA physical allocation accessible to both CPU and the current GPU.
+/// `bytes` must be a non-zero multiple of `host_granularity()` and at most 2 GiB. Returns the handle (0 on failure).
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr);
 /// Unmaps what `map` mapped there and frees its physical memory.  The caller has made sure no work reads it.
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
 /// A physical allocation of `bytes` on the current device, mapped nowhere yet (0 on failure): one backing that

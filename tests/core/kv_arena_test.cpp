@@ -3,10 +3,12 @@
 // virtual memory management (exits 77 without one).
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -129,6 +131,51 @@ int main() {
         if (!one.open(page_bytes, kPages, kPage, err) || !one.map(kGrid, err) || !one.map(8 * kGrid, err) ||
             !one.unmap(2 * kGrid + 1, err) || one.mapped_bytes() != one.bytes_for(8 * kGrid))
             return fail("one mapping per call stays", err);
+    }
+    // elastic host VMM KV arena (when supported by driver/CUDA runtime)
+    if (basalt::core::vmm::host_granularity() > 0) {
+        constexpr int64_t kGrid = 16384;
+        basalt::core::KvArena h;
+        if (!h.open_host(page_bytes, kPages, kPage, err)) return fail("open_host", err);
+        if (!h.is_host() || h.cells() != 0 || h.mapped_bytes() != 0) return fail("open_host initial state");
+        h.set_extent_cells(kGrid);
+        std::vector<uint8_t*> hbase;
+        for (size_t i = 0; i < page_bytes.size(); ++i) hbase.push_back(h.array(i));
+        if (!h.map(kGrid, err) || h.cells() < kGrid) return fail("open_host map initial", err);
+        const uint64_t init_bytes = h.mapped_bytes();
+        if (init_bytes == 0) return fail("open_host init_bytes");
+        const uint64_t b0 = (uint64_t) kGrid / kPage * page_bytes[0];
+        // Verify zero-initialized on CPU and accessible via CUDA memcpy round-trip
+        for (uint64_t off = 0; off < b0; ++off)
+            if (h.array(0)[off] != 0) return fail("open_host fresh bytes zero");
+        std::memset(h.array(0), 0x3c, (size_t) b0);
+        if (!all(h.array(0), b0, 0x3c)) return fail("open_host GPU readback");
+        // Grow to 65536: VA stays fixed, mapped_bytes increases, old bytes kept, new bytes zero
+        if (!h.map(65536, err) || h.cells() < 65536) return fail("open_host grow", err);
+        const uint64_t grown_bytes = h.mapped_bytes();
+        if (grown_bytes <= init_bytes) return fail("open_host mapped_bytes grew");
+        for (size_t i = 0; i < page_bytes.size(); ++i)
+            if (h.array(i) != hbase[i]) return fail("open_host VA moved");
+        if (!all(h.array(0), b0, 0x3c)) return fail("open_host old bytes preserved");
+        const uint64_t b1 = (uint64_t) 65536 / kPage * page_bytes[0];
+        if (!all(h.array(0) + b0, b1 - b0, 0)) return fail("open_host new bytes zero");
+        // Unmap back to kGrid: mapped_bytes shrinks, old bytes preserved
+        if (!h.unmap(kGrid, err) || h.cells() != kGrid || h.mapped_bytes() != init_bytes)
+            return fail("open_host unmap", err);
+        if (!all(h.array(0), b0, 0x3c)) return fail("open_host preserved after unmap");
+        // Write non-zero into a page past kGrid after regrow, unmap, regrow again -> must be zeroed
+        if (!h.map(65536, err) || h.cells() < 65536) return fail("open_host regrow", err);
+        if (!all(h.array(0), b0, 0x3c)) return fail("open_host regrow preserved");
+        if (!all(h.array(0) + b0, b1 - b0, 0)) return fail("open_host regrow zero");
+        std::memset(h.array(0) + b0, 0x7e, (size_t) (b1 - b0));
+        if (!h.unmap(kGrid, err) || h.mapped_bytes() != init_bytes) return fail("open_host unmap 2", err);
+        if (!h.map(65536, err) || !all(h.array(0) + b0, b1 - b0, 0)) return fail("open_host regrow re-zeroed");
+        if (!all(h.array(0), b0, 0x3c)) return fail("open_host regrow 2 preserved");
+        h.close();
+        if (h.valid() || h.is_host()) return fail("open_host close");
+        std::puts("kv arena (host VMM): elastic grow/unmap/regrow, VA fixed, CPU+GPU accessible");
+    } else {
+        std::puts("kv arena (host VMM): host VMM not supported on this device/runtime, skipped");
     }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
               "on a grid");

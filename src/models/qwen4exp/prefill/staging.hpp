@@ -41,7 +41,7 @@ struct Stager {
     // are copied from `src`
     struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; };
     // reader threads for the file-backed jobs: each blocks in its read, so the threads are the reads in flight
-    static constexpr int kIoThreads = 16;
+    static constexpr int kIoThreads = basalt::platform::kDefaultDiskReadConcurrency;
     std::vector<uint8_t*> buf;
     std::vector<char> pinned;
     std::vector<std::vector<uint8_t>> pageable;   // the fallback when no more RAM can be pinned

@@ -13,7 +13,7 @@ def protocol(meta, files):
     import json
     kv = meta['gguf_kv']
     pre = json.loads(files.get('tokenizer.json', b'{}')).get('pre', 'qwen35')
-    if pre not in PRE_PATTERNS and pre not in ('qwen35', 'qwen4', 'ernie55'):
+    if pre not in PRE_PATTERNS and pre not in ('qwen35', 'qwen4', 'ernie55', 'museglimmer'):
         raise Problem('unsupported_feature', 'Unknown tokenizer preprocessor; use a compatible converter')
     if 'tokenizer.ggml.pre' in kv and kv['tokenizer.ggml.pre'] != pre:
         raise ValueError('tokenizer preprocessor disagrees with the pack metadata')
@@ -91,12 +91,17 @@ def _cache(arch, g, layers, context, resident):
         cells = min(context, resident or context)
         return cells * cell + _state_bytes(g, layers - full), context * cell if cells < context else 0
     window = min(context, g.get('attention.sliding_window', context))
-    if arch in ('gemma4', 'inkling2'):
+    if arch in ('gemma4', 'inkling2', 'museglimmer'):
         pattern = g['attention.sliding_window_pattern']
         if len(pattern) != layers or any(v not in (0, 1) for v in pattern):
             raise ValueError('invalid sliding-window pattern')
         local = sum(pattern)
         heads, dim = g['attention.head_count_kv'], g['attention.key_length']
+        if arch == 'museglimmer':
+            # Default --kv is fp16 (4 bytes K+V per element).
+            cell = 4 * heads * dim
+            cells = (g['attention.sliding_window'] + 16) * local + context * (layers - local)
+            return cells * cell, 0
         if arch == 'inkling2':
             # loop_visits(), visit_cells() and session_bytes(): each pass has independent KV and convolution rings.
             extra = g['loop.count'] - 1
@@ -153,7 +158,7 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
     weights = sum(t['bytes'] for n, t in tensors.items() if n != 'token_embd.weight'
                   and t.get('section', 'gguf') not in ('engram', 'experts')
                   and (spec >= 2 or not n.startswith(('assistant.', 'mtp.', 'dflash.', 'dspark.'))))
-    weights += sizes.get('dense', 0)
+    weights += sizes.get('dense', 0) + sizes.get('stq', 0)
     experts = sizes.get('experts', 0)
     # The resident hybrid allocates its entire expert section on device. Other adapters
     # have pageable tiers: leave a working set for staging, not the full file size.
@@ -228,7 +233,8 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
         raise Problem('unsupported_feature', 'Invalid speculation window')
     if (args.max_running or 1) > adapter['max_slots']:
         raise Problem('unsupported_feature', f"This adapter accepts at most {adapter['max_slots']} running slots")
-    vision = args.vision != 'off' and pack.get('vision', bool(sizes.get('vision/mmproj')) and adapter['vision'])
+    vision = args.vision != 'off' and pack.get(
+        'vision', (bool(sizes.get('vision/mmproj')) or bool(g.get('vision.block_count'))) and adapter['vision'])
     if args.vision == 'on' and not vision:
         raise Problem('unsupported_feature', 'Dynamic vision requires an image adapter and a projector')
     free = tuple(min(c['free_mib'], c['capacity_mib']) for c in cards)

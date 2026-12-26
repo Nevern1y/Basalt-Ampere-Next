@@ -275,6 +275,9 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    uint64_t host_pinned_bytes = 0;  ///< byte count of `host_pinned`
+    KvArena* host_kv_arena = nullptr; ///< elastic host VMM backing for `host` pools (kv_mode == 1)
+    uint64_t host_max_bytes = 0;     ///< full byte size of `host` pools at max_cells
 };
 
 /// The RoPE cos/sin table (max_cells x n_rot/2 x 2 floats) is identical in every QSA layer.  `with_rope = false` sizes a
@@ -291,6 +294,11 @@ void qsa_set_kv_resident(int64_t cells);
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// Initial and extent granularity (in cells) for elastic host VMM KV pools (kv_mode == 1).
+inline constexpr int64_t kHostKvInitialCells = 16384;
+/// Grow/shrink an elastic host VMM KV pool backing `st.host`. No-op (returns true) when `st.host_kv_arena` is null.
+bool qsa_host_kv_map(QsaState& st, int64_t cells, std::string& err);
+bool qsa_host_kv_unmap(QsaState& st, int64_t cells, std::string& err);
 /// Store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and initializing the
 /// session; default off.
 void qsa_set_kv_int8(bool enabled);

@@ -12,8 +12,8 @@ namespace basalt::core {
 namespace {
 
 constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
-constexpr int kDepth = 16;               // pieces in flight: the readers stay busy while landed ones are copied out
-constexpr int kReaders = 8;              // threads issuing the reads
+constexpr int kReaders = platform::kDefaultDiskReadConcurrency;
+constexpr int kDepth = 2 * kReaders;     // pieces in flight: readers stay busy while landed ones are copied out
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
 

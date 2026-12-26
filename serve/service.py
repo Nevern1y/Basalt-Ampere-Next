@@ -32,6 +32,7 @@ from serve.config import more_samplers_on
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.config import GRAMMAR_DEFAULT
 from serve.monitor import Monitor
+from serve.service_think import ServiceThink, ThinkWatch
 
 
 def meminfo_mib(field: str) -> int | None:
@@ -83,13 +84,17 @@ RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean
 DEBUG = False            # --debug: one line per request plus the raw model text
 
 
-class Service:
+class Service(ServiceThink):
     loading = booting = False                      # a load or wake runs; the start-up load runs
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
     on_loaded = None                                    # called after each weights load or wake this service ran
     external_sleep = False                              # only an explicit wake may take the GPU back
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
+
+    def wrap_up_text(self) -> str:
+        """The wrap-up cue text before closing thinking, or empty when bare closing is configured."""
+        return "" if self.reasoning_wrap_up_mode == "bare" else self.dialect.reasoning_wrap_up
 
     def model_entry(self) -> dict:
         """This model's row in /v1/models."""
@@ -144,6 +149,18 @@ class Service:
     @literals.setter
     def literals(self, value) -> None:
         self._literals = value
+
+    @property
+    def marks(self) -> dict[int, str]:
+        """Framing token ids mapped to private-use marks so Detokenizer keeps literal marker text intact."""
+        if self._marks is None:
+            marks: dict[int, str] = {}
+            for tag in self.dialect.marked_controls:
+                ids = self.tok.encode(tag, parse_special=True)
+                if len(ids) == 1:
+                    marks[ids[0]] = self.dialect.control_mark(tag)
+            self._marks = marks
+        return self._marks
 
     def served_names(self) -> list[str]:
         """The model names a request may use: the one /v1/models lists, and the model file's own name."""
@@ -232,12 +249,15 @@ class Service:
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
+        self.reasoning_wrap_up_mode: str = "model"       # "model" cue or "bare" close when thinking wraps
         self.answer_room: str | int = 0                  # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
+        self.thinking_max_codeblocks: int = 0            # completed fenced code blocks inside reasoning before closing (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
+        self._marks: dict[int, str] | None = None
 
     def share_model_state(self, primary: Service) -> None:
         """Share request bookkeeping across replicas of one model."""
@@ -1542,7 +1562,7 @@ class Service:
             if t == pad and (start is None or (j > 0 and ids[j - 1] == start)):
                 if k == len(counts):                    # more markers than images
                     _refuse_images("the prompt and its images do not match")
-                out += [pad] * counts[k]
+                out += self.dialect.image_ids(self.tok, pad, counts[k])
                 k += 1
             elif t == pad:
                 out += literal
@@ -1679,7 +1699,8 @@ class Service:
             live.thinking = bool(thinking)
         spec = (sampling or {}).get(GRAMMAR_KEY)
         if not thinking and self.grammar_engine and (self.dialect.thinks_in_blocks or (
-                self.dialect.grammar_bans_thinking and isinstance(spec, dict))):
+                (self.dialect.grammar_bans_thinking or (force and self.dialect.closes_message_for_call))
+                and isinstance(spec, dict))):
             # the grammar guard lets a reply think only when the request does: it holds the reply from its first token
             # and never opens a thinking block. A reply of blocks without a grammar gets the one that only forbids
             # thinking
@@ -1690,8 +1711,8 @@ class Service:
         budget_req = sampling
         budget_ready = False
         sampling = self.with_defaults(sampling)
-        parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
-        detok, n, finish = Detokenizer(self.tok), 0, "length"
+        parser = self.dialect.parser_for_prompt(ids, self.tok, thinking, tools, stream_tools=stream_tools, grammar=spec)
+        detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
         thinking_n = 0                                 # tokens written while thinking
         answered = False                               # any content or tool event emitted (for block-structured dialects)
@@ -1848,9 +1869,10 @@ class Service:
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
                     soft_stops = "stop_soon" in inspect.signature(self.engine.generate).parameters
                     closed_early = False                # the thinking was already closed once
+                    thinking_closed, reopen_closes = False, 0
+                    watch = ThinkWatch()
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
-                    run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     for ev in opening:
                         yield "event", ev
@@ -1868,7 +1890,8 @@ class Service:
                             budget_ready = True
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
-                            self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
+                            (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call)
+                            and parser.state in ("between", "header") and thought == 0 and not answered)
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
@@ -1881,12 +1904,14 @@ class Service:
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
                         looped = False                  # the wrap is for a repeated token, not the budget
+                        loop_reason = ""                # why `looped` fired (empty: repeated token)
                         reopened = False                # the wrap is for a second thinking block: write a forced call
                         asked = False                   # the wrap is the client's answer now
                         drained = False                 # the pass ran to the engine's DONE
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
                         ended_thinking = False          # the turn ended inside the thinking
                         opens = False                   # the thinking is over: write the forced call's opening
+                        forced_answer_lead = None       # overrides answer_lead_for(tools) when reopened thinking is closed
                         try:
                             # a held-back tool argument can leave the stream silent for long: ping after a quiet spell
                             last_out = time.monotonic()
@@ -1936,8 +1961,12 @@ class Service:
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
                                         break
-                                    if (force and self.dialect.thinks_in_blocks and not parser.buf
-                                            and not detok.pending() and parser.state in ("between", "content")):
+                                    if (force and ((self.dialect.thinks_in_blocks and not parser.buf
+                                                    and parser.state in ("between", "content"))
+                                                   or (self.dialect.closes_message_for_call
+                                                       and ((parser.state == "content" and not parser.buf)
+                                                            or parser.state == "header")))
+                                            and not detok.pending()):
                                         n -= 1              # the end token is not part of the reply
                                         opens = True
                                         break
@@ -1955,11 +1984,7 @@ class Service:
                                     break
                                 raw_ids.append(t)
                                 seg.append(t)
-                                if parser.state == "reasoning":
-                                    run_n = run_n + 1 if t == run_id else 1
-                                    run_id = t
-                                else:
-                                    run_n = 0
+                                watch.token(t, parser.state == "reasoning")
                                 thinking_n += parser.state == "reasoning"
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
@@ -1989,9 +2014,13 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
                                     break
-                                if (self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens
+                                think_stagnated = watch.stagnated(piece, parser.state == "reasoning",
+                                                                  self.thinking_max_codeblocks)
+                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
+                                    loop_reason = think_stagnated
+                                    watch.reset_fences()
                                     break
                                 if reopen_force:
                                     if any(ev.kind in ("tool_start", "tool_call")
@@ -2005,6 +2034,13 @@ class Service:
                                             wrap = reopened = True   # a second thinking block with nothing said: close it, write the call
                                             break
                                         was_thinking = True
+                                if (thinking_closed and reopen_closes < 2 and parser.state == "reasoning"
+                                        and not parser.buf and not detok.pending()
+                                        and self.dialect.answer_lead_for(None) != self.dialect.answer_lead_for(tools)):
+                                    wrap = looped = True
+                                    forced_answer_lead = self.dialect.answer_lead_for(None)
+                                    reopen_closes += 1
+                                    break
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
@@ -2110,68 +2146,23 @@ class Service:
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
                         # one, so the engine keeps its prefix
                         forced_here = bool(force) and (ended_thinking or wrap)
-                        close_n = 0
                         if ended_thinking:
                             closed_early = True
-                            if self.dialect.thinks_in_blocks and force:
-                                close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
-                                close_n = len(close_ids)
-                                extra = close_ids + self.tok.encode(force, parse_special=True)
-                            else:
-                                extra = self.tok.encode(self.dialect.reasoning_close + (force or self.dialect.answer_lead),
-                                                        parse_special=True)
-                            force = None
-                            if max_new - n - len(extra) < 1:
-                                finish = "stop"
-                                break
-                            print("[server] the model ended while thinking, closing it for an answer", flush=True)
+                            thinking_closed = True
                         elif wrap:
                             budget = None
-                            close = self.dialect.reasoning_close if looped or asked else \
-                                (self.dialect.reasoning_wrap_up or self.dialect.reasoning_close)
-                            def closing(text):
-                                if self.dialect.thinks_in_blocks and force:
-                                    ids = self.tok.encode(text, parse_special=True)
-                                    return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
-                                return [], 0, self.tok.encode(text + (force or self.dialect.answer_lead), parse_special=True)
-                            close_ids, close_n, extra = closing(close)
-                            if close != self.dialect.reasoning_close and (
-                                    max_new - n - len(extra) < 1 or not self.wrap_up_fits(max_new)):
-                                # the wrap-up must not cost the answer its room: a small cap closes the thinking plainly
-                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)
-                            force = None
-                            if max_new - n - len(extra) < 1:
-                                break                   # no room to answer: "length"
-                            if asked:
-                                print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
-                            elif looped:
-                                print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
-                            elif reopened:
-                                print(f"[server] thinking reopened after {thinking_n} tokens with no answer or call, closing it and forcing a call", flush=True)
-                            else:
-                                print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
-                        elif resumed:
-                            extra = []
-                        elif quoted:
-                            # the marker as text, so the prompt does not hand the model its own turn-end token
-                            extra = self.tok.encode(marker, parse_special=False)
-                            if max_new - n - len(extra) < 1:
-                                finish = "stop"
-                                break
-                            print(f"[server] the answer ended inside a quote, continuing after {marker}", flush=True)
-                        else:
-                            # the thinking closed itself: the call opens after the blank line the template puts
-                            # before a call (or after closing an open block on a block-structured dialect)
-                            if self.dialect.thinks_in_blocks and parser.state == "content":
-                                close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
-                                close_n = len(close_ids)
-                                extra = close_ids + self.tok.encode(force, parse_special=True)
-                            else:
-                                text = "\n" * max(0, self.dialect.call_newlines - (len(tail) - len(tail.rstrip("\n")))) + force
-                                extra = self.tok.encode(text, parse_special=True)
-                            force = None
-                            if max_new - n - len(extra) < 1:
-                                break                   # no room for the call: "length"
+                            thinking_closed = True
+                        lead = forced_answer_lead if forced_answer_lead is not None else self.dialect.answer_lead_for(tools)
+                        extra, close_n, force, stop = self._continuation(
+                            ended_thinking=ended_thinking, wrap=wrap, resumed=resumed, quoted=quoted, force=force,
+                            room_left=max_new - n, parser=parser, tail=tail, n=n, thought=thought,
+                            thinking_n=thinking_n, looped=looped, asked=asked, reopened=reopened,
+                            loop_reason=loop_reason, run_n=watch.run_n, marker=marker, answer_lead=lead)
+                        if stop == "stop":
+                            finish = "stop"
+                            break
+                        if stop == "room":
+                            break                       # no room to answer: "length"
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
@@ -2216,6 +2207,8 @@ class Service:
                                 gprompt0 = gprompt0 if gprompt0 is not None else base_len
                             elif opens or forced_here:
                                 gprompt0 = base_len + len(seg) + close_n
+                                if self.dialect.closes_message_for_call and isinstance((sampling or {}).get(GRAMMAR_KEY), dict):
+                                    sampling = {**(sampling or {}), GRAMMAR_KEY: dict(sampling[GRAMMAR_KEY], think=False)}
                             else:
                                 gprompt0 = None
                             if gprompt0 is not None and 0 < gprompt0 < len(prompt):
@@ -2349,7 +2342,7 @@ class Service:
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
         wait_key = object()
         ids = text
-        detok, n, finish = Detokenizer(self.tok), 0, "length"
+        detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
         timings, before, reused0, prompt_ms0 = None, None, None, None

@@ -17,6 +17,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/spin_wait.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -4184,7 +4185,8 @@ private:
     bool join_moe(std::string& err) {
         if (!pend_.on) return true;
         if (pend_.joiner) {   // handed to the joiner: its result
-            while (!jdone_.load(std::memory_order_acquire)) platform::cpu_relax();
+            core::SpinWait wait;
+            while (!jdone_.load(std::memory_order_acquire)) wait();
             pend_.on = false;
             pend_.joiner = false;
             if (!jok_ && err.empty()) err = jerr_;

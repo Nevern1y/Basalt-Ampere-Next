@@ -120,6 +120,16 @@ __global__ void swiglu_scaled_kernel(const float* g, const float* u, const float
     h[i] = gv / (1.0f + expf(-gv)) * uv;
 }
 
+__global__ void swiglu_bf16_kernel(const float* g, const float* u, uint16_t* h, int64_t rows, int64_t width, int64_t ld) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const int64_t r = i / width, c = i % width;
+    const float gv = g[r * ld + c], uv = u[r * ld + c];
+    h[i] = __bfloat16_as_ushort(__float2bfloat16_rn(gv / (1.0f + expf(-gv)) * uv));
+}
+
 __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limit, float* h, int64_t rows,
                                       int64_t width, int64_t ld) {
     pdl_launch_dependents();
@@ -650,17 +660,29 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     // a batch window's row t: its inputs and outputs at row t, its cells those of its segment's session from the segment's
     // first position (the same arithmetic as the segment's own launch)
     int64_t seg_t = t;
+    int64_t seg_cell0 = cell0;
     if constexpr (!std::is_same_v<Segs, NoPrepSegs>) {
-        const AttnBatchMeta& m = *segs.meta;
         int sk = 0;
-        while (sk + 1 < m.n && t >= m.row0[sk + 1]) ++sk;
-        seg_t = t - m.row0[sk];
-        const AttnSegKv& kv = segs.kv[(size_t) sk * (size_t) segs.kv_stride];
-        k_cache = (__half*) kv.kc;
-        v_cache = (__half*) kv.vc;
-        cell0_dev = m.pos0 + sk;
-        q8 = kv.q8;
-        far_kv = kv.far_kv;
+        if constexpr (std::is_same_v<Segs, DevPrepSegs>) {
+            const AttnBatchMeta& m = *segs.meta;
+            while (sk + 1 < m.n && t >= m.row0[sk + 1]) ++sk;
+            seg_t = t - m.row0[sk];
+            const AttnSegKv& kv = segs.kv[(size_t) sk * (size_t) segs.kv_stride];
+            k_cache = (__half*) kv.kc;
+            v_cache = (__half*) kv.vc;
+            cell0_dev = m.pos0 + sk;
+            q8 = kv.q8;
+            far_kv = kv.far_kv;
+        } else {
+            while (sk + 1 < segs.n && t >= segs.row0[sk + 1]) ++sk;
+            seg_t = t - segs.row0[sk];
+            k_cache = (__half*) segs.kc[sk];
+            v_cache = (__half*) segs.vc[sk];
+            cell0_dev = segs.cell0[sk];
+            seg_cell0 = segs.cell_host[sk];
+            q8 = segs.q8[sk];
+            far_kv = segs.far_kv[sk];
+        }
     }
     const int j = blockIdx.y, d = threadIdx.x;
     const bool is_q = j < n_head;
@@ -693,7 +715,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         stf(q_out + (t * n_head + head) * HDW + d, y);
         return;
     }
-    const int64_t c0 = cell0_dev ? (int64_t) *cell0_dev : cell0;
+    const int64_t c0 = cell0_dev ? (int64_t) *cell0_dev : seg_cell0;
     int64_t cell = cap > 0 ? (c0 + seg_t) % cap : c0 + seg_t;
     const bool fa = cell >= far_kv.at;   // a split cache's far cell: its row in the far buffers
     if (fa) cell -= far_kv.at;
@@ -775,6 +797,34 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
     float acc = (base[c] + dr[c / group]) * x[i];
     if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
     out[i] = acc;
+}
+
+__global__ void dyn_conv2_bf16_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base,
+                                      __nv_bfloat16* out, int64_t T, int64_t H, int group, WindowSegs segs) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * H) return;
+    const int64_t t = i / H, c = i % H;
+    const int64_t groups = H / group;
+    const float* dr = dyn + t * ld_dyn;
+    float acc = (base[c] + dr[c / group]) * x[i];
+    if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
+    out[i] = __float2bfloat16_rn(acc);
+}
+
+__global__ void dyn_conv2_add_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base,
+                                     float* out, int64_t T, int64_t H, int group, WindowSegs segs) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * H) return;
+    const int64_t t = i / H, c = i % H;
+    const int64_t groups = H / group;
+    const float* dr = dyn + t * ld_dyn;
+    float acc = (base[c] + dr[c / group]) * x[i];
+    if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
+    out[i] += acc;
 }
 
 // candidate k's score at position p: its log probability plus the selector's dot v (0 without a predecessor)
@@ -1075,6 +1125,13 @@ void swiglu_scaled(const float* g, const float* u, const float* sg, const float*
     check("swiglu_scaled");
 }
 
+void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(swiglu_bf16_kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream, g, u,
+               static_cast<uint16_t*>(h), rows, width, ld_gu);
+    check("swiglu_bf16");
+}
+
 void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64_t rows, int64_t width, int64_t ld_gu,
                     void* stream) {
     if (rows <= 0) return;
@@ -1235,6 +1292,28 @@ void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* 
     check("attn_qk_prepare_segs_dev");
 }
 
+void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
+                          float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
+                          const PrepSegs& segs, void* stream, int hd, bool gated, int64_t cap) {
+    if (segs.n < 1 || segs.n > kWindowSegsMax || segs.row0[segs.n] <= 0 || rope.rot <= 0 || rope.rot > hd || rope.rot % 2 ||
+        (hd != 128 && hd != 256)) {
+        basalt::log::error("basalt", "attn_qk_prepare_segs: invalid arguments");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) segs.row0[segs.n], (unsigned) (n_head + n_kv));
+    const RopeSpec r = rope_tables(rope);
+    const int qs = gated ? 2 * hd : hd;
+    if (hd == 256)
+        launch_pdl(attn_qk_prepare_kernel<256, float, float, PrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs, cap,
+                   (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    else
+        launch_pdl(attn_qk_prepare_kernel<128, float, float, PrepSegs>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs, cap,
+                   (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    check("attn_qk_prepare_segs");
+}
+
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
                           int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv) {
@@ -1260,6 +1339,22 @@ void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* ba
     launch_pdl(dyn_conv2_kernel, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group,
                segs ? *segs : WindowSegs{});
     check("dyn_conv2");
+}
+
+void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
+                    int group, void* stream, const WindowSegs* segs) {
+    if (T <= 0) return;
+    launch_pdl(dyn_conv2_bf16_kernel, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base,
+               reinterpret_cast<__nv_bfloat16*>(out), T, H, group, segs ? *segs : WindowSegs{});
+    check("dyn_conv2_bf16");
+}
+
+void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
+                   int group, void* stream, const WindowSegs* segs) {
+    if (T <= 0) return;
+    launch_pdl(dyn_conv2_add_kernel, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H,
+               group, segs ? *segs : WindowSegs{});
+    check("dyn_conv2_add");
 }
 
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,

@@ -25,6 +25,15 @@ inline PdlState& pdl_state() {
     thread_local PdlState s;
     return s;
 }
+/// Consumes one pending plain-launch slot from the current PdlScope; true when one was consumed.
+inline bool pdl_consume_plain() {
+    PdlState& ps = pdl_state();
+    if (ps.on && ps.plain > 0) {
+        --ps.plain;
+        return true;
+    }
+    return false;
+}
 /// Launches this thread made with the attribute (the caller resets it). On 8.9 nothing increments it.
 inline long& pdl_count() {
     thread_local long n = 0;

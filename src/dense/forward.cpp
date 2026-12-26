@@ -442,13 +442,13 @@ void stage_rows(Model& m, const kernels::KvFar& far_kv, int64_t r0, int64_t r1, 
     const kernels::KvFar& st = m.stage;
     const size_t row = (size_t) m.g.n_kv * m.g.head_dim, o = (size_t) r0 * row, n = (size_t) (r1 - r0) * row;
     if (far_kv.q8.k) {
-        cudaMemcpyAsync(st.q8.k + o, far_kv.q8.k + o, n, cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(st.q8.v + o, far_kv.q8.v + o, n, cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(st.q8.ks + o / 64, far_kv.q8.ks + o / 64, n / 64 * 2, cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(st.q8.vs + o / 64, far_kv.q8.vs + o / 64, n / 64 * 2, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(st.q8.k + o, far_kv.q8.k + o, n, cudaMemcpyDefault, s);
+        cudaMemcpyAsync(st.q8.v + o, far_kv.q8.v + o, n, cudaMemcpyDefault, s);
+        cudaMemcpyAsync(st.q8.ks + o / 64, far_kv.q8.ks + o / 64, n / 64 * 2, cudaMemcpyDefault, s);
+        cudaMemcpyAsync(st.q8.vs + o / 64, far_kv.q8.vs + o / 64, n / 64 * 2, cudaMemcpyDefault, s);
     } else {
-        cudaMemcpyAsync(st.k + o, far_kv.k + o, n * 2, cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(st.v + o, far_kv.v + o, n * 2, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(st.k + o, far_kv.k + o, n * 2, cudaMemcpyDefault, s);
+        cudaMemcpyAsync(st.v + o, far_kv.v + o, n * 2, cudaMemcpyDefault, s);
     }
 }
 

@@ -448,6 +448,16 @@ namespace {
 std::atomic<uint64_t> g_ram_reserve{kDefaultRamReserveBytes};
 }  // namespace
 
+uint64_t default_serve_ram_reserve(uint64_t total_physical) {
+#if defined(_WIN32)
+    if (total_physical >= (24ull << 30)) return 4ull << 30;
+    if (total_physical >= (12ull << 30)) return 3ull << 30;
+#else
+    (void) total_physical;
+#endif
+    return kDefaultRamReserveBytes;
+}
+
 uint64_t ram_reserve() { return g_ram_reserve.load(); }
 
 void set_ram_reserve(uint64_t bytes) { g_ram_reserve = bytes; }
@@ -617,6 +627,7 @@ struct GuardState {
     std::atomic<bool> on{false};
     std::atomic<RamLevel> level{RamLevel::Ok};
     std::atomic<uint64_t> floor{0};
+    std::atomic<uint64_t> avail_fast{UINT64_MAX};
     std::atomic<uint64_t> drops{0};
     std::atomic<bool> paused{false};
     std::mutex mu;         // the reading behind the level
@@ -630,6 +641,7 @@ struct GuardState {
     const void* reclaim_base = nullptr;
     uint64_t reclaim_bytes = 0;
     uint64_t reclaim_cursor = 0;
+    std::atomic<int64_t> last_reclaim_ms{-1};
 #endif
 };
 
@@ -643,6 +655,7 @@ GuardState& guard_state() {
 // Judges the reading `avail` against the floor: sets the level, counts a drop below the floor, logs a change.
 void guard_judge(uint64_t avail) {
     GuardState& g = guard_state();
+    g.avail_fast.store(avail, std::memory_order_release);
     std::lock_guard<std::mutex> judge(g.judge_mu);
     const uint64_t floor = g.floor.load();
     const uint64_t hard = ram_hard_floor(floor);
@@ -690,6 +703,10 @@ void reclaim_view_now(uint64_t target) {
             remaining = std::min(remaining, g.reclaim_bytes);
             const uint64_t span = std::min({remaining, kReclaimChunk, g.reclaim_bytes - g.reclaim_cursor});
             drop_mapped_view(g.reclaim_base, g.reclaim_bytes, g.reclaim_cursor, span);
+            g.last_reclaim_ms.store(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count(),
+                std::memory_order_release);
             g.reclaim_cursor += span;
             if (g.reclaim_cursor == g.reclaim_bytes) g.reclaim_cursor = 0;
             remaining -= span;
@@ -739,6 +756,7 @@ void start_ram_guard(uint64_t floor_bytes) {
                 continue;
             }
             uint64_t avail = available_memory();
+            g.avail_fast.store(avail, std::memory_order_release);
 #if defined(_WIN32)
             const uint64_t floor = g.floor.load();
             // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
@@ -797,9 +815,9 @@ void ram_guard_pause(bool paused) {
 
 #if defined(_WIN32)
 namespace {
-constexpr uint64_t kPrefetchStep = 128ull << 10;
-// Windows of one prefetch ask: bounded so a batch holds at most this much memory ahead of the access.
-constexpr size_t kMaxPrefetchEntries = 512;
+constexpr uint64_t kPrefetchStep = 1ull << 20;
+// Windows of one prefetch ask: bounded to avoid flooding the NVMe queue under low-RAM or parallel reads.
+constexpr size_t kMaxPrefetchEntries = 16;
 
 /// The page size, so a prefetch window starts on a page boundary.
 uintptr_t page_bytes() {
@@ -814,13 +832,30 @@ uintptr_t page_bytes() {
 
 bool read_ahead_enabled() { return true; }
 
+bool read_ahead_throttled() {
+    if (ram_guard_level() != RamLevel::Ok) return true;
+#if defined(_WIN32)
+    GuardState& g = guard_state();
+    const uint64_t floor = g.floor.load(std::memory_order_relaxed);
+    const uint64_t avail = g.avail_fast.load(std::memory_order_acquire);
+    if (floor > 0 && avail < floor + kReclaimLead) return true;
+    const int64_t last = g.last_reclaim_ms.load(std::memory_order_acquire);
+    if (last >= 0) {
+        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now >= last && (now - last) < 2000) return true;
+    }
+#endif
+    return false;
+}
+
 void advise_willneed(const void* p, uint64_t bytes) {
     if (p == nullptr || bytes == 0) return;
     advise_willneed(&p, &bytes, 1);
 }
 
 void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n) {
-    if (addrs == nullptr || sizes == nullptr || n == 0 || !read_ahead_enabled()) return;
+    if (addrs == nullptr || sizes == nullptr || n == 0 || !read_ahead_enabled() || read_ahead_throttled()) return;
     // A view of a file mapping takes its pages one fault at a time as they are touched, so asking for the ranges
     // ahead of the access replaces those faults with large background reads. The entries of one PrefetchVirtualMemory
     // call are read side by side; a call per window would serialize them, so the windows of every range gather into
@@ -838,12 +873,13 @@ void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n) 
             entry.VirtualAddress = (PVOID) a;
             entry.NumberOfBytes = (SIZE_T) std::min<uintptr_t>(kPrefetchStep, end - a);
             if (used == kMaxPrefetchEntries) {
+                if (read_ahead_throttled()) return;
                 (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG) used, entries, 0);
                 used = 0;
             }
         }
     }
-    if (used) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG) used, entries, 0);
+    if (used && !read_ahead_throttled()) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG) used, entries, 0);
 }
 
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
@@ -861,8 +897,10 @@ constexpr uint64_t kAdviseStep = 128ull << 10;
 
 bool read_ahead_enabled() { return true; }
 
+bool read_ahead_throttled() { return ram_guard_level() != RamLevel::Ok; }
+
 void advise_willneed(const void* p, uint64_t bytes) {
-    if (p == nullptr || bytes == 0 || !read_ahead_enabled()) return;
+    if (p == nullptr || bytes == 0 || !read_ahead_enabled() || read_ahead_throttled()) return;
     const long ps = sysconf(_SC_PAGE_SIZE);
     const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096, end = (uintptr_t) p + bytes;
     for (uintptr_t a = (uintptr_t) p & ~(pg - 1); a < end; a += kAdviseStep)
@@ -870,7 +908,7 @@ void advise_willneed(const void* p, uint64_t bytes) {
 }
 
 void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n) {
-    if (addrs == nullptr || sizes == nullptr || n == 0 || !read_ahead_enabled()) return;
+    if (addrs == nullptr || sizes == nullptr || n == 0 || !read_ahead_enabled() || read_ahead_throttled()) return;
     for (size_t i = 0; i < n; ++i) advise_willneed(addrs[i], sizes[i]);
 }
 

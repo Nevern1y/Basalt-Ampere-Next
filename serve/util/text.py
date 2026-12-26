@@ -52,8 +52,9 @@ class Detokenizer:
     """Constant-time incremental decode: token bytes go through an incremental UTF-8 decoder that holds a split
     multi-byte character. A tokenizer without `token_bytes` re-decodes instead."""
 
-    def __init__(self, tok):
+    def __init__(self, tok, marks: dict[int, str] | None = None):
         self.tok, self.ids, self.sent = tok, [], 0
+        self.marks = marks or {}
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
         self._held = False
 
@@ -64,6 +65,8 @@ class Detokenizer:
         return self._held
 
     def push(self, t: int) -> str:
+        if t in self.marks:
+            return self.flush() + self.marks[t]
         if self.inc is not None:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)

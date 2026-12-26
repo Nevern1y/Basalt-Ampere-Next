@@ -74,7 +74,7 @@ int resident_load(Context& context) {
             uint64_t cache_keep =
                 basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin, complement, *context.file_cache);
             if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
-            resident_headroom += cache_keep;
+            resident_headroom += cache_keep + basalt::core::session_host_kv_growth_reserve(ss, avail);
             uint64_t room = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
             if (o.serve && basalt::core::exp_flag("safe_start") == 1 && !o.resident_budget_given && o.resident_soft) {
                 // Zero means an unbounded complement to the source, never pass a zero ceiling.
@@ -115,6 +115,7 @@ int resident_load(Context& context) {
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
+        src.set_pin_reserve(basalt::core::session_host_kv_growth_bytes(ss));
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
                                                      resident_headroom, o.resident_budget, &rank);
         std::string whole_err;

@@ -142,4 +142,17 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
 
+// MXFP8 (type 46: block_mxfp8, 128 values = 4 UE8M0 scales + 128 E4M3 codes = 132 bytes) on tensor cores (native_mmvq_mx.cu).
+void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+void native_mxfp8_mmvq_strided(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ld_y,
+                               int ncols, void* stream);
+void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,
+                            int n_in, int n_out, int ncols, void* stream);
+void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_groups,
+                               int ncols, void* stream);
+void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, const int* list, const int* count, int cap,
+                            int ncols, float* y, void* stream);
+void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
+                                  float cap, void* stream);
+
 } // namespace basalt::kernels

@@ -204,6 +204,8 @@ uint64_t pinnable_memory();
 uint64_t ram_reserve();
 void set_ram_reserve(uint64_t bytes);
 inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
+/// Platform- and machine-sized default reserve for serving when `--ram-reserve-mib` is not passed explicitly.
+uint64_t default_serve_ram_reserve(uint64_t total_physical);
 
 /// The expert bytes one prompt chunk may read from the expert file for the slots it borrows from the GPU cache (the
 /// chunk is sized to stay within it).
@@ -354,6 +356,8 @@ inline bool file_cache_keeps(uint64_t avail, uint64_t arena_bytes, uint64_t read
 
 /// Whether `advise_willneed` asks the OS for anything: it does on both platforms.
 bool read_ahead_enabled();
+/// Whether speculative read-ahead should pause due to RAM pressure or a recent mapped-view reclaim.
+bool read_ahead_throttled();
 /// Asks the OS to start bringing [p, p + bytes) of a mapped file view into memory, without waiting for the access.
 /// A hint, never an error: the system skips what it will not prefetch and says nothing about it, and without the
 /// hint the pages still arrive - one fault at a time, where they are touched.  The range is asked for in 128 KiB

@@ -109,6 +109,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    if (session_host_kv_cells(ss) >= 0 && !session_host_kv_map(ss, pos0 + T, err)) {
+        err = "verify: host KV: " + err;
+        return false;
+    }
     refresh_ar();
     if (!capture(T, err) || !capture_commit(err)) return false;
     DecodeGaps& gm = decode_gaps();

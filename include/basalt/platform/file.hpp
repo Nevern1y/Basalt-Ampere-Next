@@ -90,6 +90,13 @@ int64_t pread(int fd, void* dst, size_t n, uint64_t off);
 /// transferred anything being restarted. False when the file ends first or a read fails.
 bool pread_all(int fd, void* dst, uint64_t n, uint64_t off);
 
+/// Default concurrent disk read streams: bounded on Windows so shared OS/pagefile NVMe drives are not starved.
+#if defined(_WIN32)
+inline constexpr int kDefaultDiskReadConcurrency = 4;
+#else
+inline constexpr int kDefaultDiskReadConcurrency = 8;
+#endif
+
 /// The size of the regular file at `path`, in bytes. False for anything else - a missing file, a directory.
 bool file_size(const std::string& path, uint64_t& out);
 

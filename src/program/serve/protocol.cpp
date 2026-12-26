@@ -165,12 +165,24 @@ bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, siz
         parking_admitted();
         return true;
     }
-    if (a.check == basalt::core::AdmitCheck::Short && need <= UINT64_MAX - floor) {
-        const auto pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled();
-        if (pooled) basalt::platform::release_free_heap();
-        const auto before = a.available;
-        if (!capture_admit(need, floor, &a) && a.check == basalt::core::AdmitCheck::Short)
-            basalt::platform::reclaim_for_capture(need + floor);
+    const auto before = a.available;
+    const auto pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled();
+    if (pooled) basalt::platform::release_free_heap();
+    if (capture_admit(need, floor, &a)) {
+        parking_admitted();
+        return true;
+    }
+    if (a.check == basalt::core::AdmitCheck::Short || a.check == basalt::core::AdmitCheck::BelowGuard) {
+        if (capture_admit_shedding(need, floor)) {
+            parking_admitted();
+            return true;
+        }
+        (void) capture_admit(need, floor, &a);
+    }
+    if (a.check == basalt::core::AdmitCheck::Short &&
+        basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok &&
+        need <= UINT64_MAX - floor) {
+        basalt::platform::reclaim_for_capture(need + floor);
         const bool admitted = capture_admit(need, floor, &a);
         basalt::log::info("basalt serve", "conversation cache: pressure, free %llu -> %llu MiB, need %llu + floor %llu MiB",
                           (unsigned long long)(before >> 20), (unsigned long long)(a.available >> 20),

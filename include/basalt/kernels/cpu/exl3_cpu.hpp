@@ -71,6 +71,9 @@ void exl3_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* 
 struct Exl3Act {
     /// per 16-input tile, the 16 values in the order the kernels' weight pairs meet them (each value twice)
     alignas(64) int16_t qp[kExl3MaxN / 16][32];
+    /// the same 16 values in input order (0 .. 15): the PAIR1 codebook's weight is the value itself, so its kernels
+    /// meet the inputs one by one instead of through the mul1 slot pairs
+    alignas(64) int16_t qi[kExl3MaxN];
     alignas(64) float d[kExl3MaxN / kExl3Had];
     alignas(64) int32_t qs[kExl3MaxN / kExl3Had];   ///< per block, the sum of its int16 values
     float off;
@@ -78,11 +81,45 @@ struct Exl3Act {
 /// qp slot -> the tile input it holds.
 extern const uint8_t kExl3Slot[32];
 void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+/// STQ PAIR1 activation prep: quantizes H (suh * x) directly to signed 15-bit q15 (`|qi| <= 16384`, `d = amax / 16384`).
+void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void stq_prep_blocks(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a);
 /// out[t][r] = inner_r . a[t] for rows [r0, r1), both multiples of 16; `w` is the matrix's trellis.
 void exl3_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
                int r0, int r1);
 /// In place over rows [r0, r1), both multiples of 128: v = H (v) * svh.
 void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1);
+
+// ---- STQ-Trellis (PAIR1) -----------------------------------------------------------------------------------------
+inline constexpr int kStqPairTypeBase = 192;
+inline constexpr int kStqPairMinN = 24;
+inline constexpr int kStqPairMaxN = 64;
+
+inline bool stq_pair_supported(int type) noexcept {
+    if (type < kStqPairTypeBase || type > kStqPairTypeBase + (kStqPairMaxN - kStqPairMinN) / 2) return false;
+    return true;
+}
+inline int stq_pair_n(int type) noexcept { return stq_pair_supported(type) ? kStqPairMinN + 2 * (type - kStqPairTypeBase) : 0; }
+inline size_t stq_pair_matrix_bytes(int type, int64_t n_in, int64_t n_out) noexcept {
+    return (size_t) (n_in * n_out * stq_pair_n(type) / 128);
+}
+inline size_t stq_pair_vec_bytes(int64_t n_embd, int64_t n_ff) noexcept { return exl3_vec_bytes(n_embd, n_ff); }
+
+struct StqPair {
+    uint32_t mult;
+    uint32_t rot;
+    uint32_t mask0, mask1;
+};
+const StqPair& stq_pair_row(int n);
+void stq_decode_pair(uint16_t codeword, const StqPair& p, uint16_t& w0, uint16_t& w1) noexcept;
+void stq_tile_codewords(const uint8_t* tile, int n, uint16_t cw[128]) noexcept;
+void stq_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* out);
+void stq_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
+              int r0, int r1);
+void stq_dense_ref_f64(int type, const uint8_t* w, const uint16_t* suh_f16, const uint16_t* svh_f16, int n_in,
+                       int n_out, const float* x, int ld_x, int nt, float* y, int ld_y);
+void stq_dense_rows_cpu(Exl3Isa isa, int type, const uint8_t* w, const uint16_t* suh_f16, const uint16_t* svh_f16,
+                        int n_in, int n_out, const float* x, int ld_x, int nt, float* y, int ld_y);
 
 /// Gate, up and SwiGLU of one expert blob: ff[t][r] = silu(g) * u over the 128-row blocks that start in [r0, r1);
 /// x[t] is the token's n_embd floats.

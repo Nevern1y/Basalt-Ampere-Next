@@ -1,6 +1,7 @@
 // src/program/grammar/schema.cpp - see schema.hpp. The JSON-schema conversion is a port of llama.cpp's
 // json-schema-to-grammar (schema_convert.cpp, json_schema.cpp); this file adds the tool-call and request grammars.
 #include "basalt/program/grammar/schema.hpp"
+#include "basalt/program/grammar/reply_form.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -63,11 +64,16 @@ const JsonValue* deref(const JsonValue* root, const JsonValue* s) {
 
 }  // namespace
 
-std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err) {
+std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err, const std::string& prefix) {
     JsonValue schema;
     if (!read_json(schema_json, schema, err)) return "";
     try {
-        return schema_document_to_gbnf(build_schema_document(schema));
+        std::string gbnf = schema_document_to_gbnf(build_schema_document(schema));
+        if (!prefix.empty()) {
+            const size_t p = gbnf.find("root ::= ");
+            if (p != std::string::npos) gbnf.insert(p + 9, literal(prefix) + " ");
+        }
+        return gbnf;
     } catch (const std::invalid_argument& e) {
         err = std::string("schema: ") + e.what();
     } catch (const std::runtime_error& e) {
@@ -329,7 +335,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     }
     SchemaConverter c;
     std::string text_rule;
-    std::vector<std::string> fns;
+    std::vector<std::string> fns, fn_names;
     for (size_t ti = 0; ti < tools.items.size(); ++ti) {
         const JsonValue* tool = &tools.items[ti];
         if (const JsonValue* f = tool->is(Type::Object) ? tool->get("function") : nullptr) tool = f;
@@ -380,6 +386,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             for (size_t p = mid.find("{name}"); p != std::string::npos; p = mid.find("{name}", p + quoted.size()))
                 mid.replace(p, 6, quoted);
             fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + mid) + " " + args + " " + literal(form.fn_close)));
+            fn_names.push_back(nm->s);
             continue;
         }
         std::vector<std::string> req_items, opt_items;
@@ -558,13 +565,30 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             else body += "(" + opt_r + " (" + sep + opt_r + ")*)? ";
         }
         }
-        fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + body + literal(form.fn_close)));
+        std::string tail = body + literal(form.fn_close);
+        const bool none_required =
+            std::none_of(all_items.begin(), all_items.end(), [](const ParamItem& it) { return it.req; });
+        if (!form.fn_close_empty.empty() && none_required)
+            tail = "(" + literal(form.fn_close_empty) + " | " + tail + ")";
+        fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + tail));
+        fn_names.push_back(nm->s);
     }
     const std::string one = "(" + join(fns, " | ") + ")";
     const bool shared_block = form.calls_share_block && opt.multiple_calls;
     const std::string call_rule =
         c.add_rule("call", literal(form.call_open) + " " + (shared_block ? one + " ([ \\t\\n]* " + one + ")*" : one) + " " + literal(form.call_close));
     std::string root = opt.multiple_calls && !form.calls_share_block ? call_rule + " ([ \\t\\n]* " + call_rule + ")*" : call_rule;
+    const bool with_head = opt.include_head && !form.call_head.empty();
+    const bool multi_msg = opt.multiple_calls && !form.call_join.empty();
+    if (with_head || multi_msg) {
+        std::vector<std::string> firsts, laters;
+        for (size_t i = 0; i < fns.size(); ++i) {
+            const std::string call_i = c.add_rule("call" + std::to_string(i), literal(form.call_open) + " " + fns[i] + " " + literal(form.call_close));
+            firsts.push_back(with_head ? c.add_rule("first" + std::to_string(i), literal(form.call_head + fn_names[i] + form.call_join_end) + " " + call_i) : call_i);
+            if (multi_msg) laters.push_back(c.add_rule("next" + std::to_string(i), literal(form.call_join + fn_names[i] + form.call_join_end) + " " + call_i));
+        }
+        root = "(" + join(firsts, " | ") + ")" + (multi_msg ? " (" + join(laters, " | ") + ")*" : "");
+    }
     if (!opt.answer_schema.empty()) {
         JsonValue answer;
         if (!read_json(opt.answer_schema, answer, err)) return "";
@@ -630,9 +654,14 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
             collect_names(*tools, out.call_names);
             ToolGrammarOptions opt;
             opt.answer_schema = schema;
+            if (const JsonValue* mp = req.get("parallel"); mp && mp->is(Type::Bool)) opt.multiple_calls = mp->b;
+            else if (const JsonValue* mp2 = req.get("parallel_tool_calls"); mp2 && mp2->is(Type::Bool)) opt.multiple_calls = mp2->b;
             gbnf = tool_call_gbnf(tools->dump(), opt, err);
         } else {
-            gbnf = json_schema_to_gbnf(schema, err);
+            gbnf = json_schema_to_gbnf(schema, err, reply_form().answer_header);
+        }
+        if (const std::string& header = reply_form().answer_header; !header.empty()) {
+            out.triggers.words = out.call_names.empty() ? std::vector{header} : std::vector{header, tool_form().trigger};
         }
     } else if (kind->s == "gbnf") {
         // a grammar written out: the raw-completion API's request field, held from the first generated token
@@ -669,9 +698,15 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
             }
         }
         collect_names(list, out.call_names);
-        gbnf = tool_call_gbnf(list.dump(), ToolGrammarOptions{}, err);
-        if (!tool_form().trigger_pattern.empty()) out.triggers.patterns = {tool_form().trigger_pattern};
-        else out.triggers.words = {tool_form().trigger};
+        ToolGrammarOptions opt;
+        if (const JsonValue* mp = req.get("parallel"); mp && mp->is(Type::Bool)) opt.multiple_calls = mp->b;
+        else if (const JsonValue* mp2 = req.get("parallel_tool_calls"); mp2 && mp2->is(Type::Bool)) opt.multiple_calls = mp2->b;
+        opt.include_head = out.must_call && !out.think && !tool_form().call_head.empty();
+        gbnf = tool_call_gbnf(list.dump(), opt, err);
+        if (!opt.include_head) {
+            if (!tool_form().trigger_pattern.empty()) out.triggers.patterns = {tool_form().trigger_pattern};
+            else out.triggers.words = {tool_form().trigger};
+        }
     } else {
         err = "grammar: unknown kind '" + kind->s + "'";
         return out;

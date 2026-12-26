@@ -88,8 +88,6 @@ uint64_t granularity() {
 
 namespace {
 // Separate backing allocations avoid the driver's single-allocation limit while preserving one address range.
-constexpr uint64_t kHostPieceBytes = 2ull << 30;
-
 bool host_prop(CUmemAllocationProp& prop, size_t& g) {
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 13000
     const Fns& v = fns();
@@ -200,6 +198,36 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     access.location.id = dev;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     if (v.set_access(p, (size_t) bytes, &access, 1) != CUDA_SUCCESS) {
+        v.unmap(p, (size_t) bytes);
+        v.release(h);
+        return 0;
+    }
+    return (unsigned long long) h;
+}
+
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
+    const Fns& v = fns();
+    CUmemAllocationProp prop{};
+    size_t g = 0;
+    if (!v.ok || va == nullptr || bytes == 0 || bytes > kHostPieceBytes || !host_prop(prop, g) || bytes % g != 0)
+        return 0;
+    const int dev = current_device();
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    CUmemGenericAllocationHandle h = 0;
+    if (const CUresult r = v.create(&h, (size_t) bytes, &prop, 0); r != CUDA_SUCCESS) {
+        if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+        return 0;
+    }
+    if (v.map(p, (size_t) bytes, 0, h, 0) != CUDA_SUCCESS) {
+        v.release(h);
+        return 0;
+    }
+    CUmemAccessDesc access[2] = {
+        {prop.location, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
+        {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
+    };
+    if (v.set_access(p, (size_t) bytes, access, 2) != CUDA_SUCCESS) {
         v.unmap(p, (size_t) bytes);
         v.release(h);
         return 0;

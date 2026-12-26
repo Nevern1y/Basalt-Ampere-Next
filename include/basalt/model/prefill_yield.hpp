@@ -15,7 +15,7 @@ struct PrefillYield {
 
 /// Keep the original partition when a read continues: balancing the remainder would move its chunk boundaries.
 inline int prefill_chunk_rows(int tokens, int capacity, int resumed = 0) {
-    if (resumed > 0) return resumed;
+    if (resumed > 0 && resumed <= capacity) return resumed;
     const int chunks = (tokens + capacity - 1) / capacity;
     return (tokens + chunks - 1) / chunks;
 }

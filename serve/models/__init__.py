@@ -23,6 +23,9 @@ class Dialect:
     answer_lead = ""                        # opens the next block after reasoning_close when no tool call is forced
     reasoning_ban = ""                      # token text banned via logit_bias after a forced close so thinking cannot reopen
     forced_call_ends_reply = False          # a named tool_choice ends the reply after its one call
+    closes_message_for_call = False         # a call opens a new message: the open one ends first
+    marked_controls: tuple[str, ...] = ()   # framing tokens the detokenizer marks by id so literal text stays text
+    late_system = False                     # the template writes a system turn wherever the conversation holds one
     nothink_lead = ""                       # text between a no-thinking prompt and a forced call's opening
     call_newlines = 2                       # newlines the model writes between its thinking and a call
     image_pad = "<|image_pad|>"             # the prompt token that stands for one row of an image's embeddings
@@ -31,6 +34,7 @@ class Dialect:
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
+    vision_layers_key = ""                  # gguf_kv key naming the embedded tower's layer count (else vision/mmproj)
     has_builtin_template = False            # the dialect constructs prompts without a pack Jinja template
     strict_literals = False                 # message text never keeps a control tag (an encoder that reads it all as data)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
@@ -62,10 +66,36 @@ class Dialect:
         `source`. `source` is the model's exported template text, which a dialect may ignore."""
         raise NotImplementedError
 
+    def format_kwargs(self, response_format) -> dict:
+        """Template kwargs implied by the request's response_format (empty by default)."""
+        return {}
+
+    def openai_to_messages(self, req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+        """OpenAI Chat Completions -> (template messages, tools, template kwargs)."""
+        from serve.frontend import openai_to_messages
+        return openai_to_messages(req, late_system=self.late_system)
+
+    def image_ids(self, tok, pad: int, rows: int) -> list[int]:
+        """Token ids standing for an image's `rows` embeddings."""
+        return [pad] * rows
+
+    def control_mark(self, tag: str) -> str:
+        """The private-use mark replacing a token in `marked_controls`."""
+        return tag
+
+    def answer_lead_for(self, tools) -> str:
+        """The text opening the next block after reasoning_close, given the request's tools."""
+        return self.answer_lead
+
     def parser(self, thinking: bool, tools: list[dict] | None, stream_tools: bool = True):
         """An incremental output parser: `feed(text)` and `finish()` return events; `state` and `buf` tell the
         server where it is."""
         raise NotImplementedError
+
+    def parser_for_prompt(self, prompt, tokenizer, thinking: bool, tools: list[dict] | None,
+                          stream_tools: bool = True, grammar=None):
+        """Output parser aware of the prompt and active grammar (defaults to `parser`)."""
+        return self.parser(thinking, tools, stream_tools=stream_tools)
 
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
@@ -104,6 +134,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()
+    if arch == "museglimmer":
+        from serve.models.museglimmer import MuseGlimmer
+        return MuseGlimmer()
     if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
         from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, is_qwen4_template

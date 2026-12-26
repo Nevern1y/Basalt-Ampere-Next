@@ -1,6 +1,7 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/spin_wait.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -13,6 +14,9 @@
 #include <chrono>
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
+#if defined(_WIN32)
+#include "basalt/platform/win.hpp"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -153,6 +157,10 @@ void ExpertPool::publish() {
 }
 
 void ExpertPool::worker(int id) {
+#if defined(_WIN32)
+    // Keep worker threads slightly below normal so DWM, input, and UI threads preempt them without stutter.
+    (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     uint32_t seen = 0;
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction: a
     // `set_active_workers` before the first batch waits for `parked_ == n_` and would otherwise never return.
@@ -245,8 +253,9 @@ void ExpertPool::wait_parked(const char* what) {
     hstate_.store(kWaitParked, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     StallClock clock;
+    basalt::core::SpinWait wait;
     while (parked_.load(std::memory_order_acquire) != (uint32_t) n_) {
-        basalt::platform::cpu_relax();
+        wait();
         if (clock.expired(parked_.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
                                  "so the server can start it again",
@@ -260,10 +269,11 @@ void ExpertPool::wait_done(int n) {
     hstate_.store(kWaitDone, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     StallClock clock;
+    basalt::core::SpinWait wait;
     for (;;) {
         const uint32_t d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
-        basalt::platform::cpu_relax();
+        wait();
         if (clock.expired(d)) {                                       // progress restarts the clock
             basalt::log::error("basalt", "the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
                                  "stopping the engine so the server can start it again",
@@ -275,8 +285,9 @@ void ExpertPool::wait_done(int n) {
 
 void ExpertPool::wait_ready(int e) {
     StallClock clock;
+    basalt::core::SpinWait wait;
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-        basalt::platform::cpu_relax();
+        wait();
         if (clock.expired(done_.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the batch did not finish "
                                  "(%u of %d tasks done, %u of %d workers parked) - stopping the engine so the server can "
@@ -431,10 +442,12 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
     StallClock clock;
     const uint32_t gu_tasks = (uint32_t) (fused_n_ * group_gu_parts_);
     bool loaded = false;
+    basalt::core::SpinWait wait;
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
         int g = 0, i = -1;
         for (; g < n_groups_ && i < 0; ++g) i = claim_from(ghead_[g].h, epoch, gu_tasks);
         if (i >= 0) {
+            wait = basalt::core::SpinWait{};
             run_group_task(g - 1, i, epoch);
             done_.fetch_add(1, std::memory_order_release);
             continue;
@@ -444,7 +457,7 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
             loaded = true;
             continue;
         }
-        basalt::platform::cpu_relax();
+        wait();
         if (clock.expired(done_.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the grouped batch did "
                                  "not finish (%u of %d tasks done) - stopping the engine so the server can start it again",

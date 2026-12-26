@@ -14,6 +14,8 @@ namespace basalt::program::grammar {
 struct ReplyForm {
     std::string think_open = "<think>", think_close = "</think>";
     std::string header, answer_open;
+    /// A reply of messages, each with its recipient in front: the text that opens the answer's message.
+    std::string answer_header;
 };
 
 /// The running model's form (the default until a model sets its own); vocab_from_pack reads it.

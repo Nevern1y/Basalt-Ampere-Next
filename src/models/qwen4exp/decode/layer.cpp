@@ -1,6 +1,7 @@
 
 // src/models/qwen4exp/decode/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -33,6 +34,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <exception>
 #include <cuda_runtime.h>
@@ -443,7 +445,15 @@ struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>   
 namespace {
 // KV streaming: 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
-uint64_t g_kv_host_bytes = 0;
+std::atomic<uint64_t> g_kv_host_bytes{0};
+void kv_host_bytes_add(uint64_t n) {
+    if (n > 0) g_kv_host_bytes.fetch_add(n, std::memory_order_relaxed);
+}
+void kv_host_bytes_sub(uint64_t n) {
+    if (n == 0) return;
+    uint64_t cur = g_kv_host_bytes.load(std::memory_order_relaxed);
+    while (!g_kv_host_bytes.compare_exchange_weak(cur, cur >= n ? cur - n : 0, std::memory_order_relaxed)) {}
+}
 // the elastic KV's floor (0: off)
 int64_t g_kv_elastic = 0;
 bool g_kv_lazy = false;
@@ -493,7 +503,7 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident_min() { return 20480; }
-uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes.load(std::memory_order_relaxed); }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
@@ -745,39 +755,90 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = basalt::kernels::KvHostPools{};
+    st.host_pinned_bytes = 0;
+    st.host_max_bytes = 0;
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * basalt::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
-        uint8_t* h = nullptr;
-        uint8_t* d = nullptr;
-        if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
-            if (h != nullptr) cudaFreeHost(h);
-            qsa_state_release(st);
-            // the driver may pin only a small amount of host memory in all, which is less than a long context of
-            // 8-bit KV needs
-            if (p.mode == 1) basalt::log::error("basalt", "KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
-                                 "(%.2f GiB pinned so far) - lower the context, or run without --kv-resident)", (double) bytes / 1073741824.0,
-                                 (double) g_kv_host_bytes / 1073741824.0);
-            return 0;
+        st.host_max_bytes = bytes;
+        bool elastic_ok = false;
+        if (p.mode == 1 && vmm::host_granularity() > 0) {
+            const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
+            std::vector<uint64_t> hp;
+            if (st.kv_k8v5) hp = {pr * k80_row, pr * q51_row};
+            else if (st.kv_q4) hp = {pr * q4_row, pr * q4_row};
+            else if (st.kv_int8)
+                hp = {pr * s.head_dim, pr * s.head_dim, pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2,
+                      pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2};
+            else hp = {pr * s.head_dim * 2, pr * s.head_dim * 2};
+            std::string herr;
+            KvArena* ha = new KvArena();
+            const int64_t init_cells = std::min<int64_t>(max_cells, kHostKvInitialCells);
+            if (ha->open_host(hp, pages, s.page_size, herr)) {
+                ha->set_extent_cells(kHostKvInitialCells);
+                if (ha->map(init_cells, herr)) {
+                    st.host_kv_arena = ha;
+                    kv_host_bytes_add(ha->mapped_bytes());
+                    if (st.kv_k8v5) {
+                        st.host.k_q80 = ha->array(0);
+                        st.host.v_q51 = ha->array(1);
+                    } else if (st.kv_q4) {
+                        st.host.k_q4 = ha->array(0);
+                        st.host.v_q4 = ha->array(1);
+                    } else if (st.kv_int8) {
+                        st.host.k_q = (int8_t*) ha->array(0);
+                        st.host.v_q = (int8_t*) ha->array(1);
+                        st.host.k_scale = (uint16_t*) ha->array(2);
+                        st.host.v_scale = (uint16_t*) ha->array(3);
+                    } else {
+                        st.host.k_pool = (uint16_t*) ha->array(0);
+                        st.host.v_pool = (uint16_t*) ha->array(1);
+                    }
+                    elastic_ok = true;
+                } else {
+                    basalt::log::warn("basalt", "KV streaming: elastic host VMM initial map failed (%s); "
+                                      "falling back to pinned allocation", herr.c_str());
+                    delete ha;
+                }
+            } else {
+                basalt::log::warn("basalt", "KV streaming: elastic host VMM open failed (%s); "
+                                  "falling back to pinned allocation", herr.c_str());
+                delete ha;
+            }
         }
-        st.host_pinned = h;
-        g_kv_host_bytes += bytes;
-        Cursor hc{d};
-        if (st.kv_k8v5) {
-            st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
-            st.host.v_q51 = hc.take<uint8_t>(hrows * q51_row);
-        } else if (st.kv_q4) {
-            st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
-            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
-        } else if (st.kv_int8) {
-            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
-            st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
-        } else {
-            st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
-            st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+        if (!elastic_ok) {
+            uint8_t* h = nullptr;
+            uint8_t* d = nullptr;
+            if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+                if (h != nullptr) cudaFreeHost(h);
+                qsa_state_release(st);
+                // the driver may pin only a small amount of host memory in all, which is less than a long context of
+                // 8-bit KV needs
+                if (p.mode == 1) basalt::log::error("basalt", "KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
+                                     "(%.2f GiB pinned so far) - lower the context, or run without --kv-resident)", (double) bytes / 1073741824.0,
+                                     (double) g_kv_host_bytes.load(std::memory_order_relaxed) / 1073741824.0);
+                return 0;
+            }
+            st.host_pinned = h;
+            st.host_pinned_bytes = bytes;
+            kv_host_bytes_add(bytes);
+            Cursor hc{d};
+            if (st.kv_k8v5) {
+                st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
+                st.host.v_q51 = hc.take<uint8_t>(hrows * q51_row);
+            } else if (st.kv_q4) {
+                st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
+                st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+            } else if (st.kv_int8) {
+                st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
+                st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
+                st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
+                st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
+            } else {
+                st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
+                st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+            }
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
@@ -816,16 +877,48 @@ int64_t qsa_kv_elastic() { return g_kv_elastic; }
 void qsa_set_kv_lazy(bool lazy) { g_kv_lazy = lazy; }
 void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 
+bool qsa_host_kv_map(QsaState& st, int64_t cells, std::string& err) {
+    if (st.host_kv_arena == nullptr) return true;
+    cells = std::clamp<int64_t>(cells, 0, st.max_cells);
+    if (cells <= st.host_kv_arena->cells()) return true;
+    const uint64_t before = st.host_kv_arena->mapped_bytes();
+    const bool ok = st.host_kv_arena->map(cells, err);
+    const uint64_t after = st.host_kv_arena->mapped_bytes();
+    if (after >= before) kv_host_bytes_add(after - before);
+    else kv_host_bytes_sub(before - after);
+    return ok;
+}
+
+bool qsa_host_kv_unmap(QsaState& st, int64_t cells, std::string& err) {
+    if (st.host_kv_arena == nullptr) return true;
+    const int64_t floor_cells = std::min<int64_t>(st.max_cells, kHostKvInitialCells);
+    cells = std::clamp<int64_t>(cells, floor_cells, st.max_cells);
+    const uint64_t before = st.host_kv_arena->mapped_bytes();
+    const bool ok = st.host_kv_arena->unmap(cells, err);
+    const uint64_t after = st.host_kv_arena->mapped_bytes();
+    if (before >= after) kv_host_bytes_sub(before - after);
+    return ok;
+}
+
 void qsa_state_release(QsaState& st) {
     delete st.kv_arena;
     st.kv_arena = nullptr;
+    if (st.host_kv_arena != nullptr) {
+        kv_host_bytes_sub(st.host_kv_arena->mapped_bytes());
+        delete st.host_kv_arena;
+        st.host_kv_arena = nullptr;
+        st.host = basalt::kernels::KvHostPools{};
+    }
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }
     if (st.host_pos != nullptr) { cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
     if (st.host_pinned != nullptr) {
+        kv_host_bytes_sub(st.host_pinned_bytes);
+        st.host_pinned_bytes = 0;
         cudaFreeHost(st.host_pinned);
         st.host_pinned = nullptr;
         st.host = basalt::kernels::KvHostPools{};
     }
+    st.host_max_bytes = 0;
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
@@ -963,6 +1056,11 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
         return false;
     }
     if (cell1 == cell0) return true;
+    if (dst.kv_mode == 1 && dst.host_kv_arena != nullptr && !qsa_host_kv_map(dst, cell1, err)) return false;
+    if (src.kv_mode == 1 && src.host_kv_arena != nullptr && src.host_kv_arena->cells() < cell1) {
+        err = "a QSA state copy reads past backed host KV cells";
+        return false;
+    }
     // the pools, page by page: each array holds a page's rows (kv heads x page cells) back to back
     const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
     const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;

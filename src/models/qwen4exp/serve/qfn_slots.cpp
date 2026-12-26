@@ -35,13 +35,25 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v.ple.prev = v.ple_prev;
 }
 
+namespace {
+template <class BSlots, class Stages>
+size_t stage_count(const BSlots& bslot_ss, const Stages& stages) {
+    return bslot_ss.empty() ? stages.size() + 1 : bslot_ss.size();
+}
+template <class BSlots, class Stages>
+basalt::core::SessionState& stage_session(BSlots& bslot_ss, basalt::core::SessionState& ss, Stages& stages, size_t k,
+                                          int b) {
+    return bslot_ss.empty() ? (k == 0 ? ss : stages[k - 1]->ss) : *bslot_ss[k][(size_t) b];
+}
+}  // namespace
+
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
     if (solo_b_ == b && !ver.wait_commit(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
-    const size_t n_stage = bslot_ss.empty() ? stages.size() + 1 : bslot_ss.size();
+    const size_t n_stage = stage_count(bslot_ss, stages);
     for (size_t k = 0; k < n_stage; ++k) {
-        basalt::core::SessionState& u = bslot_ss.empty() ? (k == 0 ? ss : stages[k - 1]->ss) : *bslot_ss[k][(size_t) b];
+        basalt::core::SessionState& u = stage_session(bslot_ss, ss, stages, k, b);
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         if (k == 0 && df_on) {   // an early snapshot must not contain stale rows of a different conversation
             const auto ring = dflash2.checkpoint_region(b);
@@ -87,6 +99,17 @@ int64_t QfnEngine::slot_cells(const basalt::core::SessionState& u, int64_t posit
 }
 
 Result QfnEngine::slot_kv_back(int b, int64_t positions) {
+    const size_t n_stage = stage_count(bslot_ss, stages);
+    for (size_t k = 0; k < n_stage; ++k) {
+        basalt::core::SessionState& st_u = stage_session(bslot_ss, ss, stages, k, b);
+        const int64_t need_k = cells_needed(st_u, positions);
+        const int64_t host_have = basalt::core::session_host_kv_cells(st_u);
+        if (host_have >= 0 && need_k > host_have) {
+            std::string he;
+            if (!basalt::core::session_host_kv_map(st_u, need_k, he))
+                return {Status::Refused, "host KV: " + he};
+        }
+    }
     if (kv_floor <= 0) return {};
     basalt::core::SessionState& u = slot_state(b);
     const int64_t need = cells_needed(u, positions);
@@ -103,6 +126,25 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
+    const size_t n_stage = stage_count(bslot_ss, stages);
+    bool drained = false;
+    for (size_t k = 0; k < n_stage; ++k) {
+        basalt::core::SessionState& st_u = stage_session(bslot_ss, ss, stages, k, b);
+        const int64_t host_have = basalt::core::session_host_kv_cells(st_u);
+        if (host_have < 0) continue;
+        const int64_t floor_cells = std::min<int64_t>(st_u.max_cells, basalt::core::kHostKvInitialCells);
+        const int64_t target_host = std::max<int64_t>(positions <= 0 ? 0 : cells_needed(st_u, positions), floor_cells);
+        if (target_host >= host_have) continue;
+        if (!drained) {
+            if (!ver.wait_commit(e)) {
+                basalt::log::warn("basalt serve", "host KV trim: %s", e.c_str());
+                break;
+            }
+            drained = true;
+        }
+        if (!basalt::core::session_host_kv_unmap(st_u, target_host, e))
+            basalt::log::warn("basalt serve", "host KV trim: %s", e.c_str());
+    }
     if (kv_floor <= 0) return;
     basalt::core::SessionState& u = slot_state(b);
     const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;

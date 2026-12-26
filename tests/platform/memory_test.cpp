@@ -70,6 +70,14 @@ int ram_reserve_cases() {
     };
     const double G = 1073741824.0;
     check("the default reserve", ram_reserve() / G, 2.0);
+#if defined(_WIN32)
+    check("default_serve_ram_reserve 8 GiB", default_serve_ram_reserve(gib(8)) / G, 2.0);
+    check("default_serve_ram_reserve 16 GiB", default_serve_ram_reserve(gib(16)) / G, 3.0);
+    check("default_serve_ram_reserve 32 GiB", default_serve_ram_reserve(gib(32)) / G, 4.0);
+    check("default_serve_ram_reserve 64 GiB", default_serve_ram_reserve(gib(64)) / G, 4.0);
+#else
+    check("default_serve_ram_reserve 32 GiB (non-win)", default_serve_ram_reserve(gib(32)) / G, 2.0);
+#endif
     set_ram_reserve(gib(3));
     check("--ram-reserve-mib 3072", ram_reserve() / G, 3.0);
     set_ram_reserve(kDefaultRamReserveBytes);
@@ -333,6 +341,12 @@ int guard_reclaim_cases() {
     }
     report("handed to the guard, reading within the lead", given, !measured || given < 0.1);
     report("given back, the bytes read as written", -1.0, intact());
+#if defined(_WIN32)
+    if (measured && given < 0.1 && !read_ahead_throttled()) {
+        std::printf("read_ahead_throttled: FAILED (expected true right after mapped-view reclaim)\n");
+        fail = 1;
+    }
+#endif
 
     ram_guard_reclaim_view(nullptr, 0);
     touch();
@@ -859,7 +873,12 @@ int thp_budget_cases() {
 }  // namespace
 
 int main() {
-    int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
+    int fail_init = 0;
+    if (basalt::platform::read_ahead_throttled()) {
+        std::printf("read_ahead_throttled: FAILED (expected false when idle)\n");
+        fail_init = 1;
+    }
+    int fail_keeps = fail_init | file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
                     hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases();

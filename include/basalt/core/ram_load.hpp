@@ -33,8 +33,9 @@ struct RamPin {
 };
 
 /// `register_bytes` 0 skips the driver.  `device`: receives the mapped alias, a range with none counting as refused.
+/// `pin_reserve_extra` keeps that many bytes of the adapter's non-local pin budget free for later dynamic host KV.
 RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device = nullptr);
+               const uint8_t** device = nullptr, uint64_t pin_reserve_extra = 0);
 void unpin_ram(void* base, const RamPin& pin);
 
 /// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.
@@ -48,8 +49,9 @@ public:
     RamAllocation(const RamAllocation&) = delete;
     RamAllocation& operator=(const RamAllocation&) = delete;
     /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
-    /// ordinary memory with transparent huge pages (see pin_reaches_cma).
-    bool allocate(uint64_t bytes, bool pin = true, bool huge = true);
+    /// ordinary memory with transparent huge pages (see pin_reaches_cma).  `pin_reserve_extra` leaves headroom in the
+    /// adapter's non-local budget for later dynamic host KV allocations.
+    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, uint64_t pin_reserve_extra = 0);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
@@ -62,8 +64,11 @@ private:
 };
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device = nullptr);
-std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped);
+               const uint8_t** device = nullptr, uint64_t pin_reserve_extra = 0);
+std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped,
+                                  uint64_t pin_reserve_extra = 0);
+std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped,
+                                  uint64_t pin_reserve_extra = 0);
 
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);

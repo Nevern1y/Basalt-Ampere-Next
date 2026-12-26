@@ -1,6 +1,7 @@
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
+#include "basalt/core/kv_arena.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -277,9 +278,11 @@ struct SessionState {
     size_t gdn_floats = 0;                       // per layer
     std::vector<uint16_t*> kc, vc;               // per attention layer: [cell][n_kv][head_dim] fp16 (null with int8)
     std::vector<kernels::KvInt8> kq;             // per attention layer: the int8 cache ({} with fp16)
-    // per attention layer, with K/V streaming: the cells from Options::kv_resident on, in page-locked host memory
-    // (device-mapped); {} without.  kc/vc/kq then hold only the first kv_resident cells
+    // per attention layer, with K/V streaming: the cells from Options::kv_resident on, in elastic host VMM memory
+    // (or page-locked fallback); {} without.  kc/vc/kq then hold only the first kv_resident cells
     std::vector<kernels::KvFar> far_kv;
+    std::unique_ptr<core::KvArena> far_arena;
+    int64_t far_near_cells = 0;
     void* far_host = nullptr;
     // the row of the window scratch's GDN rows (WindowScratch::rec_qkv ...) where the last window put its rows, until its commit
     int rec_row = 0;

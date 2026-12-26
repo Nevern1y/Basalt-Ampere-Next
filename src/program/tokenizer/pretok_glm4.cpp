@@ -18,8 +18,6 @@ namespace basalt::program::tokenizer {
 
 namespace {
 
-constexpr uint32_t kOutOfRange = 0xFFFFFFFFu;
-
 }  // namespace
 
 void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {

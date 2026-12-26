@@ -130,6 +130,7 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
 bool backed(const QsaState& st, const Layout& l, std::string& error) {
     int64_t have = st.kv_arena ? st.kv_arena->cells() : l.cells;
     if (st.kv_group) have = std::min(have, st.kv_group->cells());
+    if (st.host_kv_arena) have = std::min(have, st.host_kv_arena->cells());
     if (have >= l.cells) return true;
     error = "conversation snapshot: " + std::to_string((long long) l.cells) + " cells to copy, " +
             std::to_string((long long) have) + " backed";
@@ -238,7 +239,14 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         dst[i]->resize_for_overwrite(sizes[i]);   // every new byte is copied in below
         size_t page = 0, stride = 0;
         page_span(st, l, sizes[i], i, page, stride);
+        const bool host_direct = st.host_kv_arena != nullptr && i < 4;
         if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                if (host_direct) {
+                    if (!n) return true;
+                    if (!p || !src[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+                    std::memcpy(p, static_cast<const uint8_t*>(src[i]) + at, n);
+                    return true;
+                }
                 return paged_transfer(false, src[i], page, stride, p, n, at, error);
             })) return false;
         if (reused_bytes) *reused_bytes += keep;
@@ -297,7 +305,14 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     for (size_t i = 0; i < src.size(); ++i) {
         size_t page = 0, stride = 0;
         page_span(st, l, src[i]->size(), i, page, stride);
+        const bool host_direct = st.host_kv_arena != nullptr && i < 4;
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                if (host_direct) {
+                    if (!n) return true;
+                    if (!p || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+                    std::memcpy(static_cast<uint8_t*>(dst[i]) + at, p, n);
+                    return true;
+                }
                 return paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), n, at, error);
             })) return false;
     }

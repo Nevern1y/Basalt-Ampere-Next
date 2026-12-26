@@ -96,9 +96,12 @@ public:
     ~Context();
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
+    /// Same upper bound as `max_fixup_bytes` (kept for cross-model adapter compatibility).
+    static size_t fixup_bytes(int device) { return max_fixup_bytes(device); }
     /// Pre-allocate the stream-k fixup scratch buffer so first prefill never calls late cudaMalloc.
     /// Returns false on OOM without aborting (launches fall back to zero-scratch xy-tiling).
     bool reserve(std::string* err = nullptr);
+    bool reserve_fixup() { return reserve(); }
     /// Expose raw pool allocation test hook (returns nullptr on failure without aborting).
     bool try_alloc_scratch_for_test(size_t bytes);
     void run(const Product& p, void* stream);

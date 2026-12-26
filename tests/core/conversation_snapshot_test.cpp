@@ -1,6 +1,7 @@
 #include <algorithm>
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include <cuda_runtime.h>
@@ -8,6 +9,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -388,6 +390,97 @@ int main() {
     for (int experts : {256,512}) {
         full_session(3,0,experts);
         full_session(5,0,experts);
+    }
+    if (basalt::core::vmm::host_granularity() > 0) {
+        const auto s = qsa_real_shapes();
+        ModelGeometry g;
+        const int64_t pages = 4096;
+        const int64_t max_cells = pages * s.page_size;
+        const uint64_t pr = (uint64_t) g.n_head_kv * s.page_size;
+        const std::vector<uint64_t> hp = {
+            pr * g.head_dim,
+            pr * g.head_dim,
+            pr * (g.head_dim / 64) * 2,
+            pr * (g.head_dim / 64) * 2,
+        };
+        KvArena ha;
+        std::string err;
+        check(ha.open_host(hp, pages, s.page_size, err), "host KV arena open_host");
+        ha.set_extent_cells(1024);
+        check(ha.map(100, err) && ha.cells() >= 100, "host KV arena map prefix");
+        QsaState st;
+        st.kv_mode = 1;
+        st.kv_int8 = true;
+        st.n_pages = pages;
+        st.n_slots = 4;
+        st.max_cells = max_cells;
+        st.idx_pooled_rows = max_cells / s.idx_block + 2;
+        st.host_kv_arena = &ha;
+        st.host.k_q = (int8_t*) ha.array(0);
+        st.host.v_q = (int8_t*) ha.array(1);
+        st.host.k_scale = (uint16_t*) ha.array(2);
+        st.host.v_scale = (uint16_t*) ha.array(3);
+        void* d_idx = nullptr;
+        void* d_pt = nullptr;
+        void* d_sb = nullptr;
+        void* d_ss = nullptr;
+        void* d_sr = nullptr;
+        void* d_mb = nullptr;
+        void* d_ms = nullptr;
+        void* d_ctl = nullptr;
+        cuda_check(cudaMalloc(&d_idx, (size_t) st.idx_pooled_rows * g.idx_key_dim * 4));
+        cuda_check(cudaMalloc(&d_pt, (size_t) st.n_pages * 4));
+        cuda_check(cudaMalloc(&d_sb, (size_t) st.n_slots * 4));
+        cuda_check(cudaMalloc(&d_ss, (size_t) st.n_slots * 4));
+        cuda_check(cudaMalloc(&d_sr, (size_t) st.n_slots * 4));
+        cuda_check(cudaMalloc(&d_mb, (size_t) st.n_slots * 4));
+        cuda_check(cudaMalloc(&d_ms, (size_t) st.n_slots * 4));
+        cuda_check(cudaMalloc(&d_ctl, (size_t) kKvCtlInts * 4));
+        st.idx_pooled = (float*) d_idx;
+        st.page_table = (int32_t*) d_pt;
+        st.map = KvStreamMap{(int32_t*) d_pt, (int32_t*) d_sb, (int32_t*) d_ss, (int32_t*) d_sr,
+                             (int32_t*) d_mb, (int32_t*) d_ms, (int32_t*) d_ctl, st.n_pages, st.n_slots};
+        const int64_t upto = 100;
+        const int64_t backed_cells = ha.cells();
+        if (backed_cells < max_cells) {
+            ConversationKv too_far;
+            check(!conversation_kv_save(too_far, st, g, backed_cells + s.page_size, true, err),
+                  "host KV arena rejects save past backed cells");
+        }
+        const int64_t rounded = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
+        const size_t data_n = (size_t) rounded * g.n_head_kv * g.head_dim;
+        const size_t scale_n = (size_t) rounded * g.n_head_kv * (g.head_dim / 64) * 2;
+        const size_t idx_n = (size_t) (upto / s.idx_block + 1) * g.idx_key_dim * 4;
+        auto fill_host = [&](uint8_t salt) {
+            for (size_t i = 0; i < 4; ++i) {
+                const size_t n = i < 2 ? data_n : scale_n;
+                uint8_t* p = ha.array(i);
+                for (size_t j = 0; j < n; ++j) p[j] = (uint8_t) (salt + i * 29 + j * 5);
+            }
+            std::vector<uint8_t> idx(idx_n);
+            for (size_t j = 0; j < idx_n; ++j) idx[j] = (uint8_t) (salt + 17 + j * 3);
+            cuda_check(cudaMemcpy(st.idx_pooled, idx.data(), idx.size(), cudaMemcpyHostToDevice));
+        };
+        fill_host(41);
+        ConversationKv snap_a, snap_inc, snap_restored;
+        check(conversation_kv_save(snap_a, st, g, upto, true, err), "host KV arena save A");
+        snap_inc = snap_a;
+        size_t reused = 0;
+        // Mutate tail past token 64 and verify incremental save reuses [0, 64) exactly
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t per_cell = (i < 2 ? data_n : scale_n) / (size_t) rounded;
+            std::memset(ha.array(i) + 64 * per_cell, 0xaa, (size_t) (rounded - 64) * per_cell);
+        }
+        check(conversation_kv_save(snap_inc, st, g, upto, true, err, 64, &reused), "host KV arena incremental save");
+        check(reused > 0, "host KV arena incremental save reused prefix bytes");
+        fill_host(193);
+        check(conversation_kv_restore(snap_a, st, g, upto, true, err), "host KV arena restore A");
+        check(conversation_kv_save(snap_restored, st, g, upto, true, err), "host KV arena read back restored A");
+        check(equal(snap_a, snap_restored), "host KV arena direct memcpy round-trip byte-exact");
+        st.host_kv_arena = nullptr;
+        ha.close();
+        cudaFree(d_idx); cudaFree(d_pt); cudaFree(d_sb); cudaFree(d_ss);
+        cudaFree(d_sr); cudaFree(d_mb); cudaFree(d_ms); cudaFree(d_ctl);
     }
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

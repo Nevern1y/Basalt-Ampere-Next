@@ -126,6 +126,28 @@ uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells);
 uint64_t session_kv_mapped_bytes(const SessionState& s);
 bool session_kv_map(SessionState& s, int64_t cells, std::string& err);
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err);
+/// Elastic host VMM KV backing for streamed states (kv_mode == 1). `session_host_kv_cells` returns -1 when not elastic.
+int64_t session_host_kv_cells(const SessionState& s);
+uint64_t session_host_kv_mapped_bytes(const SessionState& s);
+uint64_t session_host_kv_max_bytes(const SessionState& s);
+bool session_host_kv_map(SessionState& s, int64_t cells, std::string& err);
+bool session_host_kv_unmap(SessionState& s, int64_t cells, std::string& err);
+/// Exact remaining host KV growth (bytes) between current mapped host KV and max_context (0 when not elastic).
+inline uint64_t session_host_kv_growth_bytes(const SessionState& s) {
+    if (session_host_kv_cells(s) < 0) return 0;
+    const uint64_t now = session_host_kv_mapped_bytes(s);
+    const uint64_t max_b = session_host_kv_max_bytes(s);
+    return max_b > now ? max_b - now : 0;
+}
+/// Host-RAM reserve kept above startup mapped host KV so elastic host KV can grow before hitting the floor.
+/// On machines with sufficient RAM (32 GiB+), reserves the full growth up to max_context; on tighter machines,
+/// bounds the upfront reserve to max(1 GiB, avail_ram / 4) so hot experts are not evicted unnecessarily.
+inline uint64_t session_host_kv_growth_reserve(const SessionState& s, uint64_t avail_ram = 0) {
+    const uint64_t grow = session_host_kv_growth_bytes(s);
+    if (grow == 0) return 0;
+    const uint64_t cap = avail_ram > 0 ? std::max<uint64_t>(1ull << 30, avail_ram / 4) : (4ull << 30);
+    return grow < cap ? grow : cap;
+}
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

@@ -101,6 +101,11 @@ int main() {
 #else
     expect("glm5next", false);
 #endif
+#ifdef BASALT_MODEL_MUSEGLIMMER
+    expect("museglimmer", true);
+#else
+    expect("museglimmer", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     {
         const auto report = models::capabilities_json(nullptr);

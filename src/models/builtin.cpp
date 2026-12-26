@@ -39,6 +39,9 @@
 #ifdef BASALT_MODEL_DEEPSEEK41
 #include "deepseek41/pack.hpp"
 #endif
+#ifdef BASALT_MODEL_MUSEGLIMMER
+#include "museglimmer/pack.hpp"
+#endif
 
 #include <algorithm>
 #include <memory>
@@ -90,6 +93,7 @@ constexpr Policy policies[] = {
     {"ernie55", "fp8 fp16", "Q8_0 BF16 F32", false, false},
     {"gemma4", "fp16 fp8", "F8_E4M3 NVFP4_PLANES", true, false},
     {"glm5next", "", "F32", false, true},
+    {"museglimmer", "fp16 fp8 int8 nvfp4", "NVFP4_PLANES F8_E4M3 MXFP8 BF16 F32 STQ_PAIR1", true, false},
 };
 
 const Policy* policy(std::string_view id) {
@@ -352,8 +356,12 @@ bool tensors(PackCheck& p, const GgufFile& g, const Json& table) {
     if (vocab && (vocab->count == 0 || vocab->count > emb->shape[1])) return refuse(p, "tokenizer and token embedding disagree");
     const bool q35 = p.arch == "qwen35" || p.arch == "qwen35moe";
     const bool gemma = p.arch == "gemma4";
+    const bool muse = p.arch == "museglimmer";
+    const auto* kv_m = g.get("museglimmer.native_gguf");
+    const bool muse_native = muse && kv_m && kv_m->u != 0;
     if ((p.arch == "qwen4exp" && !kernels::embed_type_supported((int) emb->type)) ||
         ((q35 || gemma || p.arch == "inkling2" || p.arch == "ernie55") && emb->type != 30) ||
+        (muse && emb->type != 30 && emb->type != 45 && emb->type != 46 && !(muse_native && kernels::embed_type_supported((int) emb->type))) ||
         (p.arch == "hy4flash" && emb->type != 30 && emb->type != 8) ||
         (p.arch == "deepseek41" && emb->type != 8 && emb->type != 13 && emb->type != 14))
         return refuse(p, "unsupported token_embd.weight type", "unsupported_quant");
@@ -362,7 +370,8 @@ bool tensors(PackCheck& p, const GgufFile& g, const Json& table) {
     if (head && (head->shape.size() != 2 || head->shape[0] != (uint64_t) p.width || head->shape[1] != emb->shape[1]))
         return refuse(p, "output.weight and token_embd.weight disagree");
     if (head && ((p.arch == "qwen4exp" && !kernels::native_mmvq_supported((int) head->type)) ||
-                 ((p.arch == "inkling2" || p.arch == "hy4flash") && head->type != 30) || (gemma && head->type != 44)))
+                 ((p.arch == "inkling2" || p.arch == "hy4flash") && head->type != 30) || (gemma && head->type != 44) ||
+                 (muse && head->type != 30 && head->type != 45 && head->type != 46 && !(muse_native && kernels::native_mmvq_supported((int) head->type)))))
         return refuse(p, "unsupported output.weight type", "unsupported_quant");
     std::vector<std::tuple<uint32_t, uint64_t, uint64_t>> ranges;
     ranges.reserve(g.tensors().size());
@@ -477,6 +486,9 @@ bool loader_check(PackCheck& p, const GgufFile& g) {
 #endif
 #ifdef BASALT_MODEL_INKLING2
     CHECK_READER(inkling2)
+#endif
+#ifdef BASALT_MODEL_MUSEGLIMMER
+    CHECK_READER(museglimmer)
 #endif
 #undef CHECK_READER
     return true;
@@ -616,7 +628,7 @@ bool inspect(const std::string& path, PackCheck& p) {
     const auto has = [&](const char* name) { return !file.range(name).empty(); };
     p.mtp = has("mtp/dense") && has("mtp/dense.index") && has("mtp/experts");
     p.dflash2 = has("dflash2");
-    p.vision = policy(p.arch)->vision && has("vision/mmproj");
+    p.vision = policy(p.arch)->vision && (p.arch == "museglimmer" ? kv->get("museglimmer.vision.block_count") != nullptr : has("vision/mmproj"));
     const auto* tensors_meta = file.meta().get("tensors");
     if (p.arch == "qwen4exp") {
         p.drafter = p.dflash2 ? "dflash2" : p.mtp ? "mtp" : "";
@@ -633,6 +645,9 @@ bool inspect(const std::string& path, PackCheck& p) {
         p.drafter = has("dfly") ? "dfly" : "";
     } else if (p.arch == "glm5next" && has("mtp/experts")) {
         p.drafter = "next-n";
+    } else if (p.arch == "museglimmer" && kv->get("museglimmer.dflash.block_count")) {
+        p.drafter = "dflash2";
+        p.dflash2 = true;
     }
     if (p.arch == "qwen4exp") {
         p.single_gpu = !p.experts;

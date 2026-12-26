@@ -148,7 +148,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const uint64_t a = platform::host_available_memory(hm) ? hm.pinnable : 0;
         return a > s_.host_cache_keep ? a - s_.host_cache_keep : 0;
     };
-    const uint64_t ram_reserve = platform::ram_reserve();
+    const uint64_t ram_reserve = core::plan_reserve(platform::ram_reserve());
     uint64_t tier_reserve = ram_reserve;   // and the file cache's floor once experts stay in the file
     // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
     if (s_.host.open && !s_.host.open(err)) return false;
@@ -569,14 +569,17 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (const auto& el : s_.layers)
         ram_total += cover_ > 0 ? core::ram_padded(el.blob_bytes * (uint64_t) (cover_ + 1)) : 0;
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
+    uint64_t vmm_used = 0;
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge)) {
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, vmm_used)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
+        if (ram_allocations_[(size_t) l].allocation_pinned())
+            vmm_used += ram_allocations_[(size_t) l].capacity();
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's

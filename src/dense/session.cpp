@@ -5,6 +5,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -30,6 +31,42 @@ bool sync_chain(const SessionState& st) {
     for (const SessionState* p = st.peer.get(); p != nullptr; p = p->peer.get())
         if (cudaStreamSynchronize(p->stream) != cudaSuccess) return false;
     return true;
+}
+
+bool back_far_kv(SessionState& st, int64_t positions, std::string& err) {
+    std::vector<std::pair<core::KvArena*, int64_t>> grown;
+    for (SessionState* s = &st; s != nullptr; s = s->peer.get()) {
+        if (!s->far_arena || positions <= s->far_near_cells) continue;
+        const int64_t need = positions - s->far_near_cells;
+        const int64_t prev = s->far_arena->cells();
+        if (need <= prev) continue;
+        if (!s->far_arena->map(need, err)) {
+            std::string rb_err;
+            for (const auto& [arena, cells] : grown) (void) arena->unmap(cells, rb_err);
+            return false;
+        }
+        grown.emplace_back(s->far_arena.get(), prev);
+    }
+    return true;
+}
+
+bool far_kv_needs_trim(const SessionState& st, int64_t positions) {
+    for (const SessionState* s = &st; s != nullptr; s = s->peer.get()) {
+        if (!s->far_arena) continue;
+        const int64_t keep = std::max<int64_t>(0, positions - s->far_near_cells);
+        if (keep < s->far_arena->cells()) return true;
+    }
+    return false;
+}
+
+void trim_far_kv(SessionState& st, int64_t positions) {
+    std::string err;
+    for (SessionState* s = &st; s != nullptr; s = s->peer.get()) {
+        if (!s->far_arena) continue;
+        const int64_t keep = std::max<int64_t>(0, positions - s->far_near_cells);
+        if (keep < s->far_arena->cells() && !s->far_arena->unmap(keep, err))
+            basalt::log::warn("basalt dense", "streamed host KV trim: %s", err.c_str());
+    }
 }
 
 }  // namespace
@@ -78,24 +115,67 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.gdn_alt = alt ? st.arena.take<float>(ng * st.gdn_floats) : nullptr;
     }
     const size_t cells = (size_t) m.o.max_context * g.n_kv * g.head_dim;
-    // with K/V streaming each layer keeps its first `near` cells here and the rest in page-locked host memory
+    // with K/V streaming each layer keeps its first `near` cells here and the rest in elastic host VMM (or pinned fallback)
     const int64_t near_cells = resident_cells(m.o.max_context, m.o.kv_resident);
     const size_t n_near = (size_t) near_cells * g.n_kv * g.head_dim, n_far = cells - n_near;
+    st.far_near_cells = near_cells;
     uint8_t* host = nullptr;
+    size_t far_idx = 0;
     if (n_far > 0 && m.n_attn > 0) {
-        const uint64_t hb = session_host_bytes(g, m.o.max_context, m.o.kv_format(), m.o.kv_resident) / (uint64_t) g.attn_layers() * m.n_attn;
-        if (cudaHostAlloc(&st.far_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-            cudaGetLastError();
-            st.far_host = nullptr;
-            err = m.o.arch + ": out of page-locked memory for the streamed K/V (" + std::to_string((unsigned long long) (hb >> 20)) +
-                  " MiB); raise --kv-resident or lower --max-context or --max-running";
-            return false;
+        const uint64_t kv_row_b = (uint64_t) g.n_kv * g.head_dim;
+        bool elastic_ok = false;
+        if (core::vmm::host_granularity() > 0) {
+            std::vector<uint64_t> page_bytes;
+            page_bytes.reserve((size_t) m.n_attn * (m.o.kv_int8 ? 4 : 2));
+            for (int i = 0; i < m.n_attn; ++i) {
+                if (m.o.kv_int8) {
+                    page_bytes.push_back(kv_row_b);
+                    page_bytes.push_back(kv_row_b);
+                    page_bytes.push_back(kv_row_b / 64 * 2);
+                    page_bytes.push_back(kv_row_b / 64 * 2);
+                } else {
+                    page_bytes.push_back(kv_row_b * 2);
+                    page_bytes.push_back(kv_row_b * 2);
+                }
+            }
+            auto ha = std::make_unique<core::KvArena>();
+            std::string herr;
+            if (ha->open_host(page_bytes, m.o.max_context - near_cells, 1, herr)) {
+                ha->set_extent_cells(4096);
+                st.far_arena = std::move(ha);
+                elastic_ok = true;
+            } else {
+                basalt::log::warn(m.o.arch.c_str(), "streamed host KV: elastic host VMM open failed (%s); falling back to pinned allocation",
+                                  herr.c_str());
+            }
         }
-        host = (uint8_t*) st.far_host;
+        if (!elastic_ok) {
+            const uint64_t hb = session_host_bytes(g, m.o.max_context, m.o.kv_format(), m.o.kv_resident) / (uint64_t) g.attn_layers() * m.n_attn;
+            if (cudaHostAlloc(&st.far_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();
+                st.far_host = nullptr;
+                err = m.o.arch + ": out of page-locked memory for the streamed K/V (" + std::to_string((unsigned long long) (hb >> 20)) +
+                      " MiB); raise --kv-resident or lower --max-context or --max-running";
+                return false;
+            }
+            host = (uint8_t*) st.far_host;
+        }
     }
-    // the far cells of one layer, carved from the host block (device-mapped: the same address on the card)
+    // the far cells of one layer, carved from the elastic host VMM arena or the pinned fallback block
     const auto far_view = [&](kernels::KvFar& f) {
         f.at = near_cells;
+        if (st.far_arena) {
+            if (m.o.kv_int8) {
+                f.q8.k = (int8_t*) st.far_arena->array(far_idx++);
+                f.q8.v = (int8_t*) st.far_arena->array(far_idx++);
+                f.q8.ks = (uint16_t*) st.far_arena->array(far_idx++);
+                f.q8.vs = (uint16_t*) st.far_arena->array(far_idx++);
+            } else {
+                f.k = (uint16_t*) st.far_arena->array(far_idx++);
+                f.v = (uint16_t*) st.far_arena->array(far_idx++);
+            }
+            return;
+        }
         if (m.o.kv_int8) {
             f.q8.k = (int8_t*) host;
             f.q8.v = f.q8.k + n_far;
@@ -252,6 +332,7 @@ void free_state(SessionState& st) {
     if (st.side) cudaStreamDestroy(st.side);
     if (st.fork) cudaEventDestroy(st.fork);
     if (st.join) cudaEventDestroy(st.join);
+    st.far_arena.reset();
     if (st.far_host) cudaFreeHost(st.far_host);
 }
 
@@ -1177,21 +1258,25 @@ public:
     }
     // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp): the caches' first `positions` cells backed from the model's pool
     Result kv_back(int64_t positions) override {
+        const int64_t want = std::min<int64_t>(positions, m_.o.max_context);
+        std::string err;
+        if (!back_far_kv(st_, want, err)) return {Status::Refused, m_.o.arch + ": " + err};
         if (st_.pooled.empty()) return {};
         const core::OnDevice on(m_.dev);
         bool refused = false;
-        std::string err;
         // new pages are cleared on the model's clear stream (the greatest priority, nothing queued on it)
-        if (st_.pooled.back(std::min<int64_t>(positions, m_.o.max_context), m_.kv_pool, m_.clear_stream, refused, err)) return {};
+        if (st_.pooled.back(want, m_.kv_pool, m_.clear_stream, refused, err)) return {};
         return {refused ? Status::Refused : Status::Error, m_.o.arch + ": " + err};
     }
     // a slot that holds nothing gives back its own buffers and its window graphs (their memory is counted in the pool's)
     void kv_trim(int64_t positions) override {
         const core::OnDevice on(m_.dev);
-        if (positions <= 0 && !st_.pooled.empty()) {
+        const bool trim_far = far_kv_needs_trim(st_, positions);
+        if ((positions <= 0 && !st_.pooled.empty()) || trim_far) {
             if (!sync_chain(st_)) return;
-            drop_graphs(st_);
+            if (positions <= 0 && !st_.pooled.empty()) drop_graphs(st_);
         }
+        if (trim_far) trim_far_kv(st_, positions);
         st_.pooled.trim(positions, m_.kv_pool);
     }
     std::string kv_pool_line() const override {

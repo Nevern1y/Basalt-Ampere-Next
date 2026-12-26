@@ -52,11 +52,18 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (basalt::kernels::wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
     const ModelGeometry& g = *g_;
-    for (int s = 0; s < S; ++s)
-        if (pos0[s] < 0 || pos0[s] + (lens != nullptr ? lens[s] : 1) > slots_[(size_t) slots[s]]->max_cells) {
+    for (int s = 0; s < S; ++s) {
+        SessionState& slot_ss = *slots_[(size_t) slots[s]];
+        const int64_t end_pos = pos0[s] + (lens != nullptr ? lens[s] : 1);
+        if (pos0[s] < 0 || end_pos > slot_ss.max_cells) {
             err = "verify: slot " + std::to_string(slots[s]) + " runs past its context";
             return false;
         }
+        if (session_host_kv_cells(slot_ss) >= 0 && !session_host_kv_map(slot_ss, end_pos, err)) {
+            err = "verify: slot " + std::to_string(slots[s]) + " host KV: " + err;
+            return false;
+        }
+    }
     refresh_ar();
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed)
     if (graph_room && (exec_bm_[bkey(R)] == nullptr || commit_bm_[R] == nullptr) && !graph_room(kBatchGraphBytes, err)) {

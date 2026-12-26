@@ -285,6 +285,54 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
     return true;
 }
 
+int64_t session_host_kv_cells(const SessionState& s) {
+    int64_t c = -1;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        const KvArena* a = s.qsa_states[s.qsa_ord0 + j].host_kv_arena;
+        if (a == nullptr) continue;
+        c = c < 0 ? a->cells() : std::min(c, a->cells());
+    }
+    return c;
+}
+
+uint64_t session_host_kv_mapped_bytes(const SessionState& s) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].host_kv_arena) b += a->mapped_bytes();
+    return b;
+}
+
+uint64_t session_host_kv_max_bytes(const SessionState& s) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        b += s.qsa_states[s.qsa_ord0 + j].host_max_bytes;
+    return b;
+}
+
+bool session_host_kv_map(SessionState& s, int64_t cells, std::string& err) {
+    std::vector<std::pair<int64_t, int64_t>> grown;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        const int64_t idx = s.qsa_ord0 + j;
+        QsaState& st = s.qsa_states[idx];
+        if (st.host_kv_arena == nullptr) continue;
+        const int64_t prev = st.host_kv_arena->cells();
+        if (!qsa_host_kv_map(st, cells, err)) {
+            std::string rb_err;
+            for (const auto& [gi, gprev] : grown) (void) qsa_host_kv_unmap(s.qsa_states[gi], gprev, rb_err);
+            return false;
+        }
+        if (prev < cells) grown.emplace_back(idx, prev);
+    }
+    return true;
+}
+
+bool session_host_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (s.qsa_states[s.qsa_ord0 + j].host_kv_arena != nullptr)
+            if (!qsa_host_kv_unmap(s.qsa_states[s.qsa_ord0 + j], cells, err)) return false;
+    return true;
+}
+
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
@@ -527,6 +575,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
+    if (session_host_kv_cells(s) >= 0 && !session_host_kv_map(s, pos + 1, err)) return false;
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -545,6 +594,7 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
         err = "session_replay_full: not captured with post graphs";
         return false;
     }
+    if (session_host_kv_cells(s) >= 0 && !session_host_kv_map(s, pos + 1, err)) return false;
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -803,6 +853,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
+    if (session_host_kv_cells(s) >= 0 && !session_host_kv_map(s, pos + 1, err)) return false;
 
     cudaStream_t cs = (cudaStream_t) stream;
     const int64_t k = s.k;
@@ -1005,6 +1056,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t pos, int32_t pos_base,
                    SessionState& s, const float* parts, void* stream, bool sync_every_layer,
                    std::string& err) {
+    if (session_host_kv_cells(s) >= 0 && !session_host_kv_map(s, pos + 1, err)) return false;
     cudaStream_t cs = (cudaStream_t) stream;
     int64_t qsa_index = 0;
     int64_t gdn_index = 0;

@@ -1067,7 +1067,7 @@ int run_grammar_guard_test() {
             CHECK(gr.propose_drafts(4, out_p) == 0);
 
             // 4. ban_think-only (!has_grammar_): prunes <think> without cloning GrammarState.
-            set_reply_form({"<|thought|>", "<|end_block|>", "<|start|>", "<|answer|>"});
+            set_reply_form({"<|thought|>", "<|end_block|>", "<|start|>", "<|answer|>", {}});
             const std::string bvocab =
                 R"({"<|start|>":0,"<|thought|>":1,"<|end_block|>":2,"<|answer|>":3,"hello":4,"<|end|>":5})";
             const std::string btypes = "[3,3,3,3,1,3]";

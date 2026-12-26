@@ -151,12 +151,18 @@ const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts,
 
 namespace {
 RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
-                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
+                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0),
+                        uint64_t pin_reserve_extra = 0) {
     RamPin p;
     if (device) *device = nullptr;
     uint64_t allowance = 0;
     const bool known = host_pin_budget(allowance, p.cap_why);
-    if (known) remaining = std::min(remaining, allowance);
+    if (known) {
+        const uint64_t effective = allowance > pin_reserve_extra ? allowance - pin_reserve_extra : 0;
+        remaining = std::min(remaining, effective);
+        if (pin_reserve_extra > 0)
+            p.cap_why += ", reserved " + std::to_string(pin_reserve_extra >> 20) + " MiB for host KV";
+    }
     if (remaining < bytes) {
         p.capped = true;
         p.cap = remaining;
@@ -222,9 +228,10 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
 }  // namespace
 
 RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device) {
+               const uint8_t** device, uint64_t pin_reserve_extra) {
     if (platform::kBoundHostRegistration || bounds.size() >= 2)
-        return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device);
+        return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device, ~uint64_t(0),
+                               pin_reserve_extra);
     RamPin p;
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
     const auto lock_rest = [&](uint64_t from) {
@@ -315,7 +322,7 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
+bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, uint64_t pin_reserve_extra) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -323,9 +330,11 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
         if (pin) {
             uint64_t budget = 0;
             std::string why;
-            // Skip host VMM upfront when the span exceeds the current adapter's non-local budget,
-            // falling straight through to ordinary memory and bounded registration.
-            if (!query_host_pin_budget(budget, why, /*current_only=*/true) || bytes <= budget)
+            // Skip host VMM upfront when the span exceeds the current adapter's non-local budget
+            // (net of any reserve for dynamic host KV), falling through to ordinary memory and bounded registration.
+            const bool known = query_host_pin_budget(budget, why, /*current_only=*/true);
+            const uint64_t allowed = budget > pin_reserve_extra ? budget - pin_reserve_extra : 0;
+            if (!known || bytes <= allowed)
                 data_ = vmm::alloc_host(bytes, capacity_);
         }
         allocation_pinned_ = data_ != nullptr;
@@ -348,7 +357,7 @@ void RamAllocation::reset() {
 }
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device) {
+               const uint8_t** device, uint64_t pin_reserve_extra) {
     if (device) *device = nullptr;
     if (!allocation.data()) return {};
     if (allocation.allocation_pinned()) {
@@ -358,10 +367,12 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
         if (device) *device = allocation.data();
         return p;
     }
-    return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
+    return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device,
+                   pin_reserve_extra);
 }
 
-std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped) {
+std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped,
+                                  uint64_t pin_reserve_extra) {
     std::vector<uint8_t*> ordinary;
     std::vector<uint64_t> bytes;
     bool has_ordinary = false;
@@ -370,17 +381,20 @@ std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations,
         bytes.push_back(a.bytes());
         has_ordinary = has_ordinary || ordinary.back() != nullptr;
     }
-    auto pins = has_ordinary ? pin_ram_spans(ordinary, bytes, mapped) : std::vector<RamPin>(allocations.size());
+    auto pins = has_ordinary ? pin_ram_spans(ordinary, bytes, mapped, pin_reserve_extra)
+                             : std::vector<RamPin>(allocations.size());
     for (size_t i = 0; i < allocations.size(); ++i)
         if (allocations[i].allocation_pinned()) pins[i] = pin_ram(allocations[i], {}, mapped);
     return pins;
 }
 
-std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped) {
+std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped,
+                                  uint64_t pin_reserve_extra) {
     uint64_t budget = 0;
     std::string why;
     const size_t n = std::min(spans.size(), bytes.size());
     const bool known = platform::kBoundHostRegistration ? host_pin_budget(budget, why) : platform::pin_budget(budget, why);
+    if (known) budget = budget > pin_reserve_extra ? budget - pin_reserve_extra : 0;
     std::vector<RamPin> pins(spans.size());
     uint64_t pinned = 0;
     if constexpr (platform::kBoundHostRegistration) {
@@ -389,7 +403,7 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
             const uint64_t padded = ram_padded(bytes[i]);
             // Adapter usage can lag registration; also charge each span against the initial allowance.
             const uint64_t remaining = known ? (budget > pinned ? budget - pinned : 0) : ~uint64_t(0);
-            pins[i] = pin_ram_bounded(spans[i], padded, bytes[i], {}, mapped, nullptr, remaining);
+            pins[i] = pin_ram_bounded(spans[i], padded, bytes[i], {}, mapped, nullptr, remaining, pin_reserve_extra);
             pinned += pins[i].registered_bytes;
         }
     } else {

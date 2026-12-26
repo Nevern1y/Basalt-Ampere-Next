@@ -18,6 +18,7 @@
 namespace basalt::program::cli {
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
     bool have_tokens = false;
+    bool ram_reserve_given = false;
     const bool batches = adapter == nullptr || adapter->max_slots() > 1;   // a one-slot model has no slot flags
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -210,7 +211,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
             else if (a == "--conversation-cache-disk-mib") o.conversation_cache_disk_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = (int) number;
-            else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;
+            else if (a == "--ram-reserve-mib") { o.ram_reserve_mib = number; ram_reserve_given = true; }
             else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
@@ -250,6 +251,9 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         }
         }
     }
+    if (!ram_reserve_given)
+        o.ram_reserve_mib = (int64_t) (basalt::platform::default_serve_ram_reserve(
+                                           basalt::platform::total_physical_memory()) >> 20);
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
