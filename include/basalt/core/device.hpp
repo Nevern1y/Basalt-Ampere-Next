@@ -50,7 +50,7 @@ struct DeviceRates {
 };
 DeviceRates device_rates(int ordinal);
 
-// The free and total memory of `ordinal`'s card (negative: the current one). On failure `why` names the call, the error
+// Spendable (including the local OS budget) and total memory of `ordinal`'s card (negative: current). On failure `why` names the call, the error
 // and the card: "cudaMemGetInfo: out of memory (code 2), device 0 of 2".
 bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std::string& why);
 

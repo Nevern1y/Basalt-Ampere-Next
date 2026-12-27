@@ -3,6 +3,7 @@
 // session's rings. A block's rows come out as they would alone (every product and the attention are row-independent,
 // the attention's split set by the rings' cells alone), so its drafts are its solo drafts; a pass of one block is
 // draft_begin, which walks the block's best-first tree for a solo window (tree_window).
+#include "basalt/core/dense_weight_streamer.hpp"
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
@@ -19,8 +20,8 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
 }
 
 // Session i's block after anchors[i], the token at pos[i]; no block (and no drafts) when n[i] < 1, its rings lack the row
-// before pos[i] or the context has no room for a block. Every block offers its B - 1 drafts, capped by the window and the
-// context (the policy picks the window from their chances).
+// before pos[i] or the context has no room for a block. A path offers at most B - 1 drafts. A solo tree may check
+// additional alternatives at those same depths; each node needs a distinct target cell.
 model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     const DraftWeights& w = m_.drafter();
@@ -38,18 +39,21 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         DraftState& ds = *x.ds_;
         ds.pending = 0;
         ds.tree_ready = false;
+        ds.proposal.invalidate();
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
-        if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
+        const int width = (int) std::min<int64_t>({tree ? kTreeNodes : B, x.max_window(), m_.context() - pos[i]});
+        if (model::Result b = x.kv_back(pos[i] + std::max(width, B)); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
             return b;
         }
         // A batch needs only the requested prefix. A solo tree scores the whole block.
-        int drafts = (int) std::min<int64_t>({B - 1, x.max_window() - 1, m_.context() - pos[i] - 1});
-        if (count > 1) drafts = std::min(drafts, n[i]);
+        const int drafts = count > 1 ? std::min(width - 1, n[i]) : width - 1;
         act.push_back({i, drafts, total});
         total += tree ? B - 1 : drafts;
     }
     if (act.empty()) return {};
+    // DFlash uses resident tensors. Its work can run while the first target projections cross PCIe.
+    if (m_.streamer().active()) m_.streamer().prefetch_pass();
     // the passes run on the first block's session's stream, after every other session's own work; the main scratch's
     // drafter buffers take one pass at a time
     Shared& sh = *sh_;
@@ -58,11 +62,13 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (size_t a = 1; a < act.size(); ++a)
         if (cudaStreamSynchronize(ss[act[a].slot]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
     cudaStreamWaitEvent(s, sh.draft_done, 0);
+    m_.streamer().profile_stage(core::DenseStage::draft, s);
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
     // Keep them in the context projection's idle BF16 buffer across passes when they fit one window.
     const bool combine = act.size() > (size_t) per && total <= sh.R && total <= wg::kRows;
     for (size_t a0 = 0; a0 < act.size(); a0 += (size_t) per) {
+        if (a0 && !combine) m_.streamer().profile_stage(core::DenseStage::draft, s);
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
         spec::dflash2::Seg seg[kernels::kWindowSegsMax];
         int r0[kernels::kWindowSegsMax + 1] = {};
@@ -75,6 +81,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cudaMemcpyAsync(d.tok + r0[k], ds.tok_h, (size_t) B * 4, cudaMemcpyHostToDevice, s);
             cudaMemcpyAsync(ds.anchor, ds.tok_h, 4, cudaMemcpyHostToDevice, s);
             upload_positions(ds.pos_h, d.bpos + (size_t) r0[k] * 3, B, pos[i], s);
+            // Even rejected proposals write a whole block to the rings. A later rewind must
+            // never expose cells overwritten by those masks, or treat them as committed rows.
+            ds.end = pos[i];
+            ds.from = std::max(ds.from, pos[i] + B - ds.cells);
             seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
         }
         const size_t end = a0 + (size_t) S;
@@ -88,7 +98,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
-            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h};
+            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h, &sh.stq};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
@@ -105,6 +115,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             if (combine && end < act.size()) continue;
             const Mat& hm = m_.head();
             product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
+            m_.streamer().profile_stage(core::DenseStage::selector, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
@@ -126,7 +137,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             if (tree) {
                 // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
-                                   std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes);
+                                   b.drafts + 1, ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes);
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
             } else {
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
@@ -138,6 +149,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             ds.tree_ready = tree;
         }
     }
+    m_.streamer().profile_stage(core::DenseStage::idle, s);
     cudaEventRecord(sh.draft_done, s);
     // each session's draft_end syncs its own stream: it waits for the passes
     for (size_t a = 1; a < act.size(); ++a) cudaStreamWaitEvent(ss[act[a].slot]->stream_, sh.draft_done, 0);

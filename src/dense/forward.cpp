@@ -88,9 +88,28 @@ void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
     kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, T, H, m.ws.tmp, s);
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
+inline core::DenseWeightStreamer* streamer_ptr(Model& m) {
+    return (m.w.streamer && m.w.streamer->active()) ? m.w.streamer.get() : nullptr;
+}
+inline Linear bind_streamed(const Linear& l, const uint8_t* ptr) {
+    Linear out = l;
+    out.w = ptr;
+    return out;
+}
+inline uint32_t first_stream_id_from(const Weights& w, int l0, int l1) {
+    for (int il = l0; il < l1; ++il) {
+        const Layer& L = w.layers[(size_t) il];
+        for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) {
+            if (l->stream_id != core::kNoStreamId) return l->stream_id;
+        }
+    }
+    return core::kNoStreamId;
+}
+
 void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
+    core::ScopedStreamWeight gl(streamer_ptr(m), l.stream_id, static_cast<const uint8_t*>(l.w), s);
     prefill::mmq::Product p;
-    p.w = l.w;
+    p.w = gl.get();
     p.type = l.type;
     p.w_rows = l.rows;
     p.w_cols = l.cols;
@@ -122,8 +141,9 @@ wg::Matrix wmat(const Linear& l, float* y) {
 // y [T][rows] = scale W x
 void prod(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
     if (on_wg(l.type)) {
+        core::ScopedStreamWeight gl(streamer_ptr(m), l.stream_id, static_cast<const uint8_t*>(l.w), s);
         wg::Call c = wcall(l);
-        c.m[0] = wmat(l, y);
+        c.m[0] = wmat(bind_streamed(l, gl.get()), y);
         wg::gemm(c, xq, T, m.ws.w8, s);
         return;
     }
@@ -139,9 +159,15 @@ void prod_group(Model& m, const float* x, const void* xq, int type, std::initial
     bool one = on_wg(type) && outs.size() <= (size_t) wg::kMaxMatrices;
     for (const Out& o : outs) one = one && o.l->type == type && o.l->cols == outs.begin()->l->cols;
     if (one) {
+        core::ScopedStreamWeight guards[wg::kMaxMatrices];
+        core::DenseWeightStreamer* sm = streamer_ptr(m);
         wg::Call c = wcall(*outs.begin()->l);
         c.n = 0;
-        for (const Out& o : outs) c.m[c.n++] = wmat(*o.l, o.y);
+        for (const Out& o : outs) {
+            guards[c.n] = core::ScopedStreamWeight(sm, o.l->stream_id, static_cast<const uint8_t*>(o.l->w), s);
+            const uint8_t* ptr = guards[c.n].get();
+            c.m[c.n++] = wmat(bind_streamed(*o.l, ptr), o.y);
+        }
         wg::gemm(c, xq, T, m.ws.w8, s);
         return;
     }
@@ -153,8 +179,9 @@ void prod_group(Model& m, const float* x, const void* xq, int type, std::initial
 // x [T][rows] += scale W y into the BF16 residual (the add in fp32, rounded once; in the window gemm's epilogue)
 void prod_add(Model& m, const Linear& l, const void* yq, uint16_t* x, int T, cudaStream_t s) {
     if (on_wg(l.type)) {
+        core::ScopedStreamWeight gl(streamer_ptr(m), l.stream_id, static_cast<const uint8_t*>(l.w), s);
         wg::Call c = wcall(l, wg::Epilogue::AddBf16);
-        c.m[0] = wmat(l, nullptr);
+        c.m[0] = wmat(bind_streamed(l, gl.get()), nullptr);
         c.m[0].y16 = x;
         wg::gemm(c, yq, T, m.ws.w8, s);
         return;
@@ -167,10 +194,13 @@ void prod_add(Model& m, const Linear& l, const void* yq, uint16_t* x, int T, cud
 void prod_swiglu(Model& m, const Linear& gate, const Linear& up, const float* x, const void* xq, float* h, int T,
                  cudaStream_t s, void* h16 = nullptr) {
     if (gate.type == kTypeNvfp4Planes && up.type == gate.type) {
+        core::DenseWeightStreamer* sm = streamer_ptr(m);
+        core::ScopedStreamWeight gg(sm, gate.stream_id, static_cast<const uint8_t*>(gate.w), s);
+        core::ScopedStreamWeight gu(sm, up.stream_id, static_cast<const uint8_t*>(up.w), s);
         wg::Call c = wcall(gate, wg::Epilogue::SwiGLU);
         c.n = 2;
-        c.m[0] = wmat(gate, h);
-        c.m[1] = wmat(up, nullptr);
+        c.m[0] = wmat(bind_streamed(gate, gg.get()), h);
+        c.m[1] = wmat(bind_streamed(up, gu.get()), nullptr);
         c.act_out = h16;
         wg::gemm(c, xq, T, m.ws.w8, s);
         return;
@@ -192,17 +222,19 @@ void prod_swiglu(Model& m, const Linear& gate, const Linear& up, const float* x,
 // y [T][rows] = W . x from chunk_act's activations: on MMQ, or for F8 and NVFP4 planes on the FP8 / FP4 tensor cores with
 // the tensor scale applied
 void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
+    core::ScopedStreamWeight gl(streamer_ptr(m), l.stream_id, static_cast<const uint8_t*>(l.w), s);
+    const uint8_t* pw = gl.get();
     const void* xq = m.cs.xq;
     if (l.type == kTypeF8) {
-        prefill::fp8::gemm((const uint8_t*) l.w, l.rows, l.cols, l.scale, xq, T, y, l.rows, prefill::fp8::Epilogue::Store, s);
+        prefill::fp8::gemm(pw, l.rows, l.cols, l.scale, xq, T, y, l.rows, prefill::fp8::Epilogue::Store, s);
         return;
     }
     if (l.type == kTypeNvfp4Planes) {
-        prefill::fp4_dense::product(l.w, l.scale, l.rows, l.cols, m.cs.a4, m.cs.gs, T, y, l.rows, false, s);
+        prefill::fp4_dense::product(pw, l.scale, l.rows, l.cols, m.cs.a4, m.cs.gs, T, y, l.rows, false, s);
         return;
     }
     prefill::mmq::Product p;
-    p.w = l.w;
+    p.w = pw;
     p.type = l.type;
     p.w_rows = l.rows;
     p.w_cols = l.cols;
@@ -405,7 +437,8 @@ uint16_t* bf(float* p) { return reinterpret_cast<uint16_t*>(p); }
 
 // x += W . a for an F8 output projection whose input rows its producer already rounded into b.xq
 void chunk_residual_f8(Model& m, const Linear& l, int T, cudaStream_t s) {
-    prefill::fp8::gemm((const uint8_t*) l.w, l.rows, l.cols, l.scale, m.cs.xq, T, residual(m.cs), l.rows,
+    core::ScopedStreamWeight gl(streamer_ptr(m), l.stream_id, static_cast<const uint8_t*>(l.w), s);
+    prefill::fp8::gemm(gl.get(), l.rows, l.cols, l.scale, m.cs.xq, T, residual(m.cs), l.rows,
                        prefill::fp8::Epilogue::AddBf16, s);
 }
 // x += W . a for a chunk's output projection on other matrix types (FP32 a): F8 and NVFP4 planes add into the BF16
@@ -418,7 +451,8 @@ void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int
         return;
     }
     if (l.type == kTypeNvfp4Planes) {
-        prefill::fp4_dense::product_add_bf16(l.w, l.scale, l.rows, cols, b.a4, b.gs, T, residual(b), l.rows, s);
+        core::ScopedStreamWeight gl(streamer_ptr(m), l.stream_id, static_cast<const uint8_t*>(l.w), s);
+        prefill::fp4_dense::product_add_bf16(gl.get(), l.scale, l.rows, cols, b.a4, b.gs, T, residual(b), l.rows, s);
         return;
     }
     gemm(m, l, b.tmp, T, s);
@@ -427,8 +461,9 @@ void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int
 // x += W . a for an NVFP4 planes output projection of BF16 rows a whose producer gave each row's largest |value| (rowmax)
 void chunk_residual_fp4(Model& m, const Linear& l, const uint16_t* a, const float* rowmax, int64_t cols, int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
+    core::ScopedStreamWeight gl(streamer_ptr(m), l.stream_id, static_cast<const uint8_t*>(l.w), s);
     prefill::fp4_dense::quantize_amax(a, rowmax, T, cols, cols, b.a4, b.gs, s);
-    prefill::fp4_dense::product_add_bf16(l.w, l.scale, l.rows, cols, b.a4, b.gs, T, residual(b), l.rows, s);
+    prefill::fp4_dense::product_add_bf16(gl.get(), l.scale, l.rows, cols, b.a4, b.gs, T, residual(b), l.rows, s);
 }
 
 // K/V streaming, a prompt chunk: an attention layer reads its far cells from the model's VRAM stage instead of host
@@ -491,13 +526,18 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
         // the norm in the quantizer, the q, k and v products BF16 out (F8: one product), the gate's rows straight to E4M3 for
         // an F8 o, else to BF16 rows with each row's amax, read once by o's FP4 quantizer
         const auto product = [&](const Linear& l, float* dst) {
-            prefill::fp4_dense::product_bf16(l.w, l.scale, l.rows, H, b.a4, b.gs, T, bf(dst), l.rows, s);
+            core::ScopedStreamWeight gl(streamer_ptr(m), l.stream_id, static_cast<const uint8_t*>(l.w), s);
+            prefill::fp4_dense::product_bf16(gl.get(), l.scale, l.rows, H, b.a4, b.gs, T, bf(dst), l.rows, s);
         };
         if (f8) prefill::fp8::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.xq, nullptr, s);
         else prefill::fp4_dense::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
         if (cells_only) {
             if (f8) {
-                const prefill::fp8::Segment seg[2] = {f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
+                core::DenseWeightStreamer* sm = streamer_ptr(m);
+                core::ScopedStreamWeight gk(sm, L.k.stream_id, static_cast<const uint8_t*>(L.k.w), s);
+                core::ScopedStreamWeight gv(sm, L.v.stream_id, static_cast<const uint8_t*>(L.v.w), s);
+                const prefill::fp8::Segment seg[2] = {f8_seg(bind_streamed(L.k, gk.get()), b.k),
+                                                      f8_seg(bind_streamed(L.v, gv.get()), b.v)};
                 prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
             } else {
                 product(L.k, b.k);
@@ -508,7 +548,13 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
             return;
         }
         if (f8) {
-            const prefill::fp8::Segment seg[3] = {f8_seg(L.q, b.qfull), f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
+            core::DenseWeightStreamer* sm = streamer_ptr(m);
+            core::ScopedStreamWeight gq(sm, L.q.stream_id, static_cast<const uint8_t*>(L.q.w), s);
+            core::ScopedStreamWeight gk(sm, L.k.stream_id, static_cast<const uint8_t*>(L.k.w), s);
+            core::ScopedStreamWeight gv(sm, L.v.stream_id, static_cast<const uint8_t*>(L.v.w), s);
+            const prefill::fp8::Segment seg[3] = {f8_seg(bind_streamed(L.q, gq.get()), b.qfull),
+                                                  f8_seg(bind_streamed(L.k, gk.get()), b.k),
+                                                  f8_seg(bind_streamed(L.v, gv.get()), b.v)};
             prefill::fp8::gemm_segmented(seg, 3, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
         } else {
             product(L.q, b.qfull);
@@ -576,12 +622,21 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
         // each row's amax, read once by out's FP4 quantizer
         if (f8) {
             prefill::fp8::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.xq, bf(b.xn), s);
-            const prefill::fp8::Segment seg[2] = {f8_seg(L.qkv, b.qkv), f8_seg(L.z, b.z)};
+            core::DenseWeightStreamer* sm = streamer_ptr(m);
+            core::ScopedStreamWeight gqkv(sm, L.qkv.stream_id, static_cast<const uint8_t*>(L.qkv.w), s);
+            core::ScopedStreamWeight gz(sm, L.z.stream_id, static_cast<const uint8_t*>(L.z.w), s);
+            const prefill::fp8::Segment seg[2] = {f8_seg(bind_streamed(L.qkv, gqkv.get()), b.qkv),
+                                                  f8_seg(bind_streamed(L.z, gz.get()), b.z)};
             prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
         } else {
             prefill::fp4_dense::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.a4, b.gs, bf(b.xn), s);
-            prefill::fp4_dense::product_bf16(L.qkv.w, L.qkv.scale, L.qkv.rows, H, b.a4, b.gs, T, bf(b.qkv), L.qkv.rows, s);
-            prefill::fp4_dense::product_bf16(L.z.w, L.z.scale, L.z.rows, H, b.a4, b.gs, T, bf(b.z), L.z.rows, s);
+            core::DenseWeightStreamer* sm = streamer_ptr(m);
+            {
+                core::ScopedStreamWeight gqkv(sm, L.qkv.stream_id, static_cast<const uint8_t*>(L.qkv.w), s);
+                prefill::fp4_dense::product_bf16(gqkv.get(), L.qkv.scale, L.qkv.rows, H, b.a4, b.gs, T, bf(b.qkv), L.qkv.rows, s);
+            }
+            core::ScopedStreamWeight gz(sm, L.z.stream_id, static_cast<const uint8_t*>(L.z.w), s);
+            prefill::fp4_dense::product_bf16(gz.get(), L.z.scale, L.z.rows, H, b.a4, b.gs, T, bf(b.z), L.z.rows, s);
         }
         kernels::gdn_gating_proj(bf(b.xn), L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
         kernels::gdn_conv(hist, bf(b.qkv), L.conv, bf(b.hc), T, s, HV);
@@ -631,18 +686,30 @@ void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         // NVFP4 planes: the norm in the quantizer, W4A4 on the TMA products, gate and up as one SwiGLU product, the residual
         // added by down's; H is BF16 (in b.h's buffer), read once by its quantizer
         uint16_t* h16 = reinterpret_cast<uint16_t*>(b.h);
+        core::DenseWeightStreamer* sm = streamer_ptr(m);
         prefill::fp4_dense::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
-        prefill::fp4_dense::swiglu(L.gate.w, L.up.w, L.gate.scale, L.up.scale, L.gate.rows, H, b.a4, b.gs, T, h16, g.n_ff, s,
-                                   b.hmax);
+        {
+            core::ScopedStreamWeight gg(sm, L.gate.stream_id, static_cast<const uint8_t*>(L.gate.w), s);
+            core::ScopedStreamWeight gu(sm, L.up.stream_id, static_cast<const uint8_t*>(L.up.w), s);
+            prefill::fp4_dense::swiglu(gg.get(), gu.get(), L.gate.scale, L.up.scale, L.gate.rows, H, b.a4, b.gs, T, h16, g.n_ff, s,
+                                       b.hmax);
+        }
         prefill::fp4_dense::quantize_amax(h16, b.hmax, T, g.n_ff, g.n_ff, b.a4, b.gs, s);
-        prefill::fp4_dense::product_add_bf16(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, residual(b), H, s);
+        core::ScopedStreamWeight gd(sm, L.down.stream_id, static_cast<const uint8_t*>(L.down.w), s);
+        prefill::fp4_dense::product_add_bf16(gd.get(), L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, residual(b), H, s);
         return;
     }
     if (all_f8({&L.gate, &L.up, &L.down})) {
         // FP8: the norm in the quantizer, gate and up as one segmented product (scales applied), down added directly into residual
+        core::DenseWeightStreamer* sm = streamer_ptr(m);
         prefill::fp8::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.xq, nullptr, s);
-        const prefill::fp8::Segment seg[2] = {f8_seg(L.gate, b.g), f8_seg(L.up, b.u)};
-        prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::Store, s);
+        {
+            core::ScopedStreamWeight gg(sm, L.gate.stream_id, static_cast<const uint8_t*>(L.gate.w), s);
+            core::ScopedStreamWeight gu(sm, L.up.stream_id, static_cast<const uint8_t*>(L.up.w), s);
+            const prefill::fp8::Segment seg[2] = {f8_seg(bind_streamed(L.gate, gg.get()), b.g),
+                                                  f8_seg(bind_streamed(L.up, gu.get()), b.u)};
+            prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::Store, s);
+        }
         kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, b.h, T, g.n_ff, g.n_ff, s);
         prefill::fp8::quantize(b.h, T, g.n_ff, g.n_ff, b.xq, s);
         chunk_residual_f8(m, L.down, T, s);
@@ -773,6 +840,7 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
     WindowScratch& b = m.ws;
     const cudaStream_t s = st.stream;
     const int H = g.n_embd;
+    if (core::DenseWeightStreamer* sm = streamer_ptr(m)) sm->begin_pass(first_stream_id_from(w, m.lb, m.le));
     kernels::PdlScope pdl(true);   // the window gemm and its packs start early: their weights are read meanwhile
     if (m.lb == 0) embed_rows(m, b.tok, T, s);
     window_layers(m, T, st.dacc, [&](int il) {
@@ -817,6 +885,10 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
+    if (streamer_ptr(m) != nullptr) {
+        window_body(m, st, T, pos, tree);
+        return cuda_ok("dense window", err);
+    }
     cudaGraphExec_t& wg = (tree ? st.tree_wg : st.wg)[st.gdn != st.gdn_first ? 1 : 0][T];
     if (wg) {
         if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
@@ -989,6 +1061,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
     const size_t gdn_floats = segs[0].st->gdn_floats;
     const Weights& w = m.wd;
     {
+        if (core::DenseWeightStreamer* sm = streamer_ptr(m)) sm->begin_pass(first_stream_id_from(w, m.lb, m.le));
         kernels::PdlScope pdl(true);
         if (m.lb == 0) embed_rows(m, b.tok, rows, s);
         // the block drafter's features packed in b.dacc until Session::batch_take copies each session's rows
@@ -1051,6 +1124,10 @@ namespace {
 bool launch_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err) {
     const cudaStream_t s = segs[0].st->stream;
     stage_batch(m, segs, S, tokens, pos3);
+    if (streamer_ptr(m) != nullptr) {
+        batch_body(m, segs, S);
+        return cuda_ok("dense batch window", err);
+    }
     int rows = 0;
     for (int k = 0; k < S; ++k) rows += segs[k].T;
     model::GraphLru<core::CapturedGraph>::Key key = batch_graph_key(m, segs, S);
@@ -1112,6 +1189,7 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     const Geometry& g = m.g;
     const Weights& w = m.w;
     const cudaStream_t s = st.stream;
+    if (core::DenseWeightStreamer* sm = streamer_ptr(m)) sm->begin_pass(first_stream_id_from(w, l0, l1));
     // A chunk gives no logits (a prompt's last token runs as a decode window), so the last layer's rows are read only by
     // a drafter: the MTP history takes every row's final hidden state, a block drafter the rows of its target layers.
     // When neither reads them, the last layer leaves only what the session keeps: an attention layer its cells; its FFN

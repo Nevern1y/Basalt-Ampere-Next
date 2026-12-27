@@ -418,13 +418,13 @@ void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, 
     check_cuda("stq_dense_out");
 }
 
-void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, uint16_t* act_h,
-                      float* y_f32, int T, const StqDecodeScratch& sc, void* stream) {
+void stq_dense_gate_up(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, int T,
+                       const StqDecodeScratch& sc, void* stream) {
     if (T <= 0) return;
     validate_mat(gate, T, sc);
     validate_mat(up, T, sc);
     if (gate.rows != up.rows || gate.K != up.K || 2 * gate.K > sc.max_k)
-        throw std::invalid_argument("stq_dense_swiglu: gate/up shape or scratch mismatch");
+        throw std::invalid_argument("stq_dense_gate_up: gate/up shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     __half* hi = reinterpret_cast<__half*>(sc.act_hi);
     bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (2 * (gate.K / kHad)), (unsigned) T), dim3(kHad), 0, st, x,
@@ -442,43 +442,36 @@ void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void
                                    sc.act_inv + (size_t) T * (size_t) (gate.K / kHad)),
                     st);
     }
-    bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (gate.rows / kHad), (unsigned) T), dim3(kHad), 0, st, ug,
+}
+
+void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, uint16_t* act_h,
+                      float* y_f32, int T, const StqDecodeScratch& sc, void* stream) {
+    if (T <= 0) return;
+    stq_dense_gate_up(gate, up, x, x_bf16, T, sc, stream);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
+    bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (gate.rows / kHad), (unsigned) T), dim3(kHad), 0, st, sc.inner_u,
                    uu, gate.svh, up.svh, act_h, y_f32, nullptr, nullptr, nullptr, (int) gate.rows);
     check_cuda("stq_dense_swiglu");
 }
 
+void stq_dense_prepare_down(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, int T,
+                            const StqDecodeScratch& sc, void* stream) {
+    if (T <= 0) return;
+    validate_mat(down, T, sc);
+    if (down.K != gate.rows || down.K != up.rows) throw std::invalid_argument("stq_dense_mlp: down shape mismatch");
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
+    bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (gate.rows / kHad), (unsigned) T), dim3(kHad), 0, st, sc.inner_u,
+                   uu, gate.svh, up.svh, nullptr, nullptr, down.suh, reinterpret_cast<__half*>(sc.act_hi), sc.act_inv, (int) gate.rows);
+    check_cuda("stq_dense_swiglu_down_in");
+}
+
 void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x, bool x_bf16,
                    float* y, int64_t ld_y, int T, const StqDecodeScratch& sc, void* stream) {
-    if (T <= 0) return;
-    validate_mat(gate, T, sc);
-    validate_mat(up, T, sc);
-    validate_mat(down, T, sc);
-    if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || 2 * gate.K > sc.max_k)
-        throw std::invalid_argument("stq_dense_mlp: gate/up/down shape or scratch mismatch");
-    const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    __half* hi = reinterpret_cast<__half*>(sc.act_hi);
-    bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (2 * (gate.K / kHad)), (unsigned) T), dim3(kHad), 0, st, x,
-                   x_bf16, gate.suh, up.suh, hi, sc.act_inv, (int) gate.K, T);
-    check_cuda("stq_dense_in_mlp");
-    float* ug = sc.inner_u;
-    float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
-    // Dual gate+up when the rates match or sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual);
-    // across buckets, one launch per matrix.
-    if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))) {
-        launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
-    } else {
-        launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
-        launch_rows(make_rows_args(up, nullptr, T, sc, uu, hi + (size_t) T * (size_t) gate.K,
-                                   sc.act_inv + (size_t) T * (size_t) (gate.K / kHad)),
-                    st);
-    }
-    bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (gate.rows / kHad), (unsigned) T), dim3(kHad), 0, st, ug,
-                   uu, gate.svh, up.svh, nullptr, nullptr, down.suh, hi, sc.act_inv, (int) gate.rows);
-    check_cuda("stq_dense_swiglu_down_in");
-    launch_rows(make_rows_args(down, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
-    bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) T), dim3(kHad), 0, st,
-                   sc.inner_u, down.svh, y, (int) down.rows, ld_y);
-    check_cuda("stq_dense_down_out");
+    stq_dense_gate_up(gate, up, x, x_bf16, T, sc, stream);
+    stq_dense_prepare_down(gate, up, down, T, sc, stream);
+    stq_dense_gemm_prepped(down, y, ld_y, T, sc, stream);
 }
 
 void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T, const StqDecodeScratch& sc,

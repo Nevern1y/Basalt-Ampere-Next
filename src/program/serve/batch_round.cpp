@@ -10,7 +10,6 @@
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/window_trace.hpp"
 #include "basalt/model/batch_driver.hpp"
-#include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
 
 #include <iterator>
@@ -47,6 +46,9 @@ struct SlotWin {
     int want = 0;
     int sfx_skip = 0;       // lookup match that skipped the next neural drafter launch
     int sfx_skip_k = 0;     // proposals held by that match
+    spec::SuffixDrafter::Evidence evidence;
+    spec::DraftProposal* tree = nullptr;
+    bool typed = false;
     bool drafting = false;
     bool solo = true;
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
@@ -83,6 +85,13 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         return;
     }
     const int own_limit = s.window_limit(sl.p);
+    w.evidence = {};
+    w.typed = false;
+    w.tree = pending_tree(s, sl.p, sl.x, sl.n_dr);
+    if (w.tree && (!lone_round || sl.pen_n)) {
+        sl.n_dr = w.tree->linearize(sl.dr, sl.dprob, sl.n_dr);
+        w.tree = nullptr;
+    }
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     const auto& sampling = slot_sampling[(size_t) b];
     if (!is_tree && !o.reproducible && (sampling.greedy || sampling.temperature <= 0) &&
@@ -90,19 +99,30 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         limit = std::min(limit, reply_window(s.max_window(), sl.max_new - sl.produced));
     const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
                                               own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
+    const bool use_history = lone_round && s.streamed_verification() && sl.sfx && !sl.pen_n && (!sl.guard || !sl.guard->on());
+    if (w.tree && use_history) bpolicy->graft(*w.tree, *sl.sfx, sl.dr, sl.dprob, sl.n_dr, most, sl.max_new - sl.produced);
     const int own = s.own_window(sl.dprob, sl.n_dr);
     w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
+    if (use_history && most >= 2 && (w.tree || (!sl.n_dr && sl.produced))) {
+        w.evidence = sl.sfx->evidence(most - 1, sl.sbuf);
+        w.match = w.evidence.match;
+        const auto pick = w.tree ? bpolicy->choose_tree(*w.tree, w.T, w.evidence, sl.max_new - sl.produced)
+                                 : spec::DraftPolicy::Pick{w.evidence.count > 0, w.evidence.count + 1};
+        if (pick.lookup) {
+            w.T = std::min(most, pick.t);
+            w.from_sfx = true;
+        }
+    } else if (sl.sfx && most >= 2) {
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
         const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
         if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-            const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                           : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
+            const auto pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match, s.max_neural_path())
+                                               : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
             if (pk.lookup) {
                 w.T = std::min(pk.t, most);
                 w.from_sfx = true;
@@ -310,9 +330,12 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         w.kept = 1;
     }
     if (auto* t = wt::active) {
+        if (w.from_sfx) t->w.proposal = "lookup";
+        else if (w.from_grammar) t->w.proposal = "grammar";
         t->w.offered += T - 1;
         t->w.accepted += std::max(0, emit_a);
         t->w.emitted += emitted;
+        t->w.used += std::min(std::max(0, emit_a), std::max(0, emitted - 1));
     }
     stats_window(b, T - 1, std::max(0, emit_a), emitted);
     sl.n_dr = 0;
@@ -320,6 +343,15 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.line = line;
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
+    if (!w.from_grammar && w.from_sfx && w.evidence.count) {
+        sl.sfx->observe(w.evidence, T - 1, a, fin != nullptr);
+        w.typed = true;
+    } else if (!w.from_grammar && !w.from_sfx && w.tree && T > 1 && (!sl.guard || !sl.guard->on())) {
+        price_tree(s, *bpolicy, *w.tree, T, sl.max_new - sent0, ctx - w.d.pos, sl.proposal_start, fin != nullptr);
+        bpolicy->observe_tree(*w.tree, T, out_.data(), a, fin != nullptr);
+        w.typed = true;
+    }
+    if (sl.capture) sl.proposal_start = lone_round && !fin ? Clock::now() : Clock::time_point{};
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
     const bool grammar = sl.guard && sl.guard->on();
     int next_width = s.max_window();
@@ -329,10 +361,13 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         next_width = reply_window(next_width, sl.max_new - sl.produced);
         if (next_width == 1) w.want = 0;
     }
-    if (w.want > 0 && sl.sfx && lone_round && !grammar) {
-        const int k = sl.sfx->propose(next_width - 1, sl.sbuf);
-        const int m = sl.sfx->last_match();
-        if (basalt::spec::SuffixDrafter::replaces_launch(m, k, next_width, bpolicy->lookup_rate(m), grammar)) {
+    if (w.want > 0 && sl.sfx && lone_round && !grammar && (!sl.pen_n || !s.streamed_verification())) {
+        const bool streamed = s.streamed_verification();
+        const auto evidence = streamed ? sl.sfx->evidence(next_width - 1, sl.sbuf) : spec::SuffixDrafter::Evidence{};
+        const int k = streamed ? evidence.count : sl.sfx->propose(next_width - 1, sl.sbuf);
+        const int m = streamed ? evidence.match : sl.sfx->last_match();
+        if (streamed ? bpolicy->skip_lookup(evidence, next_width, s.max_neural_path(), grammar)
+                     : spec::SuffixDrafter::replaces_launch(m, k, next_width, bpolicy->lookup_rate(m), grammar)) {
             w.want = 0;
             w.sfx_skip = m;
             w.sfx_skip_k = k;
@@ -340,6 +375,13 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     }
     w.drafting = false;
     return true;
+}
+
+static basalt::model::Result read_slot_drafts(basalt::model::ModelSession& s, Runtime::BSlot& sl,
+                                              const basalt::spec::DraftPolicy& policy, bool confident) {
+    const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
+    const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || confident || policy.may_verify(c, j, m); };
+    return s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need);
 }
 
 // The tokens go out while the drafts run; then the drafts are read, and the slot ends or goes on.
@@ -368,6 +410,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
     }
     gap_emit_ms += emit_ms_w;
+    if (auto* t = wt::active) t->w.emit_us = (long long) (emit_ms_w * 1000.0);
     {   // the decode gap warnings: judge this window's gap since the slot's previous emit, and keep its baselines
         const Clock::time_point now = Clock::now();
         WindowRecord rec;
@@ -403,16 +446,15 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     basalt::core::progress_beat();
     if (w.drafting) {
         const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
-        const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
         const Clock::time_point draft0 = Clock::now();
-        if (const basalt::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
+        if (const auto r = read_slot_drafts(s, sl, *bpolicy, w.confident); !r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         if (auto* t = wt::active) t->w.draft += wt::us(draft0, Clock::now());
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
-        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
+        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n && sl.dprob[0] <= 1.5f) {
             double joint = 1.0;
             for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
             if (joint >= 0.60) {
@@ -431,14 +473,15 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     if (fin == nullptr && (w.drafting || w.sfx_skip)) {
         if (w.solo) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
-            if (!w.from_grammar) {
+            if (w.typed || w.chance[0] > 1.5f) bpolicy->observe_cost(T, ms);
+            else if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
                 else bpolicy->observe_window(w.chance, T, a, ms);
             } else {
                 bpolicy->observe_cost(T, ms);
                 if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
             }
-        } else if (!w.from_sfx) {
+        } else if (!w.from_sfx && w.chance[0] <= 1.5f) {
             if (!w.from_grammar) bpolicy->observe_chances(w.chance, T, a);
             else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
         }
@@ -450,21 +493,17 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         t->w.result = fin ? fin : "ok";
         wt::active = nullptr;
     }
-    if (!basalt::core::diagnostics().draft_log.empty()) {
-        static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
-        if (f != nullptr) {
-            const auto msd = [](Clock::time_point x, Clock::time_point y) {
-                return std::chrono::duration<double, std::milli>(y - x).count();
-            };
-            const Clock::time_point tw0 = w.tw0 != Clock::time_point{} ? w.tw0 : w.round0;
-            const Clock::time_point tw1 = w.tw1 != Clock::time_point{} ? w.tw1 : Clock::now();
-            std::fprintf(f, "W %d %d %d %.3f %.3f %.3f", T, a, w.from_sfx ? 1 : 0, msd(w.round0, tw0), msd(tw0, tw1),
-                         msd(tw1, Clock::now()));
-            for (int i = 0; i < T - 1; ++i) std::fprintf(f, " %.4f", (double) w.chance[i]);
-            std::fputc('\n', f);
-            if (w.sfx_skip > 0) std::fprintf(f, "K %d %d %d\n", w.sfx_skip, w.sfx_skip_k, s.max_window());
-            if (fin != nullptr) std::fflush(f);
-        }
+    if (auto* f = draft_log.get()) {
+        const auto msd = [](Clock::time_point x, Clock::time_point y) {
+            return std::chrono::duration<double, std::milli>(y - x).count();
+        };
+        const Clock::time_point tw0 = w.tw0 != Clock::time_point{} ? w.tw0 : w.round0;
+        const Clock::time_point tw1 = w.tw1 != Clock::time_point{} ? w.tw1 : Clock::now();
+        std::fprintf(f, "W %d %d %d %.3f %.3f %.3f", T, a, w.from_sfx ? 1 : 0, msd(w.round0, tw0), msd(tw0, tw1),
+                     msd(tw1, Clock::now()));
+        for (int i = 0; i < T - 1; ++i) std::fprintf(f, " %.4f", (double) w.chance[i]);
+        std::fputc('\n', f);
+        if (w.sfx_skip > 0) std::fprintf(f, "K %d %d %d\n", w.sfx_skip, w.sfx_skip_k, s.max_window());
     }
     if (fin != nullptr) end_slot(b, fin);
     std::fflush(stdout);
@@ -472,6 +511,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
 }
 
 void Runtime::end_slot(int b, const char* fin) {
+    if (draft_log && (std::fflush(draft_log.get()) || std::ferror(draft_log.get())))
+        basalt::log::warn("basalt serve", "writing the draft log failed");
     BSlot& sl = bs[(size_t) b];
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
@@ -720,6 +761,21 @@ bool Runtime::batch_round() {
         wins.resize(slots_in.size());
         rows.resize(slots_in.size());
         confident = false;
+        // A streamed target pays a full DMA pass per group. When the already waiting
+        // requests fit, divide real row capacity fairly rather than pricing every row as
+        // a fresh pass. No queue delay, and no change to a resident model or a lone user.
+        auto& leader = slot_session(slots_in.front());
+        if (total_act > 1 && cap >= total_act && leader.streamed_verification()) {
+            confident = true;
+            per_slot_cap = std::min(leader.max_neural_path(), cap / total_act);
+            for (int i = 0; i < n_local; ++i) {
+                auto& w = wins[(size_t) i];
+                w.confident = true;
+                slot_window_begin(slots_in[(size_t) i], w, per_slot_cap);
+                rows[(size_t) i] = w.T;
+            }
+            return;
+        }
         const BSlot& s0 = bs[(size_t) slots_in[0]];
         if (slot_session(slots_in[0]).own_window(s0.dprob, s0.n_dr) > 0) {
             int64_t max_pos = 0;
@@ -742,10 +798,18 @@ bool Runtime::batch_round() {
             if (confident) per_slot_cap = std::min(cap, kSpecMax + 1);
             std::vector<std::vector<double>> joint(slots_in.size());
             for (int i = 0; i < n_local; ++i) {
-                const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
+                BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
+                if (sl.n_dr && sl.dprob[0] > 1.5f) {
+                    auto& session = slot_session(slots_in[(size_t) i]);
+                    auto* tree = pending_tree(session, sl.p, sl.x, sl.n_dr);
+                    if (tree && total_act > 1) sl.n_dr = tree->linearize(sl.dr, sl.dprob, sl.n_dr);
+                    else if (total_act > 1) sl.n_dr = 0;
+                }
                 double all = 1.0;
                 const int max_k = std::min(sl.n_dr, std::max(0, per_slot_cap - 1));
-                for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+                // No sharing decision for a lone tree; batch_shares gives it the remaining capacity.
+                for (int k = 0; k < max_k && sl.dprob[k] <= 1.5f; ++k)
+                    joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
             const std::vector<int> share =
                 confident ? batch_confident_shares(joint, (int) bs.size(), cap, total_act) : batch_shares(joint, cap);
@@ -1021,8 +1085,21 @@ bool Runtime::batch_round() {
         return false;
     }
     const Clock::time_point round0 = Clock::now();
+    // Admission in the solo-backed slot already emitted one pick. Without its first drafts the
+    // slot would feed that pick through the entire model alone before it starts speculating.
+    if (lone_round) {
+        BSlot& sl = bs[(size_t) act[0]];
+        auto& s = slot_session(act[0]);
+        if (!sl.windows && sl.produced == 1 && sl.max_new > 2 && !sl.n_dr && s.streamed_verification()) {
+            const Clock::time_point draft0 = Clock::now();
+            if (sl.capture) sl.proposal_start = draft0;
+            if (const auto r = s.draft_begin(sl.x, sl.p, drafts_ahead(1, s.max_window())); !r.ok()) return failed(r.message);
+            if (const auto r = read_slot_drafts(s, sl, *bpolicy, false); !r.ok()) return failed(r.message);
+            gap_work_ms += ms_since(draft0);
+        }
+    }
     // `cap`: the drafts' rows (round_rows), or one row a slot when the rounds measured more without drafts; the groups take up
-    // to batch_cap rows, so a slot reading its prompt's forced rows is not held to a draft share
+    // to batch_cap rows, so a slot reading the prompt's forced rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
     const bool spec = !measured || spolicy.draft(n_act);
     const int cap = std::min(batch_cap, spec ? slot_session(act[0]).round_rows(n_act) : n_act);
@@ -1138,7 +1215,10 @@ bool Runtime::batch_round() {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
-            if (confident && wins[i].want > 0)
+            if (confident && wins[i].want > 0 && ss.front()->streamed_verification()) {
+                const auto& slot = bs[(size_t) act[i]];
+                wins[i].want = reply_window(per_slot_cap, slot.max_new - slot.produced) - 1;
+            } else if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             if (wins[i].want > 0) {

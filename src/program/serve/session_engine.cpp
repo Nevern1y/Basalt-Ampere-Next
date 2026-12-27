@@ -60,8 +60,10 @@ public:
         // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
         // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
         const double off_card = session().off_card_expert_share();
-        policy.emplace(session().max_window(), 0.03, !o.reproducible, off_card);
-        bpolicy.emplace(session().max_window(), 0.03, !o.reproducible, off_card);
+        using Cost = basalt::spec::DraftPolicy::Cost;
+        const auto cost = session().streamed_verification() ? Cost::Streamed : Cost::PerRow;
+        policy.emplace(session().max_window(), 0.03, !o.reproducible, off_card, cost);
+        bpolicy.emplace(session().max_window(), 0.03, !o.reproducible, off_card, cost);
         if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         if (o.batch > 0) {
             bs.resize((size_t) o.batch);
@@ -120,6 +122,7 @@ public:
                (o.plan_drafter.empty() ? "" : "drafter=" + o.plan_drafter + " ");
     }
     int init_after_input() override {
+        const auto start = core::diagnostics().profile ? Clock::now() : Clock::time_point{};
         if (!reserve_checkpoints()) return 1;
         for (auto& s : sessions_)
             if (const basalt::model::Result r = s->prepare(); !r.ok()) {
@@ -127,6 +130,8 @@ public:
                 return 1;
             }
         start_guard();
+        if (core::diagnostics().profile)
+            basalt::log::info("basalt profile", "checkpoint and warmup_us=%lld", core::window_trace::us(start, Clock::now()));
         // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
         if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
@@ -886,11 +891,6 @@ public:
     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
     std::optional<basalt::spec::SuffixDrafter> sfx;
-    /// --draft-log FILE, opened once.
-    FILE* draft_log() {
-        static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
-        return f;
-    }
 
 private:
     bool memory_reply(long long reserve, int64_t slots, std::string* reply) {
@@ -939,7 +939,7 @@ public:
     void decode_stats_begin() {
         // the request begins: the baseline its expert counts are read against
         counts0_ = rt_.session().expert_counts();
-        draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
+        draft_log_ = rt_.draft_log.get();
         if (draft_log_ != nullptr) {
             std::fprintf(draft_log_, "R temp=%g S=%d\n", (double) req_temperature, max_window());
             std::fflush(draft_log_);
@@ -948,6 +948,14 @@ public:
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window() {
+        tree_ = pending_tree(rt_.session(), p, x, n_draft_);
+        if (tree_ && hist_n) {
+            n_draft_ = tree_->linearize(drafts_.data(), conf_.data(), n_draft_);
+            tree_ = nullptr;
+        }
+        if (tree_ && rt_.sfx && (!gguard || !gguard->on()))
+            rt_.policy->graft(*tree_, *rt_.sfx, drafts_.data(), conf_.data(), n_draft_,
+                              (int) std::min<int64_t>(max_window(), most_rows()), max_new - produced_n);
         if (n_draft_ > 0 && conf_[0] > 1.5f)
             return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
         const int T = rt_.policy->window(conf_.data(), n_draft_);
@@ -965,13 +973,24 @@ public:
         if (!rt_.sfx || first_window || ppl != nullptr) return;
         const int most = (int) std::min<int64_t>(max_window(), most_rows());
         if (most < 2) return;
+        if (rt_.session().streamed_verification() && !hist_n && (tree_ || !n_draft_) && (!gguard || !gguard->on())) {
+            evidence_ = rt_.sfx->evidence(most - 1, sbuf_.data());
+            const auto pick = tree_ ? rt_.policy->choose_tree(*tree_, T, evidence_, max_new - produced_n)
+                                    : spec::DraftPolicy::Pick{evidence_.count > 0, evidence_.count + 1};
+            if (pick.lookup) {
+                from_sfx = true;
+                T = std::min(most, pick.t);
+                sfx_match = evidence_.match;
+            }
+            return;
+        }
         const int k = rt_.sfx->propose(most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
-        const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
-                                                        : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+        const auto pk = is_tree ? rt_.policy->choose(T, k, sfx_match, rt_.session().max_neural_path())
+                                : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
         if (pk.lookup) {
             T = std::min(pk.t, most);
             from_sfx = true;
@@ -1035,7 +1054,8 @@ public:
         req_sp.counter = draws_;
         tree_acc_ = -1;
         if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
-        const basalt::model::Result r = rt_.session().decode_window(d);
+        const basalt::model::Result r = prepared_ ? prepared_->decode_tail(d) : rt_.session().decode_window(d);
+        prepared_ = nullptr;
         if (r.ok() && tree_acc_ >= 0)
             for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
         refused_ = r.status == basalt::model::Status::Refused;
@@ -1090,15 +1110,37 @@ public:
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
     bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch) {
+        // The next launch invalidates the proposal. Calibrate only the path just visited,
+        // not terminal tails or nodes whose parents the target never reached.
+        typed_window_ = false;
+        if (ppl == nullptr && !grammar_window && rt_.session().streamed_verification()) {
+            if (own_drafts_ && tree_ && T > 1) {
+                price_tree(rt_.session(), *rt_.policy, *tree_, T, max_new - produced_n, most_rows(), proposal_start_, !will_draft);
+                rt_.policy->observe_tree(*tree_, T, outv.data(), a, !will_draft);
+                typed_window_ = true;
+            } else if (!own_drafts_ && rt_.sfx && evidence_.count) {
+                rt_.sfx->observe(evidence_, T - 1, a, !will_draft);
+                if (auto* t = core::window_trace::active) t->w.proposal = "lookup";
+                typed_window_ = true;
+            }
+        }
+        tree_ = nullptr;
+        evidence_ = {};
         n_draft_ = 0;
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
+        if (capture) proposal_start_ = Clock::now();
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
-        if (rt_.sfx && !grammar_window && a >= e0) {
+        if (rt_.sfx && !grammar_window && a >= e0 && (!hist_n || !rt_.session().streamed_verification())) {
             int pre_match = 0;
-            const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (basalt::spec::SuffixDrafter::replaces_launch(pre_match, pre_k, max_window(),
-                                                            rt_.policy->lookup_rate(pre_match), grammar_window)) {
+            const bool streamed = rt_.session().streamed_verification();
+            const auto evidence = streamed ? rt_.sfx->evidence_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data())
+                                           : spec::SuffixDrafter::Evidence{};
+            pre_match = evidence.match;
+            const int pre_k = streamed ? evidence.count : rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1),
+                                                                                 max_window() - 1, sbuf_.data(), &pre_match);
+            if (streamed ? rt_.policy->skip_lookup(evidence, max_window(), rt_.session().max_neural_path(), grammar_window)
+                         : spec::SuffixDrafter::replaces_launch(pre_match, pre_k, max_window(), rt_.policy->lookup_rate(pre_match), grammar_window)) {
                 if (draft_log_ != nullptr) std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
                 after_launch();
                 return true;
@@ -1125,7 +1167,7 @@ public:
         }
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
         // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
+        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1 && !is_tree_draft()) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
             if (joint >= 0.60) {
@@ -1153,10 +1195,12 @@ public:
     bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
     bool window_cold() const { return rt_.session().window_cold(); }
     void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
-        if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
+        if (ppl != nullptr || (rt_.session().streamed_verification() && produced_n >= max_new)) return;
         const basalt::model::ModelSession& s = rt_.session();
         const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
-        if (!from_grammar) {
+        if (typed_window_ || (!window_conf_.empty() && window_conf_.front() > 1.5f)) {
+            rt_.policy->observe_cost(T, ms);
+        } else if (!from_grammar) {
             if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
             else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
         } else {
@@ -1284,6 +1328,7 @@ private:
     }
 
     SessionRuntime& rt_;
+    basalt::model::PromptTailSession* prepared_ = nullptr;   // this request, not reusable session state
     std::vector<Block> blocks_;
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
@@ -1292,6 +1337,10 @@ private:
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
+    spec::DraftProposal* tree_ = nullptr;
+    spec::SuffixDrafter::Evidence evidence_;
+    Clock::time_point proposal_start_{};
+    bool typed_window_ = false;
     FILE* draft_log_ = nullptr;
     basalt::model::ModelSession::ExpertCounts counts0_;
     std::string error_;
@@ -1324,6 +1373,12 @@ bool SessionRuntime::swap_out(int b) {
         return false;
     }
     s.kv_trim(0);
+    // The snapshot contains committed cells and IDs, not the pending draft tree or
+    // its taps. Never verify its best-first node array as a flat continuation.
+    if (s.streamed_verification()) {
+        sl.n_dr = 0;
+        sl.proposal_start = {};
+    }
     sl.swapped = true;
     ++preempted_total_;
     basalt::log::info("basalt serve", "KV pool: slot %d preempted at %lld positions, its cells in RAM (%s)", b, (long long) sl.p,
@@ -1678,9 +1733,31 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.between = gs.between;
             pr.others = rt_.batch_running();
             bool failed = false;
+            // fold_p0 would send every row through decode kernels and move the checkpoint.
+            // Here only the final row is staged, without sampling it or advancing the logical prefix.
+            const bool tail = !pr.more && !beside && !pr.others && !batch_first && !resumed_partial && !resume &&
+                              !geni && !ppl && req_reply < 0 && max_new > 0 && !pr.yield && req_logprobs < 0 &&
+                              !req_bias_present && hist_n == 0 && (!gguard || !gguard->on());
+            auto* mixed = tail ? dynamic_cast<basalt::model::PromptTailSession*>(&rt_.session()) : nullptr;
+            namespace wt = basalt::core::window_trace;
+            if (!capture && !beside && basalt::core::diagnostics().profile && !basalt::core::diagnostics().draft_log.empty())
+                capture = std::make_unique<wt::TraceSink>();
+            auto* trace = capture && !beside ? capture->begin(at, pr.n_tokens) : nullptr;
+            const auto began = trace ? Clock::now() : Clock::time_point{};
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
-                r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
+                if (mixed) {
+                    bool ready = false;
+                    r = mixed->prefill_tail(pr, ids32[(size_t) end], ready);
+                    if (r.ok() && ready) prepared_ = mixed;
+                } else r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
+            }
+            if (trace) {
+                trace->phase = prepared_ ? "prefill+tail" : "prefill";
+                trace->result = r.ok() ? (runtime_.halted() ? "cancel" : "ok") : "error";
+                trace->kept = r.ok() && !runtime_.halted() ? pr.n_tokens : 0;
+                trace->wall = wt::us(began, Clock::now());
+                wt::active = nullptr;
             }
             if (failed) return Flow::error;
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {

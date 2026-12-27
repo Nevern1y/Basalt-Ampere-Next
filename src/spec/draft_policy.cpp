@@ -2,6 +2,7 @@
 #include "basalt/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace basalt::spec {
 namespace {
@@ -9,8 +10,8 @@ namespace {
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
 // while a single size is measured (two measured sizes give the cost of a row; measured round times replace both).
 // `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
-constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
-                                                    3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
+constexpr double kShape[] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
+                             3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
 constexpr double kResidentRow = 0.14;
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
 // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
@@ -37,16 +38,38 @@ constexpr double kChanceDecay = 0.98;
 constexpr double kChancePriorN = 10.0;
 constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter window one row past the best is probed
 
+double copy_tokens(double q, int count) {
+    double e = 1.0, p = 1.0;
+    for (int i = 0; i < count; ++i) e += p *= q;
+    return e;
+}
+
+// Discount the long key that found the source. A lone hit needs at least as much independent
+// context as the prediction positions it displaces; alternatives at the same depth do not count.
+bool corroborated(const SuffixDrafter::Evidence& e, int path) {
+    return (e.sources > 1 && e.agree == e.count) || (e.accepted >= e.count && !e.rejected) ||
+           e.match - SuffixDrafter::LONG_ORDER >= std::min(e.count, path - 1);
+}
+
 }  // namespace
 
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, Cost cost)
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), cost_(cost) {
+    if (cost_ == Cost::Streamed) {
+        shape_.fill(1.0);
+        shape_[0] = 0.0;
+        return;
+    }
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
     shape_[0] = 0.0;
     shape_[1] = 1.0;
     for (int t = 2; t <= kMaxT; ++t) {
         const double res = 1.0 + kResidentRow * (double) (t - 1);
-        shape_[t] = (1.0 - w) * res + w * kShape[t];
+        // The original profile ends at 16. Extend its last slope, not zero-filled array entries
+        // (the first 17..32 row measurement would otherwise divide by zero).
+        constexpr int last = (int) std::size(kShape) - 1;
+        const double spilled = t <= last ? kShape[t] : kShape[last] + (t - last) * (kShape[last] - kShape[last - 1]);
+        shape_[t] = (1.0 - w) * res + w * spilled;
     }
 }
 
@@ -64,9 +87,9 @@ int DraftPolicy::chance_bin(float chance) {
 }
 
 double DraftPolicy::chance_rate(float chance) const {
+    if (!(chance >= 0 && chance <= 1)) return 0;  // a topology marker has no linear survival probability
     const int b = chance_bin(chance);
-    const double c = std::clamp((double) chance, 0.0, 1.0);
-    return (c_ok_[b] + kChancePriorN * c) / (c_n_[b] + kChancePriorN);
+    return (c_ok_[b] + kChancePriorN * chance) / (c_n_[b] + kChancePriorN);
 }
 
 // each bin's rate at its top edge (a chance of 1 in the last bin): no stated chance gets more
@@ -82,6 +105,197 @@ double DraftPolicy::best_rate() const {
 double DraftPolicy::lookup_rate(int match) const {
     const int b = bucket(match);
     return (ok_[b] + kPriorN * kPriorQ[b]) / (ok_[b] + bad_[b] + kPriorN);
+}
+
+double DraftPolicy::calibrated(float probability, const Calibration& bins) const {
+    const int b = chance_bin(probability);
+    return (bins.ok[b] + kChancePriorN * probability) / (bins.tested[b] + kChancePriorN);
+}
+
+// `mass[i]` is the probability of reaching node i, not the product of everything stored before it.
+// Preserve missing mass (the sampler can leave the tree). Independent bin calibration may put
+// more than unit mass on a sibling set; in that case share the parent's mass proportionally.
+double DraftPolicy::reach(const DraftProposal& p, int rows, int64_t max_new, double* mass) const {
+    if (p.kind == DraftProposal::Kind::None || max_new < 1 || rows < 1 || rows > p.n_nodes || rows > max_t_) return 0;
+    double siblings[kMaxT]{};
+    for (int i = 1; i < rows; ++i) {
+        const float edge = p.edge_p[i];
+        if (p.depth[i] >= max_new) mass[i] = 0;
+        else if (p.kind == DraftProposal::Kind::Linear) mass[i] = chance_rate(edge);
+        else if (p.kind == DraftProposal::Kind::Lookup) mass[i] = edge;
+        else mass[i] = calibrated(edge, i < p.neural_nodes ? tree_edges_ : history_edges_);
+        siblings[p.parent[i]] += mass[i];
+    }
+    double e = mass[0] = 1;
+    for (int i = 1; i < rows; ++i) {
+        const int parent = p.parent[i];
+        mass[i] *= mass[parent] / std::max(1.0, siblings[parent]);
+        e += mass[i];
+    }
+    return e;
+}
+
+double DraftPolicy::expected(const DraftProposal& proposal, int rows, int64_t max_new) const {
+    double mass[kMaxT];
+    return reach(proposal, rows, max_new, mass);
+}
+
+void DraftPolicy::observe_tree(const DraftProposal& tree, int t, const int32_t* picks, int accepted, bool terminal) {
+    if (terminal || !tree.tree() || t < 2 || t > tree.n_nodes || t > max_t_ || accepted < 0 || accepted >= t) return;
+    // Validate the entire walk before training. In particular, a truncated walk whose bonus still
+    // matches a child is not a rejection. Token IDs alone do not identify a branch.
+    int path[kMaxT] = {};
+    for (int i = 0; i < accepted; ++i) {
+        path[i + 1] = tree.child(path[i], picks[i], t);
+        if (path[i + 1] < 0) return;
+    }
+    if (tree.child(path[accepted], picks[accepted], t) >= 0) return;
+    for (int i = 1; i < t; ++i) {
+        const int depth = tree.depth[i] - 1;
+        if (depth > accepted || tree.parent[i] != path[depth]) continue;
+        auto& bins = i < tree.neural_nodes ? tree_edges_ : history_edges_;
+        const int b = chance_bin(tree.edge_p[i]);
+        bins.ok[b] = kChanceDecay * bins.ok[b] + (tree.tokens[i] == picks[depth]);
+        bins.tested[b] = kChanceDecay * bins.tested[b] + 1;
+    }
+    if (tree.kind == DraftProposal::Kind::Tree) {
+        double& mean = tree_tokens_[t];
+        mean += (mean > 0 ? kTokAlpha : 1.0) * (accepted + 1 - mean);
+    }
+}
+
+double DraftPolicy::copy_rate(const SuffixDrafter::Evidence& e) const {
+    return (e.accepted + kPriorN * kPriorQ[bucket(e.match)]) / (e.accepted + e.rejected + kPriorN);
+}
+
+bool DraftPolicy::skip_lookup(const SuffixDrafter::Evidence& e, int window, int path, bool grammar) const {
+    const int t = std::clamp(window, 1, max_t_);
+    path = std::clamp(path, 1, t);
+    const double q = copy_rate(e);
+    if (e.cooled || e.agree < e.count || !corroborated(e, path) ||
+        !SuffixDrafter::replaces_launch(e.match, e.count, t, q, grammar)) return false;
+    // Both choices pay for a full streamed pass. Do not assume the unlaunched proposal's time
+    // would all have been exposed, or charge a fraction of the DMA for a shorter verification.
+    const double neural = tree_tokens_[t] > 0 ? tree_tokens_[t] : 1 + 0.7 * (path - 1);
+    return copy_tokens(q, std::min(e.count, t - 1)) > neural * (1 + margin_);
+}
+
+DraftPolicy::Pick DraftPolicy::choose_tree(const DraftProposal& tree, int t, const SuffixDrafter::Evidence& e,
+                                          int64_t max_new) const {
+    const Pick keep{false, t};
+    if (!tree.tree() || t < 2 || t > tree.n_nodes || e.cooled || e.match < SuffixDrafter::LONG_ORDER || max_new < 2) return keep;
+    const int k = (int) std::min<int64_t>({e.count, e.agree, max_t_ - 1, max_new - 1});
+    if (k <= 0) return keep;
+    if (!corroborated(e, tree.trained_path)) {
+        const int first = tree.child(0, e.first, t);
+        if (first < 0 || k < 2 || tree.child(first, e.second, t) < 0) return keep;
+    }
+    if (copy_tokens(copy_rate(e), k) > expected(tree, t, max_new) * (1 + margin_)) return {true, k + 1};
+    return keep;
+}
+
+bool DraftPolicy::graft(DraftProposal& tree, const SuffixDrafter& history, int32_t* drafts, float* conf,
+                        int& n_draft, int most, int64_t max_new) const {
+    using Kind = DraftProposal::Kind;
+    const int width = std::min(most, max_t_);
+    if (tree.kind != Kind::Tree || n_draft + 1 != tree.n_nodes || tree.n_nodes < 2 || width <= tree.trained_path ||
+        max_new < 3 || !history.ends_with(tree.tokens[0]) || tree.pos != (int64_t) history.size() - 1 ||
+        !std::equal(tree.tokens + 1, tree.tokens + tree.n_nodes, drafts)) return false;
+    const int rows = std::min(tree.n_nodes, width);
+    double mass[kMaxT], removed[kMaxT + 1]{};
+    const double baseline = reach(tree, rows, max_new, mass);
+    bool parent[kMaxT]{};
+    for (int i = rows - 1; i > 0; --i) {
+        parent[tree.parent[i]] = true;
+        removed[i] = removed[i + 1] + mass[i];
+    }
+    // Keep the trained block's worth of best-first nodes and every ancestor of the chosen leaf.
+    // Compare the expected value of each indexed extension to exactly the tail it would evict.
+    double best_gain = margin_ * baseline;
+    int leaf = 0, keep = 0, count = 0;
+    float chance = 0;
+    int32_t best[kMaxT];
+    for (int i = 1; i < rows; ++i) {
+        const int depth = tree.depth[i];
+        const int room = (int) std::min<int64_t>(width - std::max(tree.trained_path, i + 1), max_new - depth - 1);
+        if (parent[i] || room < 1 || mass[i] * room <= best_gain) continue;
+        int32_t extra[kMaxT], tail[kMaxT];
+        for (int j = i; j; j = tree.parent[j]) extra[tree.depth[j] - 1] = tree.tokens[j];
+        const auto e = history.evidence_after(extra, depth, room, tail, SuffixDrafter::Tail::Branch);
+        if (e.cooled || e.match < SuffixDrafter::LONG_ORDER || e.match <= depth) continue;
+        const float q = (float) copy_rate(e);
+        const double edge = calibrated(q, history_edges_);
+        double joint = mass[i], gain = 0;
+        int winning = 0;
+        for (int k = 1; k <= std::min(e.indexed, e.agree) && tail[k - 1] >= 0; ++k) {
+            joint *= edge;
+            gain += joint;
+            const int prefix = std::min(rows, width - k);
+            const double net = gain - removed[prefix];
+            if (net > best_gain) {
+                best_gain = net;
+                leaf = i;
+                keep = prefix;
+                count = k;
+                chance = q;
+                winning = k;
+            }
+        }
+        if (winning) std::copy_n(tail, winning, best);
+    }
+    if (!count) return false;
+    tree.kind = Kind::Hybrid;
+    tree.n_nodes = tree.neural_nodes = keep;
+    tree.max_path = 1 + *std::max_element(tree.depth, tree.depth + keep);
+    for (int j = 0; j < count; ++j) {
+        // A leaf has no child, and every following parent is new. Only this real chain is added.
+        tree.append(leaf, best[j], chance);
+        leaf = tree.n_nodes - 1;
+        drafts[leaf - 1] = best[j];
+        conf[leaf - 1] = 2.0f;
+    }
+    n_draft = tree.n_nodes - 1;
+    return true;
+}
+
+void DraftPolicy::record(const Context& c, DraftProposal::Kind kind, int width, const Timing& timing) {
+    const auto w = std::find(widths.begin(), widths.end(), width);
+    if (!timed_ || w == widths.end() || width > max_t_ || kind == DraftProposal::Kind::None || c.placement == UINT64_MAX ||
+        c.dma_bytes == UINT64_MAX || c.kv < 0 || c.slots < 1) return;
+    double ms = timing.wall_ms;
+    if (ms < 0) {
+        if (timing.proposal_ms < 0 || timing.verify_ms <= 0 || timing.sampling_ms < 0 || timing.commit_ms < 0 ||
+            timing.transition_ms < 0) return;
+        ms = timing.proposal_ms + timing.verify_ms + timing.sampling_ms + timing.commit_ms + timing.transition_ms;
+    }
+    if (!(ms > 0) || !std::isfinite(ms)) return;
+    Price& price = prices_[(int) kind][c.cold][w - widths.begin()];
+    if (price.context == c) price.ms += kCostAlpha * (ms - price.ms);
+    else price = {c, ms};
+}
+
+DraftPolicy::Shadow DraftPolicy::shadow(const DraftProposal& p, int64_t max_new, int64_t ctx_left, const Context& c) const {
+    Shadow result;
+    double best = 0;
+    int measured = 0;
+    for (size_t i = 0; i < widths.size(); ++i) {
+        const int t = widths[i];
+        if (t > p.n_nodes || t > max_t_ || t > ctx_left || max_new < 1 || p.kind == DraftProposal::Kind::None) break;
+        result.useful[i] = expected(p, t, max_new);
+        const auto kind = p.kind == DraftProposal::Kind::Hybrid && t <= p.neural_nodes ? DraftProposal::Kind::Tree : p.kind;
+        const Price& price = prices_[(int) kind][c.cold][i];
+        if (price.context != c || price.ms <= 0) continue;
+        ++measured;
+        result.ms[i] = price.ms;
+        if (i && result.ms[i - 1] > 0) result.marginal_ms[i] = price.ms - result.ms[i - 1];
+        const double rate = result.useful[i] / price.ms;
+        if (rate > best) {
+            best = rate;
+            result.width = t;
+        }
+    }
+    if (measured < 2) result.width = 0;
+    return result;
 }
 
 bool DraftPolicy::recent(int t) const { return base_n_[t] > 0 && round_ - seen_[t] <= kStale; }
@@ -119,19 +333,17 @@ double DraftPolicy::cost_ms(int t) const {
     return (scale_ > 0 ? scale_ : 1.0) * base(t);       // before any round: the prior shape
 }
 
-double DraftPolicy::mtp_tokens(int t) const {
-    if (mtp_n_[t] > 0) return mtp_tok_[t];
-    return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
-}
-
-DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const {
+DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int path) const {
     const int t = std::clamp(t_mtp, 1, max_t_);
-    if (lookup_k <= 0) {
-        Pick p;
-        p.t = t;
-        return p;
-    }
-    return lookup_over(t, mtp_tokens(t) / cost_ms(t), lookup_k, match);
+    // A short repeat (for example a shared equation prefix) gives no evidence for the
+    // rest of an already drafted block. Never give up a full DMA pass for a trigram alone.
+    if (lookup_k <= 0 || (cost_ == Cost::Streamed && t > 1 && match < SuffixDrafter::LONG_ORDER))
+        return {false, t};
+    // A wider tree adds alternatives, not more prediction positions. Learn from the kept
+    // tokens at the actual width; only the cold estimate scales with the longest path.
+    const int depth = std::clamp(path, 1, t);
+    const double tokens = mtp_n_[t] > 0 ? std::min(mtp_tok_[t], (double) depth) : 1.0 + 0.7 * (depth - 1);
+    return lookup_over(t, tokens / cost_ms(t), lookup_k, match);
 }
 
 DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int lookup_k, int match) const {
@@ -232,6 +444,7 @@ void DraftPolicy::observe_chances(const float* chance, int t, int accepted) {
     // drafts after it were never tested
     const int tested = std::min(t - 1, accepted + 1);
     for (int i = 0; i < tested; ++i) {
+        if (!(chance[i] >= 0 && chance[i] <= 1)) break;
         const int b = chance_bin(chance[i]);
         c_ok_[b] = kChanceDecay * c_ok_[b] + (i < accepted ? 1.0 : 0.0);
         c_n_[b] = kChanceDecay * c_n_[b] + 1.0;

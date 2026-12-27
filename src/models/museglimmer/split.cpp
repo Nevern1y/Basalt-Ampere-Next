@@ -53,7 +53,6 @@ namespace {
 
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr int64_t kStageCells = 0;   // Split inference never expands the prompt's K and V buffers.
-constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what its first launches load
 
 // The main card's own part: the embedding, the head, the final norm and the drafter when it runs (the image encoder's
 // weights are not on the card: the tower is staged in RAM), the head's scratch and the side scratch beyond a later
@@ -125,18 +124,8 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     card_spare_ = reserve;
     pool_spares_.clear();
-    const auto conv_for = [&](int l0, int l1, bool main) -> uint64_t {
-        std::vector<uint64_t> full, ring;
-        int64_t ring_cap = 0;
-        pool_cells(g, kv_, full, ring, ring_cap, l0, l1);
-        auto stride = [](const std::vector<uint64_t>& v) {
-            uint64_t n = 0;
-            for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;
-            return n;
-        };
-        const uint64_t fixed = main ? pool_fixed_bytes(g, has_drafter(), kRows) : 0;
-        auto pages = [gran](uint64_t b) { return gran ? (b + gran - 1) / gran * gran : b; };
-        return pages(fixed) + pages((uint64_t) want * stride(full)) + pages((uint64_t) std::min(want, ring_cap) * stride(ring));
+    const auto conv_for = [&](int card) {
+        return pool_bytes(g, kv_, want, has_drafter(), kRows, gran, cut_.begin(card), cut_.end(card));
     };
     for (int c = 0; c < cut_.cards(); ++c) {
         size_t free_b = 0, total_b = 0;
@@ -148,13 +137,13 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
         uint64_t taken = 0;
         for (int k = 0; k < c; ++k)
             if (device_of(k) == device_of(c))
-                taken += conv_for(cut_.begin(k), cut_.end(k), k == 0) +
-                         (k == 0 ? shared_bytes(g, kStageCells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8)
+                taken += conv_for(k) +
+                         (k == 0 ? shared_bytes(pack_, kStageCells, kv_, n_sess, has_drafter())
                                  : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8));
         const uint64_t own =
-            c == 0 ? shared_bytes(g, kStageCells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8) + kSessionOwn
+            c == 0 ? shared_bytes(pack_, kStageCells, kv_, n_sess, has_drafter()) + kSessionOwn
                    : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8) + kCardSlack;
-        const uint64_t need = own + spare + conv_for(cut_.begin(c), cut_.end(c), c == 0) + taken;
+        const uint64_t need = own + spare + conv_for(c) + taken;
         if (need > free_b) {
             const std::string& label = flags_.gpus.cards[(size_t) c].label;
             return {model::Status::Error,

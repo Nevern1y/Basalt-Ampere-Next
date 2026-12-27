@@ -333,6 +333,19 @@ void test_swiglu_mlp_and_graph(const mg::StqDecodeScratch& sc, cudaStream_t st) 
     check(std::memcmp(mlp16_gr.data(), mlp16.data(), 16 * E * 4) == 0, "CUDA graph capture & replay bit-identical");
     cudaGraphExecDestroy(exec);
     cudaGraphDestroy(graph);
+    // Recycle gate and up immediately after their last consumer. Down must use only its own weights and
+    // the prepared FP32/FP16 scratch, with no intermediate BF16 round trip.
+    mg::stq_dense_gate_up(mgate.dev(), mup.dev(), d_x16, true, 16, sc, st);
+    mg::stq_dense_prepare_down(mgate.dev(), mup.dev(), mdown.dev(), 16, sc, st);
+    for (auto* m : {&mgate, &mup}) {
+        need_cuda(cudaMemsetAsync(m->d_trellis, 0, m->trellis.size(), st), "recycle trellis");
+        need_cuda(cudaMemsetAsync(m->d_svh, 0, m->svh.size() * 2, st), "recycle scale");
+    }
+    need_cuda(cudaMemsetAsync(d_ym, 0, 16 * E * 4, st), "clear staged result");
+    mg::stq_dense_gemm_prepped(mdown.dev(), d_ym, E, 16, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "sync staged MLP");
+    need_cuda(cudaMemcpy(mlp16_gr.data(), d_ym, 16 * E * 4, cudaMemcpyDeviceToHost), "copy staged MLP");
+    check(std::memcmp(mlp16_gr.data(), mlp16.data(), 16 * E * 4) == 0, "gate/up recycling preserves every down output bit");
 
     cudaFree(d_x16);
     cudaFree(d_act_h);

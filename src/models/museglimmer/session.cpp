@@ -37,7 +37,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
-    s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
+    s.tree = (int32_t*) a((size_t) R * (kTreeSlots + 1) * 4);
     if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, blog ? R : kRows, a);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
@@ -73,9 +73,10 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 
 }  // namespace
 
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows) {
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, bool streamed) {
     const Geometry& g = pack.geo;
     const bool use_draft = drafter && g.draft.layers > 0;
+    const bool stq_scr = pack.has_stq;  // open_pack includes STQ drafter tensors
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -84,8 +85,8 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     };
     {
         Shared s;
-        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8);
-        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8);   // the side scratch
+        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, stq_scr, pack.mx8);
+        if (sessions > 1 && !streamed) lay_shared(s, g, kRows, false, count, true, use_draft, stq_scr, pack.mx8);
     }
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0, pack.mx8));
     if (g.native) {
@@ -124,7 +125,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8);
+    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq || m.drafter_has_stq(), m.pack().mx8);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
@@ -134,7 +135,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
     }
     if (!main) return true;
     if (!prompt.init(m, err)) return false;
-    if (m.sessions() > 1) {   // a slot's short prompt chunk beside the batch windows
+    if (m.beside()) {   // a slot's short prompt chunk beside the batch windows
         side = std::make_unique<Shared>();
         if (!side->init(m, kRows, false, err)) return false;
     }
@@ -146,6 +147,7 @@ Session::~Session() {
     split_sync();
     graphs_.clear();
     split_graphs_.clear();
+    if (d_hist_) cudaFree(d_hist_);
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
@@ -193,7 +195,7 @@ bool Session::init(std::string& err) {
                 c.cs = c.vcs = full_cs;
             }
         }
-        pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
+        pooled.set_unmapped(m_.graph_bytes());
     }
     logits_ = (float*) fixed;
     m_.set_least(pooled_[0].least_backing());
@@ -223,7 +225,7 @@ bool Session::init(std::string& err) {
     else if (ok) pinned_.push_back(pick_h_);
     if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);
-    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
+    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) m_.verify_rows() * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;

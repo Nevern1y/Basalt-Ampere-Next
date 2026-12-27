@@ -44,6 +44,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import checkpoint_ernie55 as E  # noqa: E402
 import model_sections as S  # noqa: E402
+import fp8_fp4_codecs as codecs  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, append_section, undo_append  # noqa: E402
 
 SECTION = "dspark"
@@ -125,7 +126,7 @@ def _worker(job):
                 for cp, coff, cn, csh, sp, soff, sn, ssh in items:
                     codes = np.frombuffer(E._pread_bytes(cp, coff, cn), dtype=np.uint8).reshape(csh)
                     scales = np.frombuffer(E._pread_bytes(sp, soff, sn), dtype=np.uint8).reshape(ssh)
-                    out += E.mxfp4_rows(codes, scales).tobytes()
+                    out += codecs.mxfp4_rows(codes, scales).tobytes()
             return bytes(out)
         return f"unknown job kind {kind}"
     except Exception as ex:

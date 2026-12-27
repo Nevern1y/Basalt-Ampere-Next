@@ -74,6 +74,8 @@ public:
             o.spec_given = true;
         } else if (a == "--suffix-draft") {
             o.suffix_draft = std::atoi(args.next("--suffix-draft"));
+        } else if (a == "--profile") {
+            core::diagnostics().profile = true;
         } else if (a == "--draft-log") {
             core::diagnostics().draft_log = args.next("--draft-log");
         } else {
@@ -81,10 +83,10 @@ public:
         }
         return true;
     }
-    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
+    // The default is the neural block, not the target's wider tree/lookup capacity.
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
-        return draft_block(o.model, true);
+        return draft_block(o.model);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (o.kv.empty()) o.kv = "fp16";
@@ -92,9 +94,9 @@ public:
             basalt::log::error("basalt museglimmer", "--kv %s: the attention caches are fp16 (the default), fp8, int8 or nvfp4", o.kv.c_str());
             return 2;
         }
-        const int block = draft_block(o.model, !o.spec_given);
-        if (o.spec_given && (o.spec < 0 || o.spec > kRows)) {
-            basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kRows);
+        const int block = draft_block(o.model);
+        if (o.spec_given && (o.spec < 0 || o.spec > kTreeNodes)) {
+            basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kTreeNodes);
             return 2;
         }
         if (!o.spec_given) o.spec = block;
@@ -113,14 +115,11 @@ public:
 
 private:
     static constexpr int kMaxSlots = 64;
-    // the drafter's block (its widest window) when the pack holds one, else 0
-    static int draft_block(const std::string& path, bool automatic = false) {
+    // The drafter's trained block width when the pack holds one, else 0.
+    static int draft_block(const std::string& path) {
         core::ModelFile file;
         std::string err;
         const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
-        // The compressed packs target small cards. Keep the optional drafter out of the default memory plan.
-        const auto* native = kv ? kv->get("museglimmer.native_gguf") : nullptr;
-        if (automatic && kv && ((native && native->b) || file.meta().get("stq"))) return 0;
         const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
         return n ? std::min(kRows, (int) n->num()) : 0;
     }

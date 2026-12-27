@@ -293,6 +293,10 @@ int Runtime::execute() {
     // every abrupt exit (end_engine, a GPU-left-running _Exit, a CUDA fault) gets its one bounded last look at the
     // rings through core::last_look; with no recorder running the dump returns at once
     basalt::core::last_look_fn().store(&last_look_dump);
+    if (const auto& path = basalt::core::diagnostics().draft_log; !path.empty()) {
+        draft_log.reset(basalt::platform::open_file_utf8(path, "a"));
+        if (!draft_log) basalt::log::warn("basalt serve", "cannot open draft log %s", path.c_str());
+    }
     if (const int code = init_before_input()) { trace_error_dump(); return code; }
     if (const int code = init_protocol()) { trace_error_dump(); return code; }
     if (const int code = announce()) { trace_error_dump(); return code; }

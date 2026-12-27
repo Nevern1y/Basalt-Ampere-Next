@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/phase_budget.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "models/inkling2/copy_heat.hpp"
@@ -157,12 +158,21 @@ uint64_t InklingModel::promote(uint64_t keep_free) {
 
 uint64_t InklingModel::copy_room_wanted(uint64_t keep_free) const {
     if (!copies() || lent_ || copies_retired_ || wedged()) return 0;
-    uint64_t need = keep_free + late_room();
-    if (const std::vector<size_t> missing = copy_candidates(); !missing.empty()) {
-        need += copy_lay_.gran;   // the last granule's rounding
-        for (const size_t pair : missing) need += copy_stride(pair);
+    // Count the pages still missing, not a new granule on every consultation. The entire
+    // range is already sized for all RAM experts; prompt-loaned copies have separate backing.
+    uint64_t growth = 0;
+    if (copies_va_ && !loaned()) {
+        growth = copy_reserved_ - copy_maps_.size() * copy_lay_.gran;
+    } else {
+        const auto ne = (size_t) geo().n_expert;
+        uint64_t end = copy_lay_.end.empty() ? 0 : copy_lay_.end.back();
+        for (const auto& [l, e] : spill_.ram) {
+            const size_t pair = (size_t) l * ne + e;
+            if (!copy_[pair]) end = CopyLayout::aligned(end) + copy_stride(pair);
+        }
+        growth = copy_lay_.growth(end);
     }
-    return need > room() ? need - room() : 0;
+    return core::PhaseBudget{room(), keep_free}.shortfall(growth + late_room());
 }
 
 uint64_t InklingModel::promote_pairs(const std::vector<size_t>& pairs, uint64_t keep_free) {
@@ -179,8 +189,8 @@ uint64_t InklingModel::promote_pairs(const std::vector<size_t>& pairs, uint64_t 
         const uint64_t stride = copy_stride(pair);
         const uint64_t start = copy_lay_.end.empty() ? 0 : CopyLayout::aligned(copy_lay_.end.back());
         const uint64_t mapped = (uint64_t) copy_maps_.size() * gran, end = start + stride;
-        const uint64_t grow = end > mapped ? (end - mapped + gran - 1) / gran * gran : 0;
-        if (room() < keep_free + grow) break;
+        const uint64_t grow = copy_lay_.growth(end);
+        if (core::PhaseBudget{room(), keep_free}.shortfall(grow)) break;
         bool mapped_ok = true, out_of_memory = false;
         for (uint64_t g = 0; g < grow && mapped_ok; g += gran) {
             const unsigned long long h = core::vmm::map(copies_va_ + mapped + g, gran, &out_of_memory);

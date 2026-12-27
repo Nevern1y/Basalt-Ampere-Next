@@ -76,8 +76,8 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
 }
 
 /// Pure cap helper shared across adapters and CPU unit tests.
-inline uint64_t gpu_budget_cap(size_t cuda_free, uint64_t wddm_local) noexcept {
-    return std::min<uint64_t>(cuda_free, wddm_local);
+inline uint64_t gpu_budget_cap(size_t cuda_free, uint64_t wddm_local, uint64_t physical_free = UINT64_MAX) noexcept {
+    return std::min<uint64_t>({cuda_free, wddm_local, physical_free});
 }
 
 /// Snapshot of device memory availability as a planner or adapter may safely spend it.
@@ -85,6 +85,7 @@ struct GpuBudget {
     size_t cuda_free = 0;
     size_t total = 0;
     uint64_t wddm_local = UINT64_MAX;
+    uint64_t physical_free = UINT64_MAX;
     uint64_t spendable = 0;
 };
 
@@ -117,6 +118,22 @@ inline cudaError_t gpu_spendable_mem_info(size_t* spendable_free, size_t* total_
     if (spendable_free != nullptr) *spendable_free = (size_t) room;
     if (total_bytes != nullptr) *total_bytes = total;
     return e;
+}
+
+/// Cold placement only. A paging driver's initial per-process budget can include memory still held by the
+/// desktop, then contract during the load. NVML may lower the ceiling, never grant extra room over CUDA/DXGI.
+inline GpuBudget gpu_placement_budget() {
+    GpuBudget b;
+    if (gpu_mem_info(&b.cuda_free, &b.total) != cudaSuccess) return {};
+    b.spendable = gpu_spendable_room(b.cuda_free, &b.wddm_local);
+    if (platform::gpu_memory_pages() && !current_device_integrated()) {
+        size_t physical = 0, capacity = 0;
+        if (nvml_device_memory(physical, capacity)) {
+            b.physical_free = physical;
+            b.spendable = gpu_budget_cap(b.cuda_free, b.wddm_local, physical);
+        }
+    }
+    return b;
 }
 
 /// Returns whether `bytes` fit in spendable VRAM; never refuses when the runtime cannot report free memory.

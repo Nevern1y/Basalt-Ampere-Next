@@ -248,7 +248,15 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
     ls.down = slice(g.bf16 ? (uint64_t) W * F * 2 : mx8_bytes(W, F));
     ls.down_b = slice((uint64_t) W * 4);
     ls.bytes = o;
+    m.host_bytes = m.g_bytes + (uint64_t) g.layers * ls.bytes;
     return globals;
+}
+
+uint64_t staging_bytes(const Geometry& g) {
+    ImageEncoder::Impl m;
+    m.g = g;
+    lay_out(m);
+    return m.host_bytes;
 }
 
 uint64_t region_bytes(const Geometry& g, int cells) {
@@ -320,8 +328,6 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
     auto m = std::make_unique<Impl>();
     m->g = g;
     const std::vector<Want> globals = lay_out(*m);
-    const Slices& ls = m->ls;
-    m->host_bytes = m->g_bytes + (uint64_t) g.layers * ls.bytes;
     if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
         return false;
     // Only the caller touches CUDA. The CPU reader owns the pinned payload and scales

@@ -4,12 +4,12 @@
 
 namespace basalt::models::museglimmer {
 
-size_t Session::running_bytes() const {
+size_t Session::running_bytes_at(int64_t pos) const {
     size_t n = 0;
     for (int c = 0; c < m_.cut().cards(); ++c)   // a card's rings in one range
         for (int l = m_.cut().begin(c); l < m_.cut().end(c); ++l)
             if (g_.swa[(size_t) l]) {
-                n += (size_t) g_.window * (size_t) caches_[(size_t) l].cs;
+                n += (size_t) std::min<int64_t>(pos, g_.window) * (size_t) caches_[(size_t) l].cs;
                 break;
             }
     return n;
@@ -20,6 +20,8 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (save && (int64_t) hist_.size() - pos > kChunk)
         return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "museglimmer: a checkpoint past the session's position"};
+    st.head.clear();
+    st.regions.clear();
     st.peer_regions.clear();
     st.further.clear();
     for (int card = 0; card < m_.cut().cards(); ++card) {
@@ -64,9 +66,17 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    tail_pos_ = -1;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
+    // The positional prefix is still this session's on a rewind. Keep its surviving DFlash
+    // cells as well. A park/restore or a released slot has already invalidated them.
+    if (ds_) {
+        const int64_t from = ds_->from;
+        const bool live = !stale_ && from < pos && pos <= ds_->end;
+        draft_reset(pos);
+        if (live) ds_->from = from;
+    }
     stale_ = false;
-    draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here
     return {};
 }
 
@@ -142,18 +152,29 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
+    positions = std::min(positions, m_.context());
+    auto* trace = core::window_trace::active;
+    const auto t = trace ? core::window_trace::Clock::now() : core::window_trace::Clock::time_point{};
+    auto& sm = m_.streamer();
+    if (sm.loan_bytes() && positions > pooled_[0].backed()) {
+        const uint64_t growth = pooled_[0].growth(positions);
+        if (growth && sm.reclaim_if_needed(m_.projection_room(growth), m_.card_spare() + growth) != cudaSuccess)
+            return {model::Status::Error, "museglimmer: cannot return projection memory to KV"};
+    }
     for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
         bool refused = false;
         std::string err;
         const core::OnDevice on(m_.device_of(c));
-        if (!pooled_[(size_t) c].back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(c), m_.clear_stream(c), refused, err))
+        if (!pooled_[(size_t) c].back(positions, m_.kv_pool(c), m_.clear_stream(c), refused, err))
             return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
     }
+    if (trace && sm.active()) trace->w.dense.kv_us += core::window_trace::us(t, core::window_trace::Clock::now());
     return {};
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {
+    if (positions <= tail_pos_) tail_pos_ = -1;
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
         split_sync();

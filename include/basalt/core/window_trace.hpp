@@ -1,6 +1,9 @@
 #pragma once
 #include "basalt/core/diag.hpp"
 #include "basalt/platform/file.hpp"
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -22,44 +25,85 @@ struct Layer {
     int job_width[8] = {};
     bool qsa = false, profiled = false;
 };
+// Disjoint intervals on one stream. Transfer and compute timelines may overlap.
+enum class Stage : uint8_t { idle, h2d, refill, consumed, ready, projection, attention, gate_up, down, head,
+                             draft, selector, sample, compact, commit, count };
+struct Dense {
+    std::array<double, (size_t) Stage::count> ms{};
+    uint64_t h2d = 0, refill = 0, cached = 0, resident = 0, wasted = 0, generation = 0, scratch = 0, loan = 0;
+    long long enqueue_us = 0, kv_us = 0, reclaim_us = 0, workspace_us = 0;
+    unsigned transfers = 0, dropped = 0, pending = 0;
+    uint64_t local = 0, shared = 0, local_budget = 0, shared_budget = 0;
+    double first_ms = 0, last_ms = 0, overlap_ms = 0;
+};
 struct WindowTrace {
     long long pos = 0, wall = 0, verify = 0, commit = 0, draft = 0, ple = 0;
     long long head_ns = 0;
     long long ple_prefetch = -1;   // distinguishes no call from a sub-microsecond submission
     int width = 0, offered = 0, accepted = 0, emitted = 0, kept = 0, slots = 0;
     int requests = 0, cache_hits = 0, layers = 0;
+    int used = 0, dropped_layers = 0;
+    long long emit_us = 0;
+    const char* phase = "decode";
+    const char* proposal = "linear";
+    int shadow = 0, depth = 0;
+    double expected[3]{-1, -1, -1}, prices[3]{-1, -1, -1};
+    Dense dense;
     bool device = false;
     const char* result = "error";
 };
 static_assert(sizeof(WindowTrace) < 1024);
+// Post-pick work can still be in flight when the sampler returns. Keep the stamps with
+// their own entry until block flush, never with the next caller of the shared ring.
+struct Deferred {
+    virtual void collect(Dense&) noexcept = 0;
+    virtual ~Deferred() = default;
+};
 struct Entry {
     WindowTrace w;
-    Layer rows[64];
+    Layer rows[128];
+    std::unique_ptr<Deferred> tail;
 };
 inline thread_local Entry* active = nullptr;
 inline Layer* layer(long long index) {
-    if (!active || index < 0 || index >= 64) return nullptr;
+    if (!active || index < 0) return nullptr;
+    if ((uint64_t) index >= std::size(active->rows)) { ++active->w.dropped_layers; return nullptr; }
     if (active->w.layers <= index) active->w.layers = int(index + 1);
     return &active->rows[index];
 }
-// The command thread owns one bounded capture. No stream access or I/O inside a window.
+// The command thread drains full blocks between windows. Keep an explicit footer even on a short final block.
 class TraceSink {
-    static constexpr int capacity = 256;
+    static constexpr int capacity = 32;
     std::unique_ptr<Entry[]> entries;
     std::FILE* file = nullptr;
-    int used = 0, dropped = 0;
+    int used = 0, written = 0, dropped = 0, lost_layers = 0;
+    void flush() {
+        for (int i = 0; i < used; ++i) {
+            if (auto& tail = entries[i].tail) {
+                tail->collect(entries[i].w.dense);
+                tail.reset();
+            }
+            lost_layers += entries[i].w.dropped_layers;
+            emit(file, written, entries[i]);
+            if (std::ferror(file)) ++dropped;
+            else ++written;
+        }
+        used = 0;
+    }
 public:
     TraceSink() {
         const auto& d = diagnostics();
         if (!d.profile || d.draft_log.empty()) return;
         file = basalt::platform::open_file_utf8(d.draft_log + ".jsonl", "a");
         if (file) entries.reset(new Entry[capacity]);
+        else std::perror("basalt: opening window trace");
     }
     WindowTrace* begin(long long pos, int width) {
         active = nullptr;
         if (!file) return nullptr;
-        if (used == capacity) { ++dropped; return nullptr; }
+        if (used == capacity) flush();
         active = &entries[used++];
+        if (written || dropped) *active = Entry{};
         active->w.pos = pos;
         active->w.width = width;
         return &active->w;
@@ -72,9 +116,42 @@ public:
         std::fprintf(f, "{\"window\":%d,\"pos\":%lld,\"width\":%d,\"offered\":%d,\"accepted\":%d,\"emitted\":%d,"
                      "\"kept\":%d,\"discarded\":%d,\"result\":\"%s\",\"slots\":%d,\"dm\":%d,\"wall_us\":%lld,"
                      "\"verify_us\":%lld,\"commit_call_us\":%lld,\"draft_call_us\":%lld,\"ple_gather_us\":%lld,"
-                     "\"ple_prefetch_us\":%lld,\"ple_issued\":%d,\"ple_hits\":%d,\"head_pick_ns\":%lld,\"layers\":[",
+                     "\"ple_prefetch_us\":%lld,\"ple_issued\":%d,\"ple_hits\":%d,\"head_pick_ns\":%lld,",
                      ordinal, w.pos, w.width, w.offered, w.accepted, w.emitted, w.kept, w.width - w.kept, w.result,
                      w.slots, int(w.device), w.wall, w.verify, w.commit, w.draft, w.ple, w.ple_prefetch, w.requests, w.cache_hits, w.head_ns);
+        std::fprintf(f, "\"phase\":\"%s\",\"used_matches\":%d,\"retained_path_length\":%d,\"rejected_rows\":%d,"
+                        "\"emit_us\":%lld,\"dropped_layers\":%d,", w.phase, w.used, w.kept, w.width - w.kept, w.emit_us, w.dropped_layers);
+        std::fprintf(f, "\"proposal\":\"%s\",\"path_cap\":%d,\"shadow_width\":%d,\"useful_8_16_32\":[%.5f,%.5f,%.5f],"
+                        "\"cost_ms_8_16_32\":[%.5f,%.5f,%.5f],", w.proposal, w.depth, w.shadow, w.expected[0], w.expected[1],
+                     w.expected[2], w.prices[0], w.prices[1], w.prices[2]);
+        const auto& d = w.dense;
+        if (d.generation || d.dropped || d.transfers) {
+            const double dma = d.ms[(size_t) Stage::h2d] + d.ms[(size_t) Stage::refill];
+            if (d.local_budget || d.shared_budget)
+                std::fprintf(f, "\"dxgi_local_B\":%llu,\"dxgi_nonlocal_B\":%llu,\"dxgi_local_budget_B\":%llu,\"dxgi_nonlocal_budget_B\":%llu,",
+                             (unsigned long long) d.local, (unsigned long long) d.shared, (unsigned long long) d.local_budget,
+                             (unsigned long long) d.shared_budget);
+            std::fprintf(f, "\"dense\":{\"generation\":%llu,\"transfers\":%u,\"dropped\":%u,\"h2d_B\":%llu,\"phase_refill_B\":%llu,"
+                            "\"cached_read_B\":%llu,\"resident_read_B\":%llu,\"wasted_prefetch_B\":%llu,\"scratch_B\":%llu,\"loan_B\":%llu,"
+                            "\"enqueue_us\":%lld,\"kv_us\":%lld,\"reclaim_us\":%lld,\"workspace_us\":%lld,\"first_ms\":%.6f,\"last_ms\":%.6f,"
+                            "\"overlap_ms\":%.6f,\"effective_H2D_GBps\":%.5f,\"B_per_kept\":%.2f,\"B_per_emitted\":%.2f,",
+                         (unsigned long long) d.generation, d.transfers, d.dropped, (unsigned long long) d.h2d, (unsigned long long) d.refill,
+                         (unsigned long long) d.cached, (unsigned long long) d.resident, (unsigned long long) d.wasted,
+                         (unsigned long long) d.scratch, (unsigned long long) d.loan, d.enqueue_us, d.kv_us, d.reclaim_us, d.workspace_us,
+                         d.first_ms, d.last_ms, d.overlap_ms, dma > 0 ? (double) d.h2d / (dma * 1e6) : 0.,
+                         w.kept ? (double) d.h2d / w.kept : 0., w.emitted ? (double) d.h2d / w.emitted : 0.);
+            constexpr const char* names[] = {"idle", "h2d", "refill", "consumed_wait", "exposed_DMA_wait", "projection", "attention",
+                                             "gate_up", "down", "head", "draft", "selector", "sampling", "compact", "commit"};
+            static_assert(std::size(names) == (size_t) Stage::count);
+            std::fprintf(f, "\"pending\":%u,", d.pending);
+            for (size_t j = 1; j < std::size(names); ++j) {
+                std::fprintf(f, "\"%s_ms\":", names[j]);
+                if (d.ms[j] < 0) std::fputs("null", f);
+                else std::fprintf(f, "%.6f", d.ms[j]);
+                std::fputs(j + 1 == std::size(names) ? "}," : ",", f);
+            }
+        }
+        std::fputs("\"layers\":[", f);
         for (int j = 0; j < w.layers; ++j) {
             const auto& l = entry.rows[j];
             std::fprintf(f, "%s{\"layer\":%d,\"cpu\":%d,\"gpu\":%d,\"pcie\":%d,\"peer\":%d,\"jobs\":%d,\"unique\":%d,"
@@ -96,9 +173,10 @@ public:
     ~TraceSink() {
         active = nullptr;
         if (!file) return;
-        for (int i = 0; i < used; ++i) emit(file, i, entries[i]);
-        std::fprintf(file, "{\"end_request\":true,\"windows\":%d,\"dropped\":%d}\n", used, dropped);
-        std::fclose(file);
+        flush();
+        std::fprintf(file, "{\"end_request\":true,\"windows\":%d,\"dropped\":%d,\"dropped_layers\":%d}\n", written, dropped, lost_layers);
+        const bool error = std::ferror(file) != 0;
+        if (std::fclose(file) || error) std::perror("basalt: writing window trace");
     }
 };
 } // namespace basalt::core::window_trace

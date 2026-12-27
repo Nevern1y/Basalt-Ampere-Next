@@ -131,7 +131,8 @@ void free_region(void* mapping_base, uint64_t mapping_bytes);
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
 /// refusal is the limit.
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
-                uint32_t node_mask = 0, bool shared_mapping = false, bool local = false);
+                uint32_t node_mask = 0, bool shared_mapping = false, bool local = false,
+                uint64_t* current_usage = nullptr, uint64_t* segment_budget = nullptr);
 
 // Portable registrations consume each WDDM adapter's non-local budget. Host VMM instead backs the CPU tier
 // without registering the same pages on every adapter; other platforms keep their existing allocation path.

@@ -68,12 +68,19 @@ int main() {
         if (!c.segmented() || c.slots() != kSlots || c.mapped_bytes() < kSlots * kBlob) return fail("open sizes");
         uint8_t* const first = c.device_slot(0);
         if (!fill(c, 0, kSlots, kBlob)) return fail("fill");
+        const int64_t full_charge = c.mapped_bytes();
+        if (c.backed_within(30ll << 20) != (24ll << 20) || c.backed_within(32ll << 20) != (32ll << 20) ||
+            c.backed_within(full_charge - 1) >= full_charge || c.backed_within(full_charge) != full_charge)
+            return fail("a shrink must release a whole segment even when KV grew by only one page");
         const size_t before = free_vram();
         // keep 30 MiB: rounded up to whole 8 MiB segments = 32 MiB = 32 slots
         if (!c.shrink(30ll << 20, err)) return fail("shrink", err);
         if (c.slots() != 32 || c.mapped_bytes() != 32ll << 20 || c.bytes() != 32ll << 20)
             return fail("shrunk sizes");
         if (c.full_slots() != kSlots || c.full_bytes() != kSlots * kBlob) return fail("full sizes");
+        if (c.unmapped_bytes() + c.mapped_bytes() != full_charge ||
+            (sized && c.unmapped_bytes() <= c.full_bytes() - c.mapped_bytes()))
+            return fail("restore charge must include the last guard page, not only the slot payload");
         const size_t freed = free_vram() - before;
         if (freed + (8u << 20) < (size_t) (64ll << 20)) {   // ~64 MiB back to the driver (WDDM rounds a little)
             std::fprintf(stderr, "freed %zu bytes\n", freed);
@@ -82,7 +89,8 @@ int main() {
         if (c.device_slot(0) != first || !check(c, 32, kBlob)) return fail("slots kept after the shrink");
         // grow to 70 MiB: whole segments only, 64 MiB = 64 slots
         if (!c.grow(70ll << 20, err) || c.slots() != 64) return fail("grow part", err);
-        if (!c.grow(1ll << 40, err) || c.slots() != kSlots || c.mapped_bytes() < kSlots * kBlob)
+        if (!c.grow(full_charge - 1, err) || !c.unmapped_bytes()) return fail("cannot map a partial final page");
+        if (!c.grow(full_charge, err) || c.slots() != kSlots || c.mapped_bytes() != full_charge || c.unmapped_bytes())
             return fail("grow all", err);
         if (c.device_slot(0) != first || !check(c, 32, kBlob)) return fail("slots kept after the grow");
         if (!fill(c, 32, kSlots, kBlob) || !check(c, kSlots, kBlob)) return fail("the grown slots");
@@ -103,6 +111,9 @@ int main() {
         uint8_t* const first = c.device_slot(0);
         if (!fill(c, 0, kSlots, kBlob)) return fail("tail fill");
         const int64_t keep = c.full_bytes() - c.elastic_bytes() / 2;
+        const int64_t head = c.mapped_bytes() - c.elastic_bytes();
+        if (c.backed_within(head) != head || c.backed_within(head - 1) >= head || c.backed_within(keep) > keep)
+            return fail("mixed large head and granular tail follow actual offsets");
         if (!c.shrink(keep, err) || c.mapped_bytes() > keep + (2ll << 20) || c.mapped_bytes() < keep)
             return fail("tail shrink", err);
         if (c.slots() != c.slots_within(c.mapped_bytes()) || !check(c, c.slots(), kBlob)) return fail("tail kept");

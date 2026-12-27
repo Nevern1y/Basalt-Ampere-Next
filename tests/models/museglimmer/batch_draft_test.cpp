@@ -6,9 +6,11 @@
 // alone (draft_begin) offers the solo window's tree: its nodes marked by the chance 2, the first the path's first draft.
 // Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either.
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/model.hpp"
 
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/spec/draft_policy.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -69,6 +71,20 @@ int main(int argc, char** argv) {
     model::Started started;
     need(a->start(req, started), "start");
     check((int) started.sessions.size() == 2 * kSlots, "eight slots start");
+    if (g_failures) return 1;
+    const auto& loaded = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
+    if (loaded.streamer().active()) {
+        auto& first = *started.sessions.front();
+        check(first.prefill_window_rows() > 0 && first.prefill_beside_rows() > first.prefill_window_rows(),
+              "shared DMA ring keeps bounded prompt chunks between decode rounds");
+        const int32_t text[] = {954, 7963};
+        model::PrefillRequest read;
+        read.tokens = text;
+        read.n_tokens = 2;
+        read.beside = true;
+        check(first.prefill_chunk(read).status == model::Status::Refused,
+              "a second producer is refused before touching the DMA ring");
+    }
     // slot i and its twin kSlots + i hold the same prompt; the prompts differ in length and in tokens
     const std::vector<std::vector<int32_t>> prompts = {
         {954, 7963, 323, 11698, 373}, {954, 7963, 323, 6996, 373, 310}, {26, 589, 3168, 373}, {702, 1574, 954, 6996, 323, 290, 6996}};
@@ -133,6 +149,14 @@ int main(int argc, char** argv) {
             float prob[16] = {};
             int len = 0;
             need(s[i]->draft_end(got, prob, kDrafts, len, {}), "two-pass drafts");
+            auto* source = dynamic_cast<model::TreeDraftSession*>(s[i]);
+            const auto* block = source ? source->draft_proposal() : nullptr;
+            bool linear = block && block->kind == spec::DraftProposal::Kind::Linear && block->n_nodes == len + 1 &&
+                          block->pos == pos[i] && block->tokens[0] == next[i] && block->max_path == len + 1;
+            for (int j = 1; linear && j <= len; ++j)
+                linear = block->parent[j] == j - 1 && block->depth[j] == j && block->tokens[j] == got[j - 1] &&
+                         block->edge_p[j] == prob[j - 1];
+            check(linear, "each slot owns the actual linear prefix and its probabilities");
             check(len == want[i] && n[i] == len && std::memcmp(got, ids[i], len * sizeof(*got)) == 0 &&
                       std::memcmp(prob, conf[i], len * sizeof(*prob)) == 0,
                   "two-pass draft ids and confidences match for slot " + std::to_string(i));

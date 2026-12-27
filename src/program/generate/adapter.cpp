@@ -428,6 +428,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.gpus = o.gpus;
         lreq.max_context = o.max_context;
         lreq.sessions = std::max(o.batch, 1);
+        lreq.auto_sessions = o.serve && o.max_running == 0 && o.batch > 1;
         lreq.vision = o.vision;
         lreq.expert_profile = o.expert_profile;
         const std::string key = profile_key(model_file.meta());

@@ -10,7 +10,6 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/conversation_cache.hpp"
-#include "basalt/core/checkpoint_transfer.hpp"
 
 #include <cuda_runtime.h>
 
@@ -55,20 +54,16 @@ int main(int argc, char** argv) {
         g.n_head = 32, g.n_kv = 2, g.hd = 256, g.window = 2048;
         g.draft.layers = 5, g.draft.block = 16, g.draft.n_head = 32, g.draft.n_kv = 2, g.draft.hd = 256;
         g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
-        model::LoadRequest one;
-        one.sessions = 1, one.spec = mg::kRows, one.draft = true;
-        const int wide = mg::verify_rows(synthetic, one, false);
-        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "only a single card expands lookup");
+        const int wide = mg::verify_rows(synthetic, 1, mg::kRows, false);
+        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, 1, mg::kRows, true) == mg::kRows, "only a single card expands lookup");
         check(mg::pool_fixed_bytes(g, true, wide) - mg::pool_fixed_bytes(g, true) ==
                   (uint64_t) (wide - mg::kRows) * g.n_vocab * sizeof(float), "extra lookup logits fit beside the same draft rings");
-        one.sessions = 2;
-        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "batch slots keep the block width");
-        one.sessions = 1, one.spec = 8;
-        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "a shorter draft keeps the block width");
-        one.spec = mg::kRows, synthetic.has_stq = true;
-        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ keeps the block width");
+        check(mg::verify_rows(synthetic, 2, mg::kRows, false) == mg::kRows, "batch slots keep the block width");
+        check(mg::verify_rows(synthetic, 1, 8, false) == mg::kRows, "a shorter draft keeps the block width");
+        synthetic.has_stq = true;
+        check(mg::verify_rows(synthetic, 1, mg::kRows, false) == mg::kRows, "STQ keeps the block width");
         synthetic.has_stq = false, synthetic.mx8 = true;
-        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "an 8-bit pack keeps the block width");
+        check(mg::verify_rows(synthetic, 1, mg::kRows, false) == mg::kRows, "an 8-bit pack keeps the block width");
         synthetic.mx8 = false;
         const uint64_t pp_off = mg::PromptPath::bytes(g, false);
         const uint64_t pp_on = mg::PromptPath::bytes(g, true);
@@ -80,11 +75,64 @@ int main(int argc, char** argv) {
               "the drafter has scratch beyond its prompt buffers and wide lookup reserves more rows");
         const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
         const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
-        check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
-              "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
-        check(att_off < att_on && (att_on - att_off) > (240ull << 20),
-              "attach_bytes skips drafter scratch and session buffers when drafting is off");
+        const uint64_t tap_sum = (uint64_t) mg::prompt_chunk(g) * g.n_embd * sizeof(float);
+        check(pp_on >= pp_off + tap_sum && pp_on <= pp_off + tap_sum + 512,
+              "a wide attention workspace holds every temporary draft product, but never aliases the live tap sum");
+        check(att_on - att_off > pp_on - pp_off,
+              "the decode drafter has disjoint storage for its live rows");
         check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
+        // The same GPU budget must fit Auto when it fits one streamed session. Explicit batching is priced
+        // separately. These are dry plans: the workspace query needs CUDA, not a 30B allocation.
+        g.swa.assign(g.n_layers, true);
+        for (int l = 3; l < g.n_layers; l += 4) g.swa[(size_t) l] = false;
+        synthetic.has_stq = true;
+        model::LoadRequest request;
+        request.draft = true;
+        request.spec = mg::kRows;
+        core::DenseOffloadBudget budget;
+        constexpr uint64_t mib = 1ull << 20;
+        budget.vram_free = 4096 * mib;
+        budget.vram_required = 640 * mib;
+        budget.host_budget = 8192 * mib;
+        budget.min_ring_slots = 3;
+        std::vector<core::DenseTensorDesc> projections;
+        for (uint32_t i = 0; i < 64; ++i) projections.push_back({i, 64 * mib, 64 * mib});
+        const auto place = [&](int slots, bool automatic) {
+            request.sessions = slots;
+            request.auto_sessions = automatic;
+            return mg::plan_placement(synthetic, request, 32768, mg::KvType::I8, 2 * mib, projections, budget);
+        };
+        const auto solo = place(1, false), automatic = place(64, true), parallel = place(4, false);
+        check(solo.weights.fits && !solo.weights.streamed_ids.empty() && automatic.weights.fits && automatic.slots == 1 &&
+                  automatic.weights.streamed_ids == solo.weights.streamed_ids && automatic.pool == solo.pool,
+              "Auto does not spill extra projections for idle slots");
+        check(parallel.weights.fits && parallel.slots == 4 && parallel.pool == solo.pool && parallel.scratch > solo.scratch,
+              "a full conversation already covers four short windows, only the batch scratch grows");
+        const auto first = mg::pool_bytes(g, mg::KvType::I8, mg::kRows, true, mg::kRows, 2 * mib, 0, g.n_layers);
+        const int beyond = (int) (solo.pool / first) + 1;
+        const auto many = place(beyond, false);
+        check(many.weights.fits && many.pool == beyond * first && many.pool > solo.pool,
+              "all first windows fit together without also reserving a separate full conversation");
+        request.kv_pool = false;
+        const auto fixed = place(2, false);
+        check(fixed.weights.fits && fixed.pool == 2 * solo.pool, "fixed sessions never share the single-context floor");
+        request.kv_pool = true;
+        // Keep the same DMA concurrency: the solver can otherwise trade its fourth slot for one resident matrix.
+        budget.min_ring_slots = solo.weights.ring_slots;
+        budget.host_budget = solo.weights.host_streamed_bytes - 1;
+        const auto short_host = place(64, true);
+        check(!short_host.weights.fits && short_host.weights.host_shortfall > 0, "one byte short on pinned memory fails before load");
+        budget.host_budget = 0;
+        budget.vram_free = 32768 * mib;
+        const auto roomy = place(64, true);
+        check(roomy.weights.fits && roomy.slots == 64 && roomy.weights.streamed_ids.empty(), "Auto preserves fully resident batching");
+        const auto four = place(4, false);
+        budget.vram_free = budget.vram_required + four.scratch + four.pool + four.weights.vram_weights_bytes +
+                           mg::kCardSlack + 4 * mg::kSessionOwn;
+        const auto bounded = place(64, true);
+        check(bounded.weights.fits && bounded.slots == 4 && bounded.weights.streamed_ids.empty() &&
+                  !place(bounded.slots + 1, false).weights.fits, "Auto finds the resident slot boundary without host space");
+        synthetic.has_stq = false;
         g.draft.layers = 0;
         check(mg::PromptPath::bytes(g, false) == mg::PromptPath::bytes(g, true) &&
                   mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false) ==
@@ -106,8 +154,6 @@ int main(int argc, char** argv) {
         req.vision = true;
         req.max_context = 65536;
         req.kv = argc > 3 ? argv[3] : "int8";
-        req.vram_reserve_given = true;
-        req.vram_reserve_mib = 256;
     }
     model::Started started;
     if (const model::Result e = a->start(req, started); !e.ok()) {
@@ -119,6 +165,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "session: %s\n", e.message.c_str());
         return 1;
     }
+    const auto& loaded = static_cast<const mg::MuseGlimmerModel&>(*started.model);
+    const auto backed = s.kv_back(req.max_context);
+    check(backed.ok(), backed.ok() ? "the full requested context can be backed" : backed.message);
+    if (!backed.ok()) return 1;
     const int64_t nv = started.model->desc().n_vocab;
     // "The capital of France is": the float reference picks " Paris", then ".", " The", " capital"
     const int32_t prompt[5] = {954, 7963, 323, 11698, 373};
@@ -152,8 +202,17 @@ int main(int argc, char** argv) {
     window(prompt, 5, 0, n3, &again);
     check(n3 == next && std::memcmp(first.data(), again.data(), first.size() * sizeof(float)) == 0,
           "the window again from position 0: the same logits bits");
+    if (loaded.streamer().active()) {
+        const auto& stats = loaded.streamer().stats();
+        check(stats.passes == 5 && stats.on_demand_copies == 0 &&
+                  stats.acquires == stats.passes * loaded.streamer().streamed_count(),
+              "every streamed projection acquired exactly once per window with no demand copy");
+        const uint64_t cached = loaded.streamer().cached_bytes();
+        if (cached && loaded.streamer().streamed_count() > (size_t) loaded.streamer().ring_slots())
+            check(stats.bytes_transferred <= stats.passes * loaded.streamer().host_bytes() - (stats.passes - 1) * cached,
+                  "repeated windows reuse projections in the prompt allocation");
+    }
     if (req.vision) {
-        const auto& loaded = static_cast<const mg::MuseGlimmerModel&>(*started.model);
         std::printf("vision workspace: %s\n", loaded.shared_region() ? "shared with GGUF weights" : "ordinary dynamic allocation");
         std::ifstream image(argv[2], std::ios::binary);
         std::vector<uint8_t> data((std::istreambuf_iterator<char>(image)), std::istreambuf_iterator<char>());
@@ -168,8 +227,36 @@ int main(int argc, char** argv) {
         check(n3 == next && std::memcmp(first.data(), again.data(), first.size() * sizeof(float)) == 0,
               "replay the captured window after vision with bit-identical logits");
         size_t free = 0, total = 0;
-        check(cudaMemGetInfo(&free, &total) == cudaSuccess && free >= (size_t(req.vram_reserve_mib) << 20),
+        check(cudaMemGetInfo(&free, &total) == cudaSuccess && free >= loaded.card_spare(),
               "VRAM reserve survives full KV allocation, graph capture and vision");
+        if (!result.ok() || n <= 0) return 1;
+        // Run the same text + image + decode twice. First with the entire KV mapped, then
+        // with only a short prefix backed when the encoder takes the prompt workspace.
+        const auto& pool = loaded.kv_pool().pool;
+        const auto full = pool.taken();
+        std::vector<int32_t> prefix(2 * mg::kChunk - 5, 954);
+        const auto picture = [&](std::vector<float>& scores) {
+            model::PrefillRequest pre;
+            pre.pos = 5;
+            pre.tokens = prefix.data();
+            pre.n_tokens = pre.total_tokens = (int) prefix.size();
+            if (!s.prefill_chunk(pre).ok() || !s.prefill_embeddings(rows.data(), n, pre.pos + pre.n_tokens, grid).ok()) return false;
+            window(prompt, 1, pre.pos + pre.n_tokens + n, n3, &scores);
+            return true;
+        };
+        std::vector<float> with_image;
+        if (!picture(with_image)) return 1;
+        s.kv_trim(0);
+        window(prompt, 5, 0, n3, nullptr);
+        const auto small = pool.taken();
+        const auto encoded = s.encode_image(data.data(), data.size(), rows, n, grid);
+        s.images_done();
+        check(encoded.ok() && n > 0 && !loaded.streamer().loan_bytes(), "the encoder reclaims projections without losing the text prefix");
+        if (!encoded.ok() || !picture(again)) return 1;
+        check((small == full || pool.taken() > small) && pool.taken() <= full,
+              "image and prompt regrow elastic pages within the original KV budget");
+        check(with_image.size() == again.size() && std::memcmp(with_image.data(), again.data(), again.size() * sizeof(float)) == 0,
+              "the full and regrown image prompts give bit-identical next logits");
     }
     // a prompt read in one call, or cut inside a chunk with a call for the rest (the server's turn checkpoint): the
     // same logits bits for the window after it
@@ -199,8 +286,19 @@ int main(int argc, char** argv) {
         return bytes;
     };
     std::vector<float> whole, cut;
+    const auto& streamer = loaded.streamer();
+    const auto retained = streamer.loan_payload();
+    const auto before_read = streamer.stats().bytes_transferred;
     read(0, 39);
     const std::vector<uint8_t> at_whole = save_state(38);
+    if (streamer.active() && loaded.mixed_prompt() && mg::stq_prompt_mode() == mg::StqPromptMode::Fp16 &&
+        streamer.streamed_count() > (size_t) streamer.ring_slots() && streamer.host_bytes() > retained + streamer.slot_bytes()) {
+        check(streamer.cached_bytes() > streamer.loan_payload() &&
+                  streamer.stats().bytes_transferred - before_read < streamer.host_bytes() - retained,
+              "a short prompt preserves resident weights outside its live carve and avoids a second upload");
+    }
+    check(at_whole.size() == s.running_bytes_at(38) && at_whole.size() < s.running_bytes(),
+          "a short parked prefix needs only its backed rows");
     window(text.data() + 39, 1, 39, n3, &whole);
     read(0, 38);
     const std::vector<uint8_t> at_cut = save_state(38);
@@ -212,6 +310,38 @@ int main(int argc, char** argv) {
     window(text.data() + 39, 1, 39, n3, &cut);
     check(std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
           "a prompt cut one row before its end: the same logits bits as in one call");
+    if (loaded.mixed_prompt()) {
+        auto& mixed = dynamic_cast<model::PromptTailSession&>(s);
+        for (const int size : {15, 16, 17, 18, 31, 32, 33, 63, 64, 65, 127, 128, 129, 130, 513, 33}) {
+            text.resize((size_t) size);
+            for (int i = 0; i < size; ++i) text[(size_t) i] = 1000 + (7919 * i) % 30000;
+            read(0, size - 1);
+            const auto checkpoint = save_state(size - 1);
+            int32_t normal = -1, fused = -2;
+            window(&text.back(), 1, size - 1, normal, &whole);
+            model::PrefillRequest pre;
+            pre.n_tokens = pre.total_tokens = size - 1;
+            pre.tokens = text.data();
+            bool prepared = false;
+            const auto before = loaded.streamer().stats().passes;
+            check(mixed.prefill_tail(pre, text.back(), prepared).ok() &&
+                      prepared == (size - 1 > mg::kRows || size - 1 < loaded.verify_rows()),
+                  "canonical row class at prompt size " + std::to_string(size));
+            check(save_state(size - 1) == checkpoint, "mixed tail does not enter the prefix checkpoint");
+            model::DecodeRequest row;
+            row.tokens = &text.back(); row.pos = size - 1; row.n_tokens = 1; row.next_token = &fused; row.logits = cut.data();
+            if (prepared) {
+                auto wrong = row;
+                ++wrong.pos;
+                check(mixed.decode_tail(wrong).status == model::Status::Refused, "a prepared tail cannot advance a different position");
+            }
+            const auto r = prepared ? mixed.decode_tail(row) : s.decode_window(row);
+            check(r.ok() && normal == fused && std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
+                  "mixed tail has all the ordinary logits bits at " + std::to_string(size));
+            check(loaded.streamer().stats().passes == before + (prepared ? 1 : 2), "only eligible rows save a target pass");
+            check(mixed.decode_tail(row).status == model::Status::Refused, "consuming the prepared row twice is refused");
+        }
+    }
     if (req.kv == "zha") {
         text.resize(1281);
         for (size_t i = 0; i < text.size(); ++i) text[i] = 1000 + int32_t((i * 7919) % 30000);

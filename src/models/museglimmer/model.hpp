@@ -1,11 +1,14 @@
-// src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: every weight on the main card as the release stores it
+// src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: resident or DMA-staged weights in their stored format
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
 // head), the norms as fp32 factors made from their BF16 weights at load. An 8-bit pack holds the same matrices as MXFP8
 // blocks (Pack::mx8), the MLP's gate and up stacked.
 #pragma once
 
+#include "basalt/core/dense_weight_streamer.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
@@ -20,6 +23,8 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace basalt::models::museglimmer {
@@ -29,12 +34,14 @@ constexpr int64_t kDefaultContext = 8192;
 constexpr int kChunk = 2048;
 inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : kChunk; }
 
-/// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
-/// The neural block and the attention scratch keep their own widths.
+/// Tree width is independent of the neural block's depth. Attention still works in kRows groups.
+constexpr int kTreeNodes = (int) std::extent_v<decltype(kernels::DraftTree::tokens)>;
+static_assert(kTreeNodes <= kBatchRows);
 constexpr int kLookupRows = kBatchRows;
-inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
-    const bool nvfp4 = !pack.has_stq && !pack.mx8 && !pack.geo.native;   // an STQ, 8-bit or GGUF pack keeps the block width
-    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 && !split
+inline int verify_rows(const Pack& pack, int slots, int spec, bool split, bool offloaded = false) {
+    if (spec > kRows && !split && !pack.mx8 && !pack.geo.native) return std::min(spec, kTreeNodes);
+    const bool nvfp4 = !pack.has_stq && !pack.mx8 && !pack.geo.native;
+    return slots <= 1 && spec == kRows && pack.geo.draft.block == kRows && nvfp4 && !split && !offloaded
                ? kLookupRows : kRows;
 }
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
@@ -46,10 +53,12 @@ constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
+    uint32_t stream_id = core::kNoStreamId;
     int64_t rows = 0, K = 0;
     int type = 45;
     float gguf_scale = 1.0f;  // GGUF NVFP4 per-matrix multiplier, in addition to block scales
     bool native() const { return type != 45; }
+    bool present() const noexcept { return w != nullptr || stream_id != core::kNoStreamId; }
 };
 
 // A fixed address for each cached projection, including across replays of captured graphs.
@@ -82,6 +91,10 @@ struct LayerWeights {
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
 
+constexpr uint64_t kCardSlack = 256ull << 20;     // cuBLAS handle and modules loaded on first use
+constexpr uint64_t kSessionOwn = 16ull << 20;     // sampling buffers and staging
+constexpr uint64_t kSessionGraphs = 48ull << 20;  // captured window graphs, charged to the KV pool
+
 class PromptPath;
 struct DraftWeights;
 
@@ -97,6 +110,7 @@ public:
     std::string gpu_report(int card) const override { return card < 0 ? std::string() : split_report((size_t) card); }
 
     const Pack& pack() const { return pack_; }
+    bool mixed_prompt() const { return mixed_prompt_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
@@ -110,13 +124,22 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
     bool has_drafter() const { return draft_ != nullptr; }
+    bool drafter_has_stq() const;
     const DraftWeights& drafter() const { return *draft_; }
+    /// Async DMA weight streamer (inactive when every matrix fits in VRAM).
+    core::DenseWeightStreamer& streamer() const { return streamer_; }
+    uint32_t layer_first_stream_id(int l) const;
     /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
-    int verify_rows() const { return museglimmer::verify_rows(pack_, flags_, cut_.split()); }
+    uint64_t host_weight_bytes() const { return host_weight_bytes_; }
+    uint64_t host_embd_bytes() const { return host_embd_bytes_; }
+    uint64_t host_selector_bytes() const { return host_selector_bytes_; }
+    int verify_rows() const { return verify_rows_; }
+    bool beside() const { return sessions() > 1 && !streamer_.active() && !cut_.split(); }
+    uint64_t graph_bytes() const { return streamer_.active() ? 0 : kSessionGraphs; }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
@@ -132,6 +155,8 @@ public:
     /// [vision] The image encoder (staged with --vision, else empty) and the card's spare its region's room is lent beside.
     vision::ImageEncoder& encoder() const { return vis_; }
     uint64_t card_spare() const { return card_spare_; }
+    /// Reclaimable budget between image calls, after any impending KV growth.
+    uint64_t projection_room(uint64_t growth = 0) const;
     uint8_t* shared_region() const { return shared_region_; }
     bool restore_projections() const;
     /// The global layers' bytes of one position (on card `card`; -1: every card).
@@ -147,7 +172,14 @@ private:
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
+    /// Schedule one unchanged table into its planned home. Return the CUDA address in either case.
+    void* load_table(const TensorRef& t, core::LoadPlan& reads, int file, void*& host, std::string& err);
     void* device_buf(uint64_t bytes);
+    // Single-card streamed projections and resident drafter matrices have the same lifetime.
+    // Plan conservatively as individual allocations, lend only the measured surplus to KV.
+    std::unique_ptr<core::DeviceArena> packed_weights_;
+    void reserve_packed_weights();
+    bool packable(const TensorRef& t) const;
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
@@ -164,6 +196,14 @@ private:
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
     std::set<std::string> mapped_;
+    std::unordered_map<std::string, uint32_t> stream_ids_;
+    std::vector<uint32_t> layer_first_sid_;
+    mutable core::DenseWeightStreamer streamer_;
+    uint64_t host_weight_bytes_ = 0;
+    uint64_t host_embd_bytes_ = 0;
+    uint64_t host_selector_bytes_ = 0;
+    int verify_rows_ = kRows;
+    bool mixed_prompt_ = false;
     std::vector<void*> pinned_;
     std::vector<VisionCopy> mapped_copies_, vision_copies_;
     uint8_t* shared_region_ = nullptr;   // prompt scratch followed by projection copies, reused for pictures
@@ -184,6 +224,7 @@ private:
     std::vector<std::unique_ptr<core::SharedKvPool>> pools_;   // per card
     std::vector<cudaStream_t> clear_streams_;                  // per card
     std::vector<uint64_t> pool_spares_;                        // per card: what its pool leaves free
+    uint64_t pool_floor_ = 0;             // single-card minimum backing checked again after session allocation
     uint64_t least_ = 0;
     mutable vision::ImageEncoder vis_;       ///< [vision]
     uint64_t card_spare_ = 0;
@@ -206,14 +247,18 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
 
-/// What a session keeps beside the pool on the main card (the sampling buffers and staging).
-constexpr uint64_t kSessionOwn = 16ull << 20;
-/// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
-constexpr uint64_t kSessionGraphs = 48ull << 20;
-uint64_t conversation_budget(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, uint64_t gran);
+/// The device bytes the KV pool must back across a layer range, before any window graphs.
+uint64_t pool_bytes(const Geometry& g, KvType kv, int64_t context, bool drafter, int rows, uint64_t gran, int l0, int l1);
+
+struct Placement {
+    core::DenseOffloadPlan weights;
+    int slots = 1, rows = kRows;
+    uint64_t pool = 0, scratch = 0;
+};
+Placement plan_placement(const Pack& pack, const model::LoadRequest& req, int64_t context, KvType kv, uint64_t gran,
+                         const std::vector<core::DenseTensorDesc>& descs, core::DenseOffloadBudget budget);
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
-                      bool mx8 = false, int rows = kRows);
+uint64_t shared_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -224,7 +269,8 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
                 int l0 = 0, int l1 = -1);
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
 /// prompt path's buffers the first session makes, and every session's own buffers.
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows);
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows,
+                      bool streamed = false);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);

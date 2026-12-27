@@ -14,13 +14,14 @@ import sys
 import tempfile
 from pathlib import Path
 
-from batch_stop_test import Engine, slot_flag
+from batch_stop_test import Engine
 
 
 def generate(eng: Engine, slot: int, ids: list[int], cancel_after: int = -1) -> tuple[int, list[str]]:
     eng.send(f"SGEN {slot} 1 temperature=0 {','.join(map(str, ids))}")
     reused = -1
     stopped = False
+    picks = []
     while True:
         fields = eng.read().split()
         if fields[0] == "PP" and cancel_after >= 0 and not stopped:
@@ -30,11 +31,17 @@ def generate(eng: Engine, slot: int, ids: list[int], cancel_after: int = -1) -> 
                 stopped = True
         elif fields[0] == "REUSED":
             reused = int(fields[1])
+        elif fields[0] == "T":
+            picks.append(fields[1])
         elif fields[0] == "DONE":
+            if int(fields[8]) != reused or int(fields[1]) != len(picks):
+                raise RuntimeError(f"slot {slot}: inconsistent DONE counters: {fields}")
             if cancel_after >= 0:
-                if not stopped or fields[5] != "cancel" or not cancel_after < int(fields[14]) < len(ids):
+                if picks or not stopped or fields[5] != "cancel" or not cancel_after < int(fields[14]) < len(ids):
                     raise RuntimeError(f"the request did not stop after its root and before the end: {fields}")
-            return reused, fields
+            elif len(picks) != 1 or int(fields[14]) + reused != len(ids):
+                raise RuntimeError(f"slot {slot}: incomplete retry: {fields}")
+            return reused, picks
 
 
 def main() -> int:
@@ -49,22 +56,23 @@ def main() -> int:
     prompt = [5] * root + [9, 12] + [6] * 65536 + [9, 13, 5]
     sibling = [7] * 200 + [9, 13, 5]
     with tempfile.TemporaryDirectory(prefix="basalt_prompt_cancel_") as tmp:
-        eng = Engine([args.engine, "--model", args.model, "--serve", slot_flag(args.engine, args.model), "2", "--prompt-cache", "2",
+        eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2", "--prompt-cache", "2",
                       "--turn-token", "9", "--prompt-cache-root", "2048",
                       "--max-context", str(len(prompt) + 4096), *extra], Path(tmp) / "engine.log")
         try:
-            generate(eng, 0, sibling)
+            _, other = generate(eng, 0, sibling)
             generate(eng, 1, prompt, cancel_after=root)
             # An immediate retry resumes a completed part, never the partially read private turn.
-            reused, _ = generate(eng, 1, prompt)
+            reused, answer = generate(eng, 1, prompt)
             if reused != root:
                 raise RuntimeError(f"cancelled slot reused {reused} tokens; expected its {root}-token root")
-            reused, _ = generate(eng, 1, prompt)
-            if reused < len(prompt) - 1:
-                raise RuntimeError(f"completed retry reused only {reused} of {len(prompt) - 1} tokens")
-            reused, _ = generate(eng, 0, sibling)
-            if reused < len(sibling) - 1:
-                raise RuntimeError(f"the other slot lost its conversation: reused {reused} tokens")
+            for slot, ids, expected in ((1, prompt, answer), (0, sibling, other)):
+                # Mount the explicit turn boundary first. With no new marker past it,
+                # the next checkpoint is immediately before the final prompt token.
+                for boundary in (len(ids) - 3, len(ids) - 1):
+                    reused, replay = generate(eng, slot, ids)
+                    if reused != boundary or replay != expected:
+                        raise RuntimeError(f"slot {slot}: reused {reused} instead of {boundary}, picks {replay} vs {expected}")
         finally:
             eng.stop()
     print("prompt_cancel_test: PASS")

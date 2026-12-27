@@ -1,5 +1,6 @@
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture, reads its
 // pack into the shared dense stack and hands out its sessions.
+#include "basalt/core/dense_weight_streamer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/qwen35/adapter.hpp"
 
@@ -27,6 +28,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <unordered_map>
 
 namespace basalt::models::qwen35 {
 namespace {
@@ -144,6 +147,7 @@ public:
         }
         if (embd_) cudaFreeHost(embd_);
         if (experts_dev_) cudaFree(experts_dev_);
+        streamer_.reset();
     }
 
     const model::ModelDesc& desc() const override { return desc_; }
@@ -240,6 +244,93 @@ private:
         if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
         plan_file_ = plan_.file(path);
         stage_file_ = stage_plan_.file(path);
+        streamed_names_.clear();
+        host_weight_bytes_ = 0;
+        streamer_.reset();
+        const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
+        const bool mtp_opt = o.drafter == dense::Drafter::Mtp;
+        const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp_opt, o.kv_format(), o.kv_resident, 0, split_at_);
+        const uint64_t base_need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
+                                     (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
+        // Single-card dense offload: keep everything in VRAM when it fits (streamer_ stays null, zero overhead);
+        // otherwise stream the smallest lowest-priority projections through a bounded async DMA ring.
+        const bool single_dense = !moe_ && req.gpus.cards.size() == 1 && split_at_ == 0 && bounds_.size() <= 2;
+        if (single_dense) {
+            std::vector<core::DenseTensorDesc> descs;
+            std::vector<std::string> desc_names;
+            std::set<std::string> planned_names;
+            auto push_desc = [&](const std::string& tname, int prio, bool must_res) {
+                const auto tit = tensors_.find(tname);
+                if (tit == tensors_.end()) return;
+                core::DenseTensorDesc d;
+                d.id = (uint32_t) descs.size();
+                d.bytes = tensor_payload_bytes(tit->second);
+                d.vram_bytes = weight_bytes(tit->second);
+                d.priority = prio;
+                d.allow_mapped = false;
+                d.must_resident = must_res;
+                descs.push_back(d);
+                desc_names.push_back(tname);
+                planned_names.insert(tname);
+            };
+            push_desc("output.weight", 3, true);
+            for (int il = 0; il < g.n_layers; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                if (g.kinds[(size_t) il] == dense::Mixer::Gdn) {
+                    push_desc(p + "attn_qkv.weight", 1, false);
+                    push_desc(p + "attn_gate.weight", 1, false);
+                    push_desc(p + "ssm_out.weight", 1, false);
+                } else {
+                    push_desc(p + "attn_q.weight", 1, false);
+                    push_desc(p + "attn_k.weight", 1, false);
+                    push_desc(p + "attn_v.weight", 1, false);
+                    push_desc(p + "attn_output.weight", 1, false);
+                }
+                push_desc(p + "ffn_gate.weight", 3, false);
+                push_desc(p + "ffn_up.weight", 3, false);
+                push_desc(p + "ffn_down.weight", 3, false);
+            }
+            uint64_t fixed_tensors = 0;
+            for (const TensorInfo& t : gg.tensors())
+                if (on_card(t.name, o, 0, g.n_layers) && !planned_names.count(t.name)) fixed_tensors += weight_bytes(t);
+            int dev = 0;
+            cudaGetDevice(&dev);
+            size_t free_b = 0, total_b = 0;
+            core::gpu_spendable_mem_info(&free_b, &total_b);
+            const auto te_it = tensors_.find("token_embd.weight");
+            const uint64_t embd_b = te_it != tensors_.end() ? tensor_payload_bytes(te_it->second) : 0;
+            const uint64_t host_cap = core::safe_dense_host_budget(dev, req.resident_budget);
+            core::DenseOffloadBudget ob;
+            ob.vram_free = free_b;
+            ob.vram_required = fixed_tensors + base_need_b + reserve + (512ull << 20);
+            ob.host_budget = host_cap > embd_b ? host_cap - embd_b : 0;
+            ob.min_ring_slots = 3;
+            ob.max_ring_slots = 4;
+            ob.ring_vram_cap = 256ull << 20;
+            const core::DenseOffloadPlan offload = core::plan_dense_offload(descs, ob);
+            if (!offload.fits) {
+                err = "qwen35: weights and context exceed available VRAM";
+                if (offload.host_shortfall > 0)
+                    err += " and pinned RAM budget (short " + std::to_string((unsigned long long) (offload.host_shortfall >> 20)) +
+                           " MiB host RAM)";
+                else
+                    err += " (short " + std::to_string((unsigned long long) (offload.vram_shortfall >> 20)) + " MiB VRAM)";
+                err += "; try --kv int8 or --kv nvfp4, or lower --max-context or --max-running";
+                return false;
+            }
+            if (!offload.streamed_ids.empty()) {
+                streamer_ = std::make_shared<core::DenseWeightStreamer>();
+                if (!streamer_->init(dev, offload, descs, err)) {
+                    err = "qwen35: " + err;
+                    return false;
+                }
+                for (uint32_t sid : offload.streamed_ids)
+                    streamed_names_.emplace(desc_names[sid], sid);
+                basalt::log::info("basalt qwen35", "dense streamer: %.2f GiB in pinned host RAM (%zu tensors), %d-slot DMA ring (%.0f MiB VRAM)",
+                                  (double) offload.host_streamed_bytes / 1073741824.0, offload.streamed_ids.size(),
+                                  offload.ring_slots, (double) offload.ring_vram_bytes / 1048576.0);
+            }
+        }
         // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
         const bool many = bounds_.size() > 2;
         {   // each card's weights in one block
@@ -363,12 +454,20 @@ private:
         }
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
-        basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB of embedding in page-locked RAM; "
-                          "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) tensor_payload_bytes(*te) / 1073741824.0,
-                          (double) free_b / 1073741824.0);
+        if (host_weight_bytes_ > 0) {
+            basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB streamed from pinned RAM, %.2f GiB of embedding in page-locked RAM; "
+                              "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) host_weight_bytes_ / 1073741824.0,
+                              (double) tensor_payload_bytes(*te) / 1073741824.0, (double) free_b / 1073741824.0);
+        } else {
+            basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB of embedding in page-locked RAM; "
+                              "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) tensor_payload_bytes(*te) / 1073741824.0,
+                              (double) free_b / 1073741824.0);
+        }
         if (split_at_ > 0 && !many)
             basalt::log::info("basalt qwen35", "layer split: %.2f GiB of layers %d-%d on CUDA%d", (double) peer_bytes_ / 1073741824.0, split_at_,
                               g.n_layers - 1, req.gpus.cards[1].device);
+        w.streamer = streamer_;
+        o.host_weight_bytes = host_weight_bytes_;
         o.host_embedding_bytes = tensor_payload_bytes(*te);
         o.gpu_weight_bytes = dev_bytes_ + peer_bytes_;
         o.layer_end = split_at_;
@@ -381,10 +480,7 @@ private:
         }
         // with the KV pool a session holds no cells and the slots are made as the memory allows (attach): one slot and one
         // conversation of the whole context must fit
-        const bool mtp = o.drafter == dense::Drafter::Mtp;
-        const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
-        const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
-                                (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
+        const uint64_t need_b = base_need_b +
                                 (req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                            : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
@@ -392,7 +488,6 @@ private:
             basalt::log::info("basalt qwen35", "K/V streaming: %lld of %lld cells per attention layer in VRAM, %.2f GiB in page-locked "
                               "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
                               (double) host_b / 1073741824.0);
-        const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
         if (need_b + reserve + (512ull << 20) > free_b) {
             err = "qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " + std::to_string((long long) o.max_context) +
                   " cells need " + std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
@@ -712,9 +807,10 @@ private:
 
     // One allocation on the current device for the tensors the load places there (on_card's), carved by take().
     bool reserve_block(const GgufFile& gg, const dense::Options& o, int lo, int hi, std::string& err) {
+        const bool skip_streamed = queue_to_ == &plan_ && split_at_ == 0 && bounds_.size() <= 2 && stage_.device < 0;
         uint64_t bytes = 0;
         for (const TensorInfo& t : gg.tensors())
-            if (on_card(t.name, o, lo, hi)) bytes += weight_bytes(t);
+            if (on_card(t.name, o, lo, hi) && !(skip_streamed && streamed_names_.count(t.name))) bytes += weight_bytes(t);
         int dev = 0;
         cudaGetDevice(&dev);
         Block& b = blocks_[dev];
@@ -802,8 +898,32 @@ private:
         l.type = type;
         l.rows = rows;
         l.cols = cols;
-        l.w = upload(gg, *t, err);
-        if (!l.w) return false;
+        l.w = nullptr;
+        l.stream_id = core::kNoStreamId;
+        bool streamed = false;
+        if (queue_to_ == &plan_ && split_at_ == 0 && bounds_.size() <= 2 && streamer_) {
+            if (const auto sit = streamed_names_.find(t->name); sit != streamed_names_.end()) {
+                uint8_t* hdst = streamer_->host_ptr(sit->second);
+                if (!hdst) {
+                    err = "qwen35: missing host buffer for streamed tensor " + t->name;
+                    return false;
+                }
+                core::LoadItem it;
+                it.file = plan_file_;
+                it.off = gg.data_start() + t->offset;
+                it.bytes = tensor_payload_bytes(*t);
+                it.host = hdst;
+                plan_.add(it);
+                l.stream_id = sit->second;
+                host_weight_bytes_ += it.bytes;
+                ++n_tensors_;
+                streamed = true;
+            }
+        }
+        if (!streamed) {
+            l.w = upload(gg, *t, err);
+            if (!l.w) return false;
+        }
         if (type == kTypeNvfp4Planes || type == kTypeF8) {
             auto sc = tensors_.find(base + ".scale");
             if (type == kTypeF8 && base == "output" && sc != tensors_.end() && (int64_t) sc->second.elements() == rows && rows > 1) {
@@ -818,6 +938,9 @@ private:
 
     model::ModelDesc desc_;
     dense::ModelPtr model_;
+    std::shared_ptr<core::DenseWeightStreamer> streamer_;
+    std::unordered_map<std::string, uint32_t> streamed_names_;
+    uint64_t host_weight_bytes_ = 0;
     std::map<std::string, TensorInfo> tensors_;
     struct Block {
         uint8_t* base = nullptr;

@@ -1526,7 +1526,8 @@ public:
     void kv_room_take() override {
         const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());   // between windows
         const uint64_t keep = m_.held_free(m_.elastic_keep());
-        if (m_.wedged() || m_.room() <= keep || m_.copy_room_wanted(keep) == 0 || !feed_heat()) return;
+        if (!m_.copies() || m_.lent() || m_.wedged() || m_.room() <= keep ||
+            m_.card_copies() >= m_.spill().spilled || !feed_heat()) return;
         const int64_t before = m_.card_copies();
         m_.promote(keep);
         m_.note_shortage("caches gave room back");

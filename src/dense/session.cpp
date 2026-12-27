@@ -852,8 +852,8 @@ protected:
     int64_t batch_context() const override { return m_.o.max_context; }
     model::BatchShared& batch_shared() override { return m_.batch; }
     cudaStream_t batch_stream() const override { return st_.stream; }
-    // a layer split's forward runs its two cards' graphs itself (forward_batch)
-    bool batch_captured() const override { return !m_.split; }
+    // a layer split's forward runs its two cards' graphs itself (forward_batch); streamed weights run direct for DMA event order
+    bool batch_captured() const override { return !m_.split && !(m_.w.streamer && m_.w.streamer->active()); }
     bool batch_key_per_seg() const override { return false; }
     bool batch_key_sessions() const override { return false; }
 
@@ -1458,7 +1458,9 @@ public:
         // host_weight_bytes: model weights held in host RAM, none for the dense stack (the community check refuses a row if
         // any). gpu_weight_bytes is what the load log calls "GiB on the GPU". The token embedding and the --vision dynamic encoder wait in host RAM by design and are told apart.
         const uint64_t host_vision = m_.encoder ? m_.encoder->weights_bytes() : 0;
-        return kv + " gpu_weight_bytes=" + std::to_string(m_.o.gpu_weight_bytes) + " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.o.host_embedding_bytes) +
+        return kv + " gpu_weight_bytes=" + std::to_string(m_.o.gpu_weight_bytes) +
+               " host_weight_bytes=" + std::to_string(m_.o.host_weight_bytes) +
+               " host_embedding_bytes=" + std::to_string(m_.o.host_embedding_bytes) +
                " host_vision_bytes=" + std::to_string(host_vision) +
                " " + program::spill_words({}) + (block_ ? " drafter=block" : drafter_ ? " drafter=mtp" : "");
     }

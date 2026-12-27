@@ -373,14 +373,15 @@ bool tensors(PackCheck& p, const GgufFile& g, const Json& table) {
                  ((p.arch == "inkling2" || p.arch == "hy4flash") && head->type != 30) || (gemma && head->type != 44) ||
                  (muse && head->type != 30 && head->type != 45 && head->type != 46 && !(muse_native && kernels::native_mmvq_supported((int) head->type)))))
         return refuse(p, "unsupported output.weight type", "unsupported_quant");
-    std::vector<std::tuple<uint32_t, uint64_t, uint64_t>> ranges;
+    std::vector<std::tuple<uint32_t, uint64_t, uint64_t>> ranges, stq_ranges;
     ranges.reserve(g.tensors().size());
     for (const auto& t : g.tensors()) {
         const Json& item = *table.get(t.name);
         const Json* nb = item.get("bytes");
         const Json* label = item.get("type");
         const bool raw = (p.arch == "hy4flash" || p.arch == "deepseek41") && t.type == 43 && t.name == "per_layer_token_embd.weight";
-        const std::string_view type = raw ? "F8_E4M3_RAW" : ggml_type_name(t.type);
+        const bool muse_stq = muse && t.type >= 192 && t.type <= 212;
+        const std::string_view type = raw ? "F8_E4M3_RAW" : muse_stq ? "STQ_PAIR1" : ggml_type_name(t.type);
         if (type == "?" || (label && (!label->is_string() || label->s != type)))
             return refuse(p, "unknown or conflicting tensor type for " + t.name, "unsupported_quant");
         uint64_t bytes = tensor_payload_bytes(t);
@@ -388,9 +389,22 @@ bool tensors(PackCheck& p, const GgufFile& g, const Json& table) {
             // The same historical id denotes bare E4M3 codes for one Engram reader and scaled 32-value blocks for the other.
             bytes = t.shape[0] * t.shape[1];
             if (p.arch == "deepseek41") bytes = t.shape[0] % 32 || bytes / 32 > UINT64_MAX / 33 ? 0 : bytes / 32 * 33;
+        } else if (muse_stq) {
+            const Json* sec = item.get("section");
+            if (!sec || !sec->is_string() || sec->s != "stq" || t.shape.size() != 2 || t.shape[0] == 0 ||
+                t.shape[1] == 0 || t.shape[0] % 128 != 0 || t.shape[1] % 128 != 0)
+                return refuse(p, "invalid STQ_PAIR1 tensor metadata for " + t.name);
+            const uint64_t n = 24u + 2u * (t.type - 192u);
+            if (const Json* rn = item.get("rate_n"); rn && (!rn->is_number() || rn->u64() != n))
+                return refuse(p, "invalid STQ_PAIR1 rate_n for " + t.name);
+            if (t.shape[0] > UINT64_MAX / t.shape[1] || (t.shape[0] * t.shape[1]) / 128 > UINT64_MAX / n)
+                return refuse(p, "invalid shape or payload byte count for " + t.name);
+            const uint64_t trellis = (t.shape[0] * t.shape[1]) / 128 * n;
+            const uint64_t scales = 2u * (t.shape[0] + t.shape[1]);
+            bytes = scales <= UINT64_MAX - trellis ? trellis + scales : 0;
         }
         if (!nb || !bytes || nb->u64() != bytes) return refuse(p, "invalid shape or payload byte count for " + t.name);
-        ranges.emplace_back(t.part, t.offset, t.offset + bytes);
+        (muse_stq ? stq_ranges : ranges).emplace_back(t.part, t.offset, t.offset + bytes);
         if ((p.arch == "glm5next" && &t != emb && t.type && !kernels::native_mmvq_supported((int) t.type)) ||
             ((p.arch == "inkling2" || p.arch == "ernie55") && t.type != 0 && t.type != 30 && t.type != 8) ||
             ((p.arch == "deepseek41" || p.arch == "hy4flash") && &t != emb && t.name != "per_layer_token_embd.weight" &&

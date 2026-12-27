@@ -86,8 +86,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   Decode is A16 either way.
 - **STQ packs (`PAIR1`):** decode windows (`T = 1..64`) decode trellis weights on the fly against FP16 activations using
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
-  window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
-  accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
+  window widths, CUDA graph replay, and `--gpu-mode split`. Ampere uses FP16 prompt products with FP32 accumulation;
+  prompt and decode arithmetic are distinct. STQ activation scratch reuses attention buffers after their last read.
 
 ## Memory
 
@@ -112,11 +112,28 @@ quantized) and a tree window's kept path.
 
 ## Slots
 
-One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
-slot's caches, its logits and the drafter's rings come from the KV pool ([continuous batching](../architecture/continuous.md))
-while it holds a conversation, beside one conversation of the whole `--max-context`, so an idle slot costs only a few
-small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool N` and `--kv-pool full` hold a floor as
-for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
+On one GPU, `basalt serve` sizes the slots automatically. When the projections do not fit in VRAM, the engine
+streams them from pinned RAM over PCIe and Auto uses one slot to minimize traffic. With resident projections,
+Auto admits more slots without moving projections to RAM. `--max-running N` requests up to 64 concurrent slots
+([running](../running.md#concurrent-requests)); extra slots may require more transfers and slow a single request.
+The KV pool backs the logits, drafter rings and attention cells as conversations grow
+([continuous batching](../architecture/continuous.md)). The context limit is per conversation, not a guarantee
+that every slot can fill it simultaneously. A streamed model reads incoming prompts between decode rounds.
+When memory is tight, the engine reads just the selected BF16 rows of DFlash's candidate tables from pinned RAM.
+Between image requests, spare vision and unbacked KV capacity can cache packed projections. A growing
+conversation or an image takes priority over those copies. Decode can reuse the prompt workspace. A short
+prompt takes back only the part it needs, so weights in the unused part can survive across turns without another
+transfer. The amount streamed per round therefore differs from the pinned weight size at startup.
+The cache can skip a large projection and fit a smaller one. Growth can return part of the cache without reloading
+all remaining projections. The engine does not lower the requested context or desktop reserve to hold more weights.
+
+On a single streamed PAIR1 slot, a fresh text prompt can share its last weight pass with the first decode row.
+That row still uses decode math, and the turn checkpoint still ends before it. Images, partial resumes, active
+neighbours, scoring and constrained requests retain separate passes. Compare **time to first token** and full request
+time, not the first decode timer alone. When several slots are already running, they share the available target
+rows and weight transfers without waiting to form a larger group.
+A short rewind within a slot also reuses the part of the drafter's context that is still in its rings. A slot restored
+from host memory rebuilds its draft context from the next input; it never borrows another conversation's drafts.
 
 The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
 log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
@@ -129,11 +146,25 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
-`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay
-within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
-another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
-grammars keep the regular window.
+so greedy output is the target's token for token. On a single GPU with PAIR1 or NVFP4 weights, `--spec 17` through
+`--spec 32` allow more target rows per pass. A lone slot can check more branches from the same 15 neural
+prediction positions, or verify a matching continuation from history (up to 31 proposed tokens at width 32).
+This is not a 32-token neural block. Wider checks use extra scratch and KV space and do not always run faster.
+On a streamed target, a single ambiguous repeat need not replace the neural block. When there is room, an indexed
+continuation can extend a branch of the proposal tree. Only tokens confirmed along the sampler's chosen path survive.
+`--suffix-draft 0` disables history lookup. Each proposed token still has to match the target's pick.
+
+## Measuring streaming
+
+For a diagnostic run of the native worker (`bin/basalt --serve --model PACK ...`), add `--profile --draft-log FILE`.
+`FILE.jsonl` records prompt chunks, the first pick and subsequent windows. Check request footers, `dropped_layers`
+and `dense.dropped` before using the timings. When a final asynchronous commit has not finished at trace flush,
+`dense.pending` counts the unresolved intervals and their durations are null, not charged to the next request.
+`accepted` counts matches before the output limit; `used_matches`
+excludes the unused tail. `kept` counts KV rows, not output tokens. `dense.h2d_B` counts actual projection transfers,
+including cache fills. Resident and cached bytes count logical reads, not memory-controller samples. CUDA transfer and
+compute intervals overlap; do not add their durations to wall time. The proposed width in the trace is diagnostic
+only; zero means there were not enough comparable timings. Omit profiling when comparing throughput.
 
 ## Images and video
 

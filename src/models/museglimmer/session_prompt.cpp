@@ -11,11 +11,31 @@ namespace basalt::models::museglimmer {
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
 // no scratch, stream or graph with the windows.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    bool unused = false;
+    return prefill(r, nullptr, unused);
+}
+
+model::Result Session::prefill_tail(const model::PrefillRequest& r, int32_t token, bool& prepared) {
+    prepared = false;
+    // The last row retains ordinary one-row decode arithmetic. Only a fully PAIR1 target
+    // supports co-scheduling all five projections; a mixed-format pack stays on its old path.
+    const bool eligible = alone() && m_.streamer().active() && !m_.cut().split() && !r.beside && !r.others &&
+                          !r.more && !r.yield && r.n_tokens > 0 && r.pos + r.n_tokens < m_.context() &&
+                          m_.mixed_prompt();
+    return prefill(r, eligible ? &token : nullptr, prepared);
+}
+
+model::Result Session::prefill(const model::PrefillRequest& r, const int32_t* tail, bool& prepared) {
+    tail_pos_ = -1;
+    tail_row_ = 0;
     std::optional<core::OnDevice> on;
-    if (r.beside) on.emplace(m_.device());
+    if (r.beside) {
+        if (!m_.beside()) return {model::Status::Refused, "museglimmer: this placement reads prompts between decode rounds"};
+        on.emplace(m_.device());
+    }
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
-    if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    if (model::Result b = kv_back(r.pos + r.n_tokens + (tail ? 1 : 0)); !b.ok()) return b;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     std::string err;
@@ -28,18 +48,28 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, prompt_chunk(g_) - at % prompt_chunk(g_));
         if ((at + n - 1) % prompt_chunk(g_) >= kRows) {   // the prompt path
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
+                if (tail && t0 + n == r.n_tokens) {
+                    const PromptPath::Prefix prefix{n, at};
+                    sh_->prompt.begin_prefix(r.tokens + t0, prefix, ps);
+                    const int64_t keys = stage(tail, 1, at + n, nullptr);
+                    body(1, 0, keys, logits_, false, &prefix);
+                    tail_pos_ = at + n;
+                    tail_token_ = *tail;
+                    prepared = true;
+                } else if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
+            m_.streamer().profile_stage(core::DenseStage::commit, ps);
             if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
+            m_.streamer().profile_stage(core::DenseStage::idle, ps);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+            m_.streamer().profile_collect();
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = 0;     // no logits for these rows
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
-            if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
             x_ = sh_->side.get();
             const int64_t keys = stage(r.tokens + t0, n, at, nullptr);
             body(n, 0, keys, logits_);
@@ -48,7 +78,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         } else {
-            if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "museglimmer: " + err};
+            // A short prefix already uses decode arithmetic. Keep the same per-row kernels,
+            // but leave its final tap sum and normed state out of the prefix commit.
+            if (tail && t0 + n == r.n_tokens && n < m_.verify_rows()) {
+                int32_t tokens[kRows + 1];
+                std::copy_n(r.tokens + t0, n, tokens);
+                tokens[n] = *tail;
+                if (!forward(tokens, n + 1, at, 0, err)) return {model::Status::Error, "museglimmer: " + err};
+                tail_pos_ = at + n;
+                tail_token_ = *tail;
+                tail_row_ = n;
+                prepared = true;
+            } else if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "museglimmer: " + err};
             draft_commit(x_->draft.dacc, n, at, stream_);
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             ++windows;
@@ -60,6 +101,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    m_.streamer().profile_collect();
     stale_ = false;
     return {};
 }
@@ -77,7 +119,9 @@ struct ReturnWorkspace {
 model::Result Session::lend_encoder() {
     vision::ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without --vision"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.streamer().sync())
+        return {model::Status::Error, "museglimmer: the session stream failed"};
+    if (m_.streamer().reclaim() != cudaSuccess) return {model::Status::Error, "museglimmer: cannot return projection memory to vision"};
     if (m_.shared_region()) {
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "museglimmer: prompt buffers still in use"};
         enc.set_lender({[](uint64_t, std::string&) { return true; }, [model = &m_] {
@@ -126,6 +170,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 void Session::images_done() { m_.encoder().release(); }
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+    tail_pos_ = -1;
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "museglimmer: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
@@ -149,6 +194,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         t0 += n;
     }
     head_rows_ = 0;   // no logits for these rows
+    draft_reset(pos + n_rows);   // pictures supply no DFlash context
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the picture failed"};
     stale_ = false;
     return {};

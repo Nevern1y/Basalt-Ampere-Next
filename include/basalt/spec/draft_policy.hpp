@@ -26,26 +26,135 @@
 // experts on the CPU with every row where RAM holds many), so a window grows only where its drafts pay.
 #pragma once
 
+#include "basalt/spec/suffix_drafter.hpp"
+
+#include <algorithm>
 #include <array>
+#include <cstdint>
 
 namespace basalt::spec {
 
+/// A host proposal is a prefix-closed tree. Node 0 is the verified anchor; path lengths include it.
+/// The linear ABI's 2.0 marker is never an edge probability. A new launch or rewind retires the generation.
+struct DraftProposal {
+    enum class Kind { None, Linear, Tree, Lookup, Hybrid };
+    static constexpr int kMaxNodes = 32;
+    Kind kind = Kind::None;
+    int n_nodes = 0, neural_nodes = 0, max_path = 0, trained_path = 0;
+    int64_t pos = 0;
+    uint64_t generation = 0;
+    int32_t tokens[kMaxNodes]{}, parent[kMaxNodes]{}, depth[kMaxNodes]{};
+    uint32_t mask[kMaxNodes]{};
+    float edge_p[kMaxNodes]{};
+
+    bool tree() const { return kind == Kind::Tree || kind == Kind::Hybrid; }
+    void invalidate() {
+        kind = Kind::None;
+        n_nodes = neural_nodes = max_path = 0;
+        ++generation;
+    }
+    void begin(Kind source, int64_t at, int32_t anchor, int trained) {
+        invalidate();
+        kind = source;
+        pos = at;
+        trained_path = trained;
+        n_nodes = max_path = 1;
+        neural_nodes = source == Kind::Lookup ? 0 : 1;
+        tokens[0] = anchor;
+        parent[0] = -1;
+        depth[0] = 0;
+        mask[0] = 1;
+        edge_p[0] = 1;
+    }
+    int child(int p, int32_t token, int rows) const {
+        for (int i = p + 1; i < rows; ++i)
+            if (parent[i] == p && tokens[i] == token) return i;
+        return -1;
+    }
+    /// Follow the first child of each chosen node for a flat verifier. Both the available
+    /// prefix and the output capacity exclude the anchor. Parents precede their children.
+    int linearize(int32_t* ids, float* probabilities, int limit) const {
+        int tip = 0, n = 0;
+        const int last = std::min(limit, n_nodes - 1);
+        for (int i = 1; i <= last; ++i) {
+            if (parent[i] != tip) continue;
+            ids[n] = tokens[i];
+            probabilities[n] = edge_p[i];
+            ++n;
+            tip = i;
+        }
+        return n;
+    }
+    bool append(int p, int32_t token, float chance) {
+        const int i = n_nodes;
+        if (i >= kMaxNodes || kind == Kind::None || p < 0 || p >= i || token < 0 || !(chance >= 0 && chance <= 1) ||
+            (!tree() && p != i - 1) || ((kind == Kind::Tree || kind == Kind::Linear) && depth[p] + 1 >= trained_path) ||
+            child(p, token, i) >= 0) return false;
+        tokens[i] = token;
+        parent[i] = p;
+        depth[i] = depth[p] + 1;
+        mask[i] = mask[p] | (uint32_t{1} << i);
+        edge_p[i] = chance;
+        max_path = std::max(max_path, depth[i] + 1);
+        ++n_nodes;
+        if (kind == Kind::Tree || kind == Kind::Linear) neural_nodes = n_nodes;
+        return true;
+    }
+    bool matches(int64_t at, const int32_t* ids, int rows) const {
+        return kind != Kind::None && at == pos && rows >= 1 && rows <= n_nodes && std::equal(tokens, tokens + rows, ids);
+    }
+};
+
 class DraftPolicy {
 public:
-    static constexpr int kMaxT = 32;
+    static constexpr int kMaxT = DraftProposal::kMaxNodes;
     static constexpr int kBuckets = 4;
 
     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the
     /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
     /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1).
-    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0);
+    /// Streaming dense weights pays for a whole pass even for a single row. Measured costs
+    /// replace this prior as usual; the gate on weak repeats only applies over an existing block.
+    enum class Cost { PerRow, Streamed };
+    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0,
+                         Cost cost = Cost::PerRow);
 
     struct Pick {
         bool lookup = false;
         int t = 1;                      // window size (1 + drafts)
     };
-    /// `t_mtp`: the MTP's window; `lookup_k`: the lookup proposal's length (0 = none); `match`: its match length.
-    Pick choose(int t_mtp, int lookup_k, int match) const;
+    /// Calibrate only alternatives at visited parents, using the sampler's compact path and its last bonus pick.
+    void observe_tree(const DraftProposal& tree, int t, const int32_t* picks, int accepted, bool terminal);
+    double expected(const DraftProposal& proposal, int rows, int64_t max_new) const;
+    Pick choose_tree(const DraftProposal& tree, int t, const SuffixDrafter::Evidence& e, int64_t max_new) const;
+    bool skip_lookup(const SuffixDrafter::Evidence& e, int window, int path, bool grammar) const;
+    /// The history includes the anchor. Exchange low-mass alternatives beyond a trained block for an
+    /// indexed continuation of a real leaf, never passing the caller's physical cell or remaining output limit.
+    bool graft(DraftProposal& tree, const SuffixDrafter& history, int32_t* drafts, float* conf, int& n_draft,
+               int most, int64_t max_new = kMaxT) const;
+
+    /// Diagnostic replay only. DMA bytes identify the full pass, not a per-row estimate. Never add
+    /// overlapping work to the critical path: supply either five disjoint spans or a measured wall.
+    struct Context {
+        uint64_t placement = UINT64_MAX, dma_bytes = UINT64_MAX;
+        int kv = -1, slots = 1;
+        bool cold = false;
+        bool operator==(const Context&) const = default;
+    };
+    struct Timing {
+        double proposal_ms = -1, verify_ms = -1, sampling_ms = -1, commit_ms = -1, transition_ms = -1, wall_ms = -1;
+    };
+    static constexpr std::array<int, 3> widths{8, 16, 32};
+    struct Shadow {
+        int width = 0;  // no comparison until at least two eligible widths have matching measurements
+        double useful[3] = {-1, -1, -1}, ms[3] = {-1, -1, -1}, marginal_ms[3] = {-1, -1, -1};
+    };
+    void record(const Context& context, DraftProposal::Kind kind, int width, const Timing& timing);
+    Shadow shadow(const DraftProposal& proposal, int64_t max_new, int64_t ctx_left, const Context& context) const;
+
+    /// `t_mtp` rows cost a full window; at most `path` rows can be kept. `lookup_k` linear
+    /// proposals (0 = none) follow a history match of `match` tokens.
+    Pick choose(int t_mtp, int lookup_k, int match, int path = kMaxT) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
 
@@ -78,13 +187,13 @@ private:
     bool recent(int t) const;              // measured within the last rounds
     double base(int t) const;              // a size's cost relative to the scale, measured or inferred
     double base_from(int t, bool lately) const;   // t's base from the other (recent) sizes; < 0 without any
-    double mtp_tokens(int t) const;
     Pick lookup_over(int t, double rate, int lookup_k, int match) const;   // the lookup window, if it beats `rate` at t
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
 
     int max_t_;
     double margin_;
     bool timed_;
+    Cost cost_;
     std::array<double, kMaxT + 1> shape_{};
     double scale_ = 0.0;                                   // round ms = scale x base(size)
     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it
@@ -93,6 +202,19 @@ private:
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
+    struct Calibration {
+        std::array<double, kChanceBins> ok{}, tested{};
+    };
+    Calibration tree_edges_, history_edges_;
+    std::array<double, kMaxT + 1> tree_tokens_{};
+    double reach(const DraftProposal& proposal, int rows, int64_t max_new, double* mass) const;
+    double copy_rate(const SuffixDrafter::Evidence& e) const;
+    double calibrated(float probability, const Calibration& bins) const;
+    struct Price {
+        Context context;
+        double ms = 0;
+    };
+    Price prices_[(int) DraftProposal::Kind::Hybrid + 1][2][widths.size()]{};
 };
 
 }  // namespace basalt::spec

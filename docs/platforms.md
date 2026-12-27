@@ -48,7 +48,7 @@ frames decode on the CPU.
 - A card that drives the desktop has VRAM that moves between starts, so greedy output can differ run to run. Pin `expert-cache` and raise
   `vram-reserve-mib` for reproducible output.
 - Results on Windows depend on available desktop VRAM; use the same settings and weights when comparing versions.
-- On `main`, all 9 native adapters and vision encoders share a unified DXGI local VRAM budget (`gpu_spendable_mem_info`), a soft host-RAM lock cap (leaving 2–4 GiB for OS/UI headroom), a WDDM auto prefill chunk ceiling (`4096` tokens on ≤12.5 GiB cards), and zero-abort MMQ scratch fallback to avoid shared-VRAM paging and startup cache shrinks.
+- The native adapters share a DXGI local VRAM budget. The engine also reserves host RAM for the desktop. A growing context or an image can reclaim GPU space used for cached weights.
 
 ## Building on Windows
 
@@ -68,6 +68,19 @@ By default the script builds all adapters, both architectures, CPU tests and sel
 `WERROR=ON` to promote warnings or `CMAKE_CUDA_ARCHITECTURES=86` for Ampere alone. Use the two directory settings together
 to avoid replacing a working installation. Staged programs still need the distribution's `data/` and server files beside `bin/`.
 Set `CUDA_PATH` before the build and keep its runtime DLL directories on PATH while running tests. No manual CUDA version define is needed.
+
+For a faster development build, use a separate directory, select just the models and GPU you need and omit the tests. For example, on Ampere:
+
+```bat
+set "BASALT_BUILD_DIR=%CD%\build-ampere"
+set "BASALT_BIN_DIR=%BASALT_BUILD_DIR%\stage\bin"
+set "CMAKE_CUDA_ARCHITECTURES=86"
+set "BASALT_MODELS=qwen4exp;museglimmer"
+set "BUILD_TESTING=OFF"
+call Build-Windows.cmd
+```
+
+For subsequent engine edits in the same developer prompt, run `cmake --build "%BASALT_BUILD_DIR%" --target basalt --parallel 2`. Keep the Ninja build directory. Switching CUDA targets or compilers in it can force an expensive rebuild. A version-only change recompiles just the sources that report the version and relinks their dependents. The first build after upgrading from beta.2 also removes the old global C++ version flag, so expect a one-time C++ rebuild.
 
 `-DBASALT_MODELS` is required here as everywhere: `all`, or the ids of the models you want ([building](building.md#building-only-some-models)).
 

@@ -95,15 +95,14 @@ void QfnEngine::check_pressure() {
     pressure_check_ = now;
     size_t free_b = 0, total = 0;
     if (basalt::core::gpu_mem_info(&free_b, &total) != cudaSuccess) return;
-    const int64_t reserve = live_reserve_ < 0 ? o.vram_reserve_mib : live_reserve_;
-    const uint64_t floor = (uint64_t) reserve << 20, room = device_room(free_b);
+    const uint64_t floor = reserve_bytes(), room = device_room(free_b);
     const uint64_t step = xcache.segment_bytes();
     const bool low = room + step / 2 < floor;
-    const bool high = room >= floor + 2 * step && xcache.mapped_bytes() < xcache.full_bytes() &&
+    const bool high = room >= floor + 2 * step && xcache.unmapped_bytes() &&
                       now - last_resize_ >= std::chrono::seconds(15);
     if (!low && !high) return;
     std::string why;
-    if (!resize_cache(reserve, why, false)) basalt::log::warn("basalt serve", "VRAM controller: %s", why.c_str());
+    if (!resize_cache((int64_t) (floor >> 20), why, false)) basalt::log::warn("basalt serve", "VRAM controller: %s", why.c_str());
 }
 
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
@@ -146,8 +145,7 @@ bool QfnEngine::resize_cache(int64_t mib, std::string& e, bool for_sleep) {
         const int64_t floor_b = xcache.bytes_of(floor_slots);
         // shrink() rounds UP to the segment containing keep. Round the maximum
         // affordable mapping DOWN first, including when the last segment is short.
-        const int64_t seg = xcache.segment_bytes();
-        int64_t keep = std::max<int64_t>(0, mapped - (want_free - (int64_t) free_b)) / seg * seg;
+        int64_t keep = xcache.backed_within((int64_t) core::PhaseBudget{free_b, (uint64_t) want_free}.keep(mapped));
         if (keep < floor_b) {
             keep = floor_b;
             note = " (the cache keeps its smallest size: the prompt path's buffers)";
@@ -176,7 +174,7 @@ bool QfnEngine::resize_cache(int64_t mib, std::string& e, bool for_sleep) {
         }
         res_upload();
         if (!shrunk) return false;
-    } else if (mapped < xcache.full_bytes()) {
+    } else if (xcache.unmapped_bytes()) {
         std::string gerr;
         if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();

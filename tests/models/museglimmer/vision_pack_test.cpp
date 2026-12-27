@@ -141,6 +141,7 @@ int main(int argc, char** argv) {
         return true;
     };
     if (!enc.stage(g, fd, find, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
+    check(enc.weights_bytes() == staging_bytes(g), "the planned pinned RAM includes every staged vision layer");
     group_case(enc, g, 224, 112);   // wider than tall
     group_case(enc, g, 112, 336);   // taller than wide
     enc.release();

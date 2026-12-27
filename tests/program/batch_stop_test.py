@@ -15,9 +15,11 @@ client keeps it (the prompt, the J tokens, a token of its own) and checks that a
 from __future__ import annotations
 
 import argparse
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,37 +35,89 @@ def default_fixtures(model: str) -> Path:
 
 
 class Engine:
+    # Pipes cannot be select()ed on Windows. Keep draining stdout even during QUIT.
+    _READ_TIMEOUT = 120
+
     def __init__(self, cmd: list[str], log_path: Path):
-        self.log = open(log_path, "w")
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
-        while True:
-            line = self.p.stdout.readline()
-            if not line:
-                raise RuntimeError(f"engine exited before READY (see {log_path})")
-            if line.startswith("READY"):
-                break
+        self._log_path = log_path
+        self._lines: queue.SimpleQueue[str | Exception | None] = queue.SimpleQueue()
+        with log_path.open("w") as log:
+            self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                                      text=True, bufsize=1)
+        self._reader = threading.Thread(target=self._drain, daemon=True)
+        try:
+            self._reader.start()
+            while self.read("READY").split()[0] != "READY":
+                pass
+        except BaseException:
+            self.stop()
+            raise
+
+    def _drain(self) -> None:
+        try:
+            with self.p.stdout as stdout:
+                for line in stdout:
+                    if line.strip():
+                        self._lines.put(line.rstrip("\n"))
+        except (OSError, UnicodeError) as exc:
+            self._lines.put(exc)
+        finally:
+            self._lines.put(None)
 
     def send(self, line: str) -> None:
         self.p.stdin.write(line + "\n")
         self.p.stdin.flush()
 
-    def read(self) -> str:
-        line = self.p.stdout.readline()
-        if not line:
-            raise RuntimeError("engine exited unexpectedly")
-        line = line.rstrip("\n")
+    def read(self, waiting_for: str = "reply") -> str:
+        try:
+            line = self._lines.get(timeout=self._READ_TIMEOUT)
+        except queue.Empty as exc:
+            raise RuntimeError(f"engine timed out waiting for {waiting_for}") from exc
+        if isinstance(line, Exception):
+            raise line
+        if line is None:
+            raise RuntimeError(f"engine EOF waiting for {waiting_for} (exit status: {self.p.poll()})")
         if line.startswith("ERR"):
-            raise RuntimeError(line)
+            raise RuntimeError(f"engine error waiting for {waiting_for}: {line}")
         return line
 
     def stop(self) -> None:
+        if self.p.stdin.closed:
+            return
         try:
-            self.send("QUIT")
-            self.p.wait(timeout=60)
-        except Exception:
-            self.p.kill()
+            # All callers stop in finally. A failed startup or protocol exchange may
+            # leave the child unable to read QUIT; do not wait for it to cooperate.
+            if sys.exception() is None:
+                if self.p.poll() is not None:
+                    raise RuntimeError(f"engine exited before QUIT with status {self.p.returncode}")
+                self.send("QUIT")
+                if self.p.wait(timeout=60):
+                    raise RuntimeError(f"engine exited with status {self.p.returncode}")
         finally:
-            self.log.close()
+            error = sys.exception()
+            try:
+                if self.p.poll() is None:
+                    self.p.kill()
+                    self.p.wait(timeout=60)
+                if self._reader.ident is not None:
+                    self._reader.join(timeout=5)
+                else:
+                    self.p.stdout.close()
+                self.p.stdin.close()
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if error is None:
+                    raise
+                error.add_note(f"engine cleanup: {exc}")
+            if error is not None:
+                # The surrounding TemporaryDirectory will remove the log on unwind.
+                try:
+                    with self._log_path.open("rb") as log:
+                        size = log.seek(0, 2)
+                        log.seek(max(0, size - 4096))
+                        tail = log.read().decode("utf-8", errors="replace").strip()
+                    error.add_note(f"{self._log_path.name} tail:\n{tail or '(empty)'}")
+                except OSError as exc:
+                    error.add_note(f"cannot read {self._log_path.name}: {exc}")
 
 
 def admit(eng: Engine, ids: list[int], max_new: int) -> tuple[list[int], int]:
@@ -72,15 +126,27 @@ def admit(eng: Engine, ids: list[int], max_new: int) -> tuple[list[int], int]:
     toks: list[int] = []
     reused = -1
     while True:
-        f = eng.read().split()
+        f = eng.read("BADM").split()
         if f[0] == "T":
             toks.append(int(f[1]))
         elif f[0] == "REUSED":
             reused = int(f[1])
         elif f[0] == "BADM":
-            if f[2] == "0":
-                raise RuntimeError("the slot did not go on decoding")
+            if f[1:] not in (["0", "1"], ["0", "2"]):
+                raise RuntimeError("slot 0 did not go on decoding")
             return toks, reused
+        elif f[0] in ("BT", "BDONE"):
+            raise RuntimeError(f"unexpected {f[0]} before BADM")
+
+
+def _stop_slot(eng: Engine) -> None:
+    eng.send("BSTOP 0")
+    while True:
+        f = eng.read("BDONE").split()
+        if f[0] == "BDONE":
+            if f[1] != "0":
+                raise RuntimeError("wrong slot stopped")
+            return
 
 
 def main() -> int:
@@ -102,18 +168,15 @@ def main() -> int:
             for j in STOPS:
                 toks, _ = admit(eng, prompt, 512)
                 while len(toks) < j:
-                    f = eng.read().split()
+                    f = eng.read("BT").split()
                     if f[0] == "BT":
                         toks.extend(int(x) for x in f[2:])
-                eng.send("BSTOP 0")
-                kept = toks[:j]
-                while eng.read().split()[0] != "BDONE":
-                    pass
-                conversation = prompt + kept + [prompt[-1]]
+                    elif f[0] == "BDONE":
+                        raise RuntimeError(f"slot ended after {len(toks)} tokens before stop point {j}")
+                _stop_slot(eng)
+                conversation = prompt + toks[:j] + [prompt[-1]]
                 _, reused = admit(eng, conversation, 2)
-                eng.send("BSTOP 0")
-                while eng.read().split()[0] != "BDONE":
-                    pass
+                _stop_slot(eng)
                 want = len(prompt) + j - 1
                 ok = reused >= want
                 print(f"stop after {j} tokens: continuation reused {reused} of {len(conversation) - 1} (at least {want}): "

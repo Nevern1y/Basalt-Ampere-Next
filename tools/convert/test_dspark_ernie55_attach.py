@@ -16,7 +16,7 @@ import numpy as np
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
-import checkpoint_ernie55 as E  # noqa: E402
+import fp8_fp4_codecs as codecs  # noqa: E402
 import dspark_ernie55_attach as D  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import ModelFile, ModelWriter, undo_append  # noqa: E402
@@ -230,7 +230,7 @@ class TestDsparkErnie55Attach(unittest.TestCase):
             eoff = dmeta["experts"]["offset"]
             w1_bytes = FF_EXP * (LAT // 32) * 17
             exp0_got = np.frombuffer(blob[eoff:eoff + w1_bytes], dtype=np.uint8)
-            exp0_ref = E.mxfp4_rows(saved_exp0[0], saved_exp0[1])
+            exp0_ref = codecs.mxfp4_rows(saved_exp0[0], saved_exp0[1])
             np.testing.assert_array_equal(exp0_got, exp0_ref)
 
             # Verify rollback restores original file bit-for-bit

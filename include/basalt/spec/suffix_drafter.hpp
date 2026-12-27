@@ -13,6 +13,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -48,6 +49,25 @@ public:
     /// Propose next tokens as if `extra[0..extra_n)` were appended to the history, without mutating the index.
     int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr) const;
 
+    /// Compare distinct sources of the longest suffix. `support` counts votes for the first token;
+    /// `agree` stops at the first contradiction, not the end of a shorter source. `indexed` excludes
+    /// any virtual continuation in `extra`. Feedback belongs to this history, never a global bucket.
+    struct Evidence {
+        int match = 0, count = 0, sources = 0, support = 0, agree = 0, indexed = 0;
+        size_t distance = 0;
+        int32_t first = -1, second = -1;
+        int accepted = 0, rejected = 0;
+        bool cooled = false;
+        uint64_t key = 0, generation = 0;
+    };
+    Evidence evidence(int max_k, int32_t* out) const { return evidence_after(nullptr, 0, max_k, out); }
+    /// A pending accepted tail will enter both WAYS lists. An unverified tree branch may only
+    /// query committed sources, not evict one or count itself as corroboration.
+    enum class Tail { Pending, Branch };
+    Evidence evidence_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, Tail tail = Tail::Pending) const;
+    void observe(const Evidence& e, int offered, int accepted, bool terminal);
+    bool ends_with(int32_t id) const { return !hist_.empty() && hist_.back() == id; }
+
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }
@@ -58,7 +78,17 @@ private:
         uint32_t pos[WAYS] = {};      // end positions, most recent first
         uint8_t n = 0;
     };
-    Slot* find_slot(std::vector<Slot>& table, uint64_t key, bool insert);
+    Slot* find_slot(std::vector<Slot>& table, uint64_t key);
+    int search(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match, Evidence* evidence,
+               Tail tail = Tail::Pending) const;
+    struct Feedback {
+        uint64_t key = 0;
+        size_t until = 0;
+        int accepted = 0, rejected = 0;
+    };
+    std::array<Feedback, WAYS> feedback_{};
+    size_t next_feedback_ = 0;
+    uint64_t generation_ = 1;
     const Slot* find_slot_ro(const std::vector<Slot>& table, uint64_t key) const;
     static void push(Slot* s, size_t end);
     uint64_t key_at(size_t end) const;

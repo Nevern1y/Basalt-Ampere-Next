@@ -167,14 +167,13 @@ uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
     const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
     const int64_t add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
     if (add <= 0) return 0;
-    const int64_t room = room_above_reserve();
-    return add > room ? (uint64_t) (add - room) : 0;
+    return kv_room(pool_headroom()).shortfall(add);
 }
 
-int64_t QfnEngine::room_above_reserve() const {
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
-    return std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
+core::PhaseBudget QfnEngine::kv_room(uint64_t headroom) const {
+    size_t free_b = 0;
+    core::gpu_spendable_mem_info(&free_b);
+    return {free_b, reserve_bytes() + headroom};
 }
 
 int64_t QfnEngine::slot_kv_bytes(int b) {

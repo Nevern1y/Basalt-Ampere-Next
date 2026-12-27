@@ -33,7 +33,7 @@ Flow Request::decode_loop(B& b) {
     b.decode_state_begin();   // suffix lookup still needs the complete prompt
     consumed = std::move(ids32);
     consumed.resize((size_t) fold_p0);
-    if (basalt::core::diagnostics().profile && !basalt::core::diagnostics().draft_log.empty())
+    if (!capture && basalt::core::diagnostics().profile && !basalt::core::diagnostics().draft_log.empty())
         capture = std::make_unique<basalt::core::window_trace::TraceSink>();
     d0 = Clock::now();
     b.decode_stats_begin();
@@ -295,6 +295,9 @@ Flow Request::decode_loop(B& b) {
             trace_window->offered = T - 1 - e0;
             trace_window->accepted = std::max(0, emit_a - e0);
             trace_window->emitted = int(produced_n - sent0);
+            trace_window->used = std::min(trace_window->accepted, std::max(0, trace_window->emitted - 1));
+            trace_window->phase = first_win ? "first" : "decode";
+            trace_window->emit_us = (long long) (emit_ms_w * 1000.0);
             trace_window->wall = basalt::core::window_trace::us(round0, Clock::now());
             trace_window->verify = basalt::core::window_trace::us(tw0, tw1);
             trace_window->result = !commit_ok || !tier.ok() || !drafted || grammar_dead ? "error" :

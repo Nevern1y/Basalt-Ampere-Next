@@ -406,6 +406,9 @@ int main() {
         check(core::gpu_budget_cap(4000, 3000) == 3000 && core::gpu_budget_cap(2000, 3000) == 2000 &&
                   core::gpu_budget_cap(2000, UINT64_MAX) == 2000,
               "gpu_budget_cap enforces minimum of CUDA free and WDDM local budget");
+        check(core::gpu_budget_cap(9095, 9095, 8247) == 8247 && core::gpu_budget_cap(1024, 2048, 4096) == 1024 &&
+                  core::gpu_budget_cap(4096, 1024, 2048) == 1024 && core::gpu_budget_cap(4096, 2048, 0) == 0,
+              "a desktop's physical usage can only reduce placement room, including to zero");
         std::error_code ignored;
         fs::remove_all(td, ignored);
     }

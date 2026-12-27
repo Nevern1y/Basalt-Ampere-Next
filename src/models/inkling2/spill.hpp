@@ -75,6 +75,11 @@ struct CopyLayout {
         end.push_back(start + stride);
     }
     uint64_t bytes() const { return end.empty() ? 0 : (end.back() + gran - 1) / gran * gran; }
+    uint64_t growth(uint64_t next_end) const {
+        if (!gran) return next_end;   // before the first VMM reservation there is no backing
+        const auto paid = bytes();
+        return next_end <= paid ? 0 : ((next_end - paid - 1) / gran + 1) * gran;
+    }
     uint64_t pages(int64_t m) const { return m > 0 ? (end[(size_t) m - 1] + gran - 1) / gran : 0; }
     /// How many of the first n copies stay so that dropping the rest unmaps at least `bytes` of `mapped` granules; 0 when
     /// even dropping all of them unmaps less.

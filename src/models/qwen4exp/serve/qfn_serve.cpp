@@ -94,6 +94,7 @@ int QfnEngine::init_slots() {
     }
     d.shadow = pol.queue_shadow;
     auto_pace_ = pol.swap_auto;
+    own_prefill_ = pol.own_prefill;
     d.completion = pol.completion_planner;
     if (pol.vram_value) d.repeats.assign(d.usage.size(), 0.0f);
     if (d.completion) link_times_.reserve(2 * (size_t) g.n_layers);

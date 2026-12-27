@@ -17,6 +17,7 @@ import checkpoint as C  # noqa: E402
 import checkpoint_deepseek41 as D  # noqa: E402
 import convert  # noqa: E402
 import model_sections as S  # noqa: E402
+import fp8_fp4_codecs as codecs  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 
@@ -133,7 +134,7 @@ class DeepSeekCheckpointTest(unittest.TestCase):
         f32 = lambda u: (u.astype(np.uint32) << 16).view(np.float32)
         g.add_raw("token_embd.weight", [H, len(TOKENS)], "Q8_0", q8(f32(self.bf["embed.weight"])).tobytes())
         g.add_raw("output.weight", [H, len(TOKENS)], "Q8_0", q8(f32(self.bf["head.weight"])).tobytes())
-        e = D.mxfp4_values(D.mxfp4_rows(self.ecodes, self.escales))
+        e = D.mxfp4_values(codecs.mxfp4_rows(self.ecodes, self.escales))
         g.add_raw("per_layer_token_embd.weight", [256, ROWS], "IQ4_NL", iq4_nl(e))
         for l in range(L):
             qa = self.fp8_values(f"layers.{l}.attn.wq_a.weight")
@@ -209,7 +210,7 @@ class DeepSeekCheckpointTest(unittest.TestCase):
         q, k = ((self.qk[x].astype(np.uint32) << 16).view(np.float32) for x in ("q_weight", "k_weight"))
         self.assertEqual(tensor("blk.1.engram_gate.weight"), (q * k).astype("<f4").tobytes())
         self.assertEqual(t["output.weight"]["type"], "Q8_0")
-        self.assertEqual(m.read("engram"), D.mxfp4_rows(self.ecodes, self.escales).tobytes())
+        self.assertEqual(m.read("engram"), codecs.mxfp4_rows(self.ecodes, self.escales).tobytes())
         e = meta["engram"]
         self.assertEqual((e["type"], e["type_id"], e["row_bytes"], e["bytes"]), ("MXFP4", 39, 136, ROWS * 136))
         self.assertNotIn("general.quantized_by", meta["gguf_kv"])
@@ -219,7 +220,7 @@ class DeepSeekCheckpointTest(unittest.TestCase):
         self.assertEqual(len(meta["sources"]), 3)
 
     def test_mxfp4_rows_are_the_definition(self):
-        v = D.mxfp4_values(D.mxfp4_rows(self.ecodes, self.escales))
+        v = D.mxfp4_values(codecs.mxfp4_rows(self.ecodes, self.escales))
         e2m1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6])
         codes = np.empty((ROWS, 256), np.uint8)
         codes[:, 0::2], codes[:, 1::2] = self.ecodes & 15, self.ecodes >> 4
@@ -260,7 +261,7 @@ class DeepSeekCheckpointTest(unittest.TestCase):
         f32 = lambda u: (u.astype(np.uint32) << 16).view(np.float32)
         g.add_raw("token_embd.weight", [H, len(TOKENS)], "Q8_0", q8(f32(self.bf["embed.weight"])).tobytes())
         g.add_raw("output.weight", [H, len(TOKENS)], "Q8_0", q8(f32(self.bf["head.weight"])).tobytes())
-        g.add_raw("per_layer_token_embd.weight", [256, ROWS], "MXFP4", D.mxfp4_rows(self.ecodes, self.escales).tobytes())
+        g.add_raw("per_layer_token_embd.weight", [256, ROWS], "MXFP4", codecs.mxfp4_rows(self.ecodes, self.escales).tobytes())
         for l in range(L):
             qa = self.fp8_values(f"layers.{l}.attn.wq_a.weight")
             g.add_raw(f"blk.{l}.attn_q_a.weight", [H, 32], "Q8_0", q8(qa).tobytes())

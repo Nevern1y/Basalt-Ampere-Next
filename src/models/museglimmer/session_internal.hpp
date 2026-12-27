@@ -71,7 +71,7 @@ struct Shared {
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
-    int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
+    int32_t* tree = nullptr;                                             // [nodes][kTreeSlots], then [nodes] depths, nodes <= R
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
@@ -84,7 +84,7 @@ struct Shared {
     bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true);
 };
 
-class Session final : public model::BatchSession {
+class Session final : public model::BatchSession, public model::PromptTailSession, public model::TreeDraftSession {
 public:
     explicit Session(MuseGlimmerModel& m) : m_(m), g_(m.geo()) {}
     // session.cpp
@@ -92,6 +92,11 @@ public:
     bool init(std::string& err);
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
+    model::Result prefill_tail(const model::PrefillRequest& r, int32_t token, bool& prepared) override;
+    model::Result decode_tail(const model::DecodeRequest& row) override;
+    spec::DraftProposal* draft_proposal() override { return ds_ ? &ds_->proposal : nullptr; }
+    uint64_t placement_generation() const override { return m_.streamer().generation(); }
+    int verification_kv() const override { return (int) m_.kv_type(); }
     /// The drafter's view of the target's states: tap j (0..kTaps-1) is the residual after layer kTapLayers[j], `rows`
     /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
     void drafter_tap(int j, const float* x, int rows);
@@ -116,8 +121,12 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
-    // A split submits the per-card graphs and optional head in split_window.
-    bool batch_captured() const override { return !m_.cut().split(); }
+    bool batch_end(std::optional<cudaError_t> synced) override {
+        if (synced == cudaSuccess) m_.streamer().profile_collect();
+        return synced == cudaSuccess;
+    }
+    // A split submits the per-card graphs and optional head in split_window; streamed weights run direct so DMA events stay ordered.
+    bool batch_captured() const override { return !m_.cut().split() && !m_.streamer().active(); }
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
@@ -140,11 +149,12 @@ public:
     model::Result set_low_memory(bool, int64_t&) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
-    int max_verify_window() const override { return kRows; }
-    // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
-    int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+    int max_verify_window() const override { return m_.verify_rows(); }
+    int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, m_.verify_rows()) : 1; }
+    int max_neural_path() const override { return m_.has_drafter() ? std::min(g_.draft.block, max_window()) : 1; }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
+    bool streamed_verification() const override { return m_.streamer().active() && max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
@@ -156,7 +166,8 @@ public:
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
     // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
     // session_state.cpp
-    size_t running_bytes() const override;
+    size_t running_bytes() const override { return running_bytes_at(m_.context()); }
+    size_t running_bytes_at(int64_t pos) const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
 
@@ -174,10 +185,17 @@ public:
     std::string kv_pool_line() const override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
-    int prefill_beside_rows() const override { return 1; }
+    // A DMA ring has a single producer. Admit the prompt between decode rounds, never on a second host thread.
+    int prefill_beside_rows() const override { return m_.beside() ? 1 : std::numeric_limits<int>::max(); }
 
 private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
+    model::Result prefill(const model::PrefillRequest& r, const int32_t* tail, bool& prepared);
+    model::Result decode(const model::DecodeRequest& r, bool prepared);
+    int64_t tail_pos_ = -1;
+    int tail_row_ = 0;
+    int32_t tail_token_ = -1;
+    void project_head(int rows, int head, float* logits);
     static model::Result stale() {
         return {model::Status::Error, "museglimmer: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
@@ -193,10 +211,11 @@ private:
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
-    void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
+    void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false, const PromptPath::Prefix* prefix = nullptr);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
-    void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false);
+    void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false,
+                const PromptPath::Prefix* prefix = nullptr);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);

@@ -274,6 +274,15 @@ int main() {
         constexpr uint64_t one = 100, room = 1000;
         CHECK(slots_beside(500, 600, one, 8) == 0);
         CHECK(slots_beside(1000, 600, one, 2) == 2);
+        // A live desktop can push free bytes below reserve before KV asks for another page.
+        // A partial restoration must not consume the next graph's headroom.
+        const basalt::core::PhaseBudget over{87, 100}, spare{171, 100};
+        CHECK(over.shortfall(9) == 22 && over.keep(64, 9) == 42);
+        CHECK(over.keep(12) == 0 && over.shortfall(UINT64_MAX) == UINT64_MAX);
+        CHECK(spare.keep(67, 71) == 67 && spare.keep(67, 72) == 66);
+        CHECK(spare.restore(71, 20) == 71 && spare.restore(72, 20) == 51 && spare.restore(72, 80) == 0);
+        CHECK(grow_slots(UINT64_MAX, UINT64_MAX, 2, one, 4, 384, -1) == 0);
+        CHECK(reclaim_slots(128, UINT64_MAX, 17, 16, 8) == 0);
         CHECK(grow_slots(3000, room, 0, one, 4, 384, -1) == 20);
         CHECK(grow_slots(3000, room, 500, one, 4, 384, -1) == 15);
         CHECK(grow_slots(3000, room, 0, one, 4, 384, 10) == 6);
@@ -754,6 +763,14 @@ int main() {
         const auto all_on = RuntimePolicy::resolve(in, [](const char*, double def) { return def > 0 ? def : 1.0; });
         CHECK(all_on.pool_auto && all_on.completion_planner && all_on.queue_shadow && all_on.swap_auto && all_on.vram_value);
         CHECK(all_on.host_stage_overlap && all_on.host_stage_blocks == 1);  // flag_fn returned 1.0 override
+        CHECK(all_on.own_prefill);
+        for (int which = 0; which < 3; ++which) {
+            auto other = in;
+            if (which == 0) other.dense = true;
+            if (which == 1) other.local = false;
+            if (which == 2) other.batch = 2;
+            CHECK(!RuntimePolicy::resolve(other, [](const char*, double) { return 1.; }).own_prefill);
+        }
         const auto auto_blocks = RuntimePolicy::resolve(in, [](const char* k, double def) {
             return std::string(k) == "host_stage_blocks" ? 0.0 : (def > 0 ? def : 1.0);
         });
@@ -766,6 +783,7 @@ int main() {
         in.reproducible = true;
         const auto repro = RuntimePolicy::resolve(in, [](const char*, double def) { return def > 0 ? def : 1.0; });
         CHECK(!repro.pool_auto && !repro.completion_planner && !repro.swap_auto && !repro.vram_value);
+        CHECK(!repro.own_prefill);
         const std::string sum = big_gpu.summary();
         CHECK(sum.find("sm=68") != std::string::npos && sum.find("stage_overlap=1(16blk)") != std::string::npos);
 

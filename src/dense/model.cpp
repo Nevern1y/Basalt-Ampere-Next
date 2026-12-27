@@ -1,6 +1,8 @@
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/phase_budget.hpp"
 #include "basalt/core/on_device.hpp"
 #include "internal.hpp"
 
@@ -636,7 +638,7 @@ bool Model::ready_products(std::string& err) {
     }
     for (const Layer* Lp : all)
         for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})
-            if (l->w) ls.push_back(l);
+            if (l->present()) ls.push_back(l);
     for (const Linear* l : ls) {
         if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes) continue;   // the window gemm's, not MMQ's
         if (!prefill::mmq::fits(l->type, l->rows)) {
@@ -779,8 +781,9 @@ uint64_t pool_position_bytes(const Model& m) {
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_spendable_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
-    return free_b > spare ? free_b - spare : 0;
+    const uint64_t room = core::PhaseBudget{free_b, reserve}.available();
+    const uint64_t pending = m.chunk_ready ? 0 : core::cuda_malloc_bytes(chunk_bytes(m.g));
+    return core::PhaseBudget{room, pending + (m.o.vision ? (3ull << 29) : (1ull << 30))}.available();
 }
 }  // namespace
 

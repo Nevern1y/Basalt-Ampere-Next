@@ -701,13 +701,32 @@ def read_safetensors_header(path):
         n = struct.unpack("<Q", raw)[0]
         if 8 + n > size:
             raise ConvertError(f"{path}: truncated, the header alone ({n} bytes) is past the end of the file")
-        head = json.loads(f.read(n))
+        if n > 100_000_000:  # safetensors MAX_HEADER_SIZE, independent of checkpoint size
+            raise ConvertError(f"{path}: oversized safetensors header ({n} bytes)")
+
+        def unique(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise ConvertError(f"{path}: duplicate safetensors key {k}")
+                obj[k] = v
+            return obj
+
+        try:
+            head = json.loads(f.read(n), object_pairs_hook=unique)
+        except (ValueError, RecursionError) as exc:
+            raise ConvertError(f"{path}: malformed safetensors header: {exc}") from exc
+    if not isinstance(head, dict):
+        raise ConvertError(f"{path}: expected a safetensors header object")
     end = 0
     for k, v in head.items():
         if k == "__metadata__":
             continue
-        a, b = v["data_offsets"]
-        if not 0 <= a <= b:
+        offsets = v.get("data_offsets") if isinstance(v, dict) else None
+        if not isinstance(offsets, list) or len(offsets) != 2:
+            raise ConvertError(f"{path}: {k} must have two data offsets")
+        a, b = offsets
+        if type(a) is not int or type(b) is not int or not 0 <= a <= b:
             raise ConvertError(f"{path}: {k} has bad data offsets {a}..{b}")
         end = max(end, b)
     if 8 + n + end > size:

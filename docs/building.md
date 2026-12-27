@@ -37,6 +37,7 @@ all: its C++ and CUDA sources, its kernels and its tests are skipped, which is m
 | Qwen3.6-35B-A3B | `qwen35moe` |
 | Hy4-flash | `hy4flash` |
 | Inkling 2 Mini | `inkling2` |
+| Muse Glimmer 1.5 30B | `museglimmer` |
 | ERNIE-5.5-Flash | `ernie55` |
 | Gemma 4 | `gemma4` |
 | GLM-5.3-Flash | `glm5next` |

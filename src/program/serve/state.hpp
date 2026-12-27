@@ -75,6 +75,37 @@ void last_look_dump(const char* why);
 
 enum class Flow { proceed, next, quit, error };
 
+// A typed tree belongs to one launch. Observe it before draft_begin overwrites it.
+inline spec::DraftProposal* pending_tree(model::ModelSession& session, int64_t pos, int32_t anchor, int count) {
+    if (!count || !session.streamed_verification()) return nullptr;
+    auto* source = dynamic_cast<model::TreeDraftSession*>(&session);
+    auto* tree = source ? source->draft_proposal() : nullptr;
+    return tree && tree->tree() && tree->n_nodes == count + 1 && tree->pos == pos && tree->tokens[0] == anchor ? tree : nullptr;
+}
+
+inline void price_tree(model::ModelSession& s, spec::DraftPolicy& policy, const spec::DraftProposal& proposal,
+                       int width, int64_t remaining, int64_t room, Clock::time_point started, bool terminal) {
+    auto* trace = core::window_trace::active;
+    if (!trace) return;
+    auto& w = trace->w;
+    w.proposal = proposal.kind == spec::DraftProposal::Kind::Hybrid ? "hybrid" : "tree";
+    w.depth = proposal.max_path;
+    const auto& d = w.dense;
+    if (!d.generation || d.dropped || d.refill || started == Clock::time_point{}) return;
+    auto& source = dynamic_cast<model::TreeDraftSession&>(s);
+    if (source.placement_generation() != d.generation) return;
+    const spec::DraftPolicy::Context context{d.generation, d.h2d, source.verification_kv(), 1, s.window_cold()};
+    const auto z = policy.shadow(proposal, remaining, room, context);
+    w.shadow = z.width;
+    std::copy_n(z.useful, 3, w.expected);
+    std::copy_n(z.ms, 3, w.prices);
+    if (!terminal) {
+        spec::DraftPolicy::Timing timing;
+        timing.wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+        policy.record(context, proposal.kind, width, timing);
+    }
+}
+
 struct SlotWin;
 
 // Below this much free VRAM a later allocation (a first-used window's buffers, the desktop, another program) can make
@@ -96,6 +127,10 @@ public:
     }
     // the stdin reader thread and split-pipeline worker use this object's state: they end before the object does
     virtual ~Runtime();
+    // One ordered log for admissions and subsequent slot windows, including a BSTOP
+    // received between windows. Separate stdio buffers can move W past the next R.
+    struct FileCloser { void operator()(std::FILE* f) const noexcept { std::fclose(f); } };
+    std::unique_ptr<std::FILE, FileCloser> draft_log;
     int execute();
     Flow dispatch();
     int run_requests();
@@ -385,6 +420,7 @@ public:
         int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
+        Clock::time_point proposal_start{};   // profiled lone rounds only
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)

@@ -103,6 +103,53 @@ class NativePlan(unittest.TestCase):
         result = budget(args, pack, meta, {}, [card], 32000, None, adapter, defaults)
         self.assertTrue(result['vision'])
 
+    def test_dense_stq_spill_counts_indexed_projections_once_and_keeps_head_on_gpu(self):
+        from launch import arguments
+        args = arguments(['--spec', '16', '--max-context', '32768', '--vision', 'on'])
+        g = {'context_length': 65536, 'attention.sliding_window_pattern': [True, False],
+             'attention.sliding_window': 2048, 'attention.head_count_kv': 2, 'attention.key_length': 128}
+        pack = dict(arch='museglimmer', prefix='museglimmer', layers=2, experts=0, vision=True)
+        mib = 1 << 20
+        tensors = {'blk.0.ffn_down.weight': dict(section='stq', bytes=11000*mib, shape=[2048, 4096]),
+                   'output.weight': dict(bytes=700*mib), 'token_embd.weight': dict(bytes=700*mib),
+                   'dflash.fc.0.weight': dict(bytes=1800*mib), 'v.proj': dict(bytes=1600*mib)}
+        meta = dict(gguf_kv={}, geometry=g, tensors=tensors)
+        card = dict(share=1., free_mib=8000, capacity_mib=10000)
+
+        def estimate():
+            return budget(args, pack, meta, {'stq': 11000*mib}, [card], 22000, None,
+                          dict(max_slots=64, vision=True), dict(kv='fp16', spec=16, drafter='dflash2', max_context=8192))
+
+        first = estimate()
+        self.assertLessEqual(card['load_mib'], card['free_mib'])
+        self.assertGreater(card['load_mib'], 700 + 1800)
+        self.assertLess(first['host_mib'], 22000)
+        self.assertEqual(first['context'], 32768)
+        args.max_context = 0
+        self.assertEqual(estimate()['context'], 8192)
+        args.max_context = 32768
+        args.max_running = 10
+        batched = estimate()
+        args.max_context *= 2
+        doubled = estimate()
+        self.assertEqual(doubled['host_mib'] - batched['host_mib'], 32)  # 32768 rows × 2 heads × 128 × 4 bytes, once
+        args.max_running = 1
+        args.max_context = 32768
+        args.vision = 'off'
+        self.assertEqual(first['host_mib'] - estimate()['host_mib'], 1600)
+        floor = card['load_mib']
+        tensors['dflash.selector.pred'] = tensors['dflash.selector.succ'] = dict(bytes=100*mib, shape=[256, 204800])
+        mapped = estimate()
+        self.assertEqual(card['load_mib'], floor)
+        self.assertEqual(mapped['host_mib'] + 1600, first['host_mib'] + 200)
+        args.spec = 0
+        estimate()
+        self.assertEqual(card['load_mib'], floor - 1800)
+        args.spec = 16
+        args.resident_budget_gib = 2
+        estimate()
+        self.assertGreater(card['load_mib'], card['free_mib'])
+
     def test_launch_config_v2_and_cli_override(self):
         import json
         from launch import arguments

@@ -41,6 +41,8 @@ struct CommonOptions;
 struct ProbeEnv;
 }
 
+namespace basalt::spec { struct DraftProposal; }
+
 namespace basalt::model {
 
 /// Geometry of the model as shared code needs it. A model fills what it has; the rest stays zero.
@@ -94,6 +96,7 @@ struct LoadRequest {
     GpuCards gpus;                    ///< the cards, main first, their mode and shares (multi_gpu.hpp)
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
+    bool auto_sessions = false;       ///< sessions is the pool ceiling, not a requested concurrency target
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
@@ -169,6 +172,28 @@ struct PrefillRequest {
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
 struct ImageGrid {
     int nx = 0, ny = 0;
+};
+
+/// Optional capabilities, separate from ModelSession's vtable. A tree is owned by the
+/// session until its next draft or rewind. A marker in a linear confidence array is not a probability.
+class TreeDraftSession {
+public:
+    virtual spec::DraftProposal* draft_proposal() = 0;
+    virtual uint64_t placement_generation() const = 0;
+    virtual int verification_kv() const = 0;
+protected:
+    ~TreeDraftSession() = default;
+};
+
+/// A single producer may prepare the following decode row while reading the final prompt chunk.
+/// Only the prefix is committed. The caller can checkpoint it, abandon the tail, or consume it
+/// exactly once as the next immediate decode. No other forward may intervene.
+class PromptTailSession {
+public:
+    virtual Result prefill_tail(const PrefillRequest& prefix, int32_t token, bool& prepared) = 0;
+    virtual Result decode_tail(const DecodeRequest& row) = 0;
+protected:
+    ~PromptTailSession() = default;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -262,6 +287,9 @@ public:
     virtual Result resample_row(int row, const float* bias, int32_t& token) { (void) row; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.
     virtual int max_window() const { return 1; }
+    /// At most this many tokens (anchor included) can be kept from a neural window. Tree
+    /// branches consume verification rows but only one path can win. History copies are linear.
+    virtual int max_neural_path() const { return max_window(); }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }
@@ -286,6 +314,9 @@ public:
     /// are verified the same way, so only speed changes. Sessions returning false receive grammar draft pruning only
     /// by design, never forced appends.
     virtual bool copy_drafts() const { return false; }
+    /// Each verify window streams the same projections, regardless of row count. A lone slot
+    /// can draft directly from the first committed pick instead of making a cold one-row pass.
+    virtual bool streamed_verification() const { return false; }
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }

@@ -2,6 +2,7 @@
 // and the tensor table (tools/convert/checkpoint_museglimmer.py writes it).
 #pragma once
 
+#include "basalt/core/dense_weight_streamer.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -60,9 +61,11 @@ struct TensorRef {
 /// trellis pair-major [rows/32][K/16][2][rate_n] uint16 followed by suh[K] and svh[rows] fp16.
 struct StqMat {
     const uint8_t* blob = nullptr;
+    uint32_t stream_id = core::kNoStreamId;
     int64_t rows = 0, K = 0;
     int rate_n = 0;
     uint64_t bytes = 0;
+    bool present() const noexcept { return blob != nullptr || stream_id != core::kNoStreamId; }
     const uint8_t* trellis() const { return blob; }
     const uint16_t* suh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
     const uint16_t* svh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128 + 2 * (uint64_t) K); }

@@ -1,6 +1,7 @@
 // src/models/museglimmer/prompt.cpp - the prompt path of a Muse Glimmer session (prompt.hpp).
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -41,13 +42,16 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
-    const size_t C = (size_t) prompt_chunk(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+void PromptPath::layout_live(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8, int capacity) {
+    const size_t C = (size_t) capacity, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * kChunk);
     const size_t plane = std::max(C * E, ((size_t) stage_cells * kd + 1) / 2);
     stage_bytes_ = plane * sizeof(float);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
+    if (g.native) {   // initialized once per forward and read again after each tap
+        ids_ = c.take<int32_t>(C + 1), bounds_ = c.take<int32_t>(2);
+    }
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
     // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
     // both hi_in[0..1] and hi_down, saving ~130 MiB per card without touching attention/MLP lifetimes.
@@ -57,17 +61,14 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     qg_ = c.take<float>(C * (2 * qd + 2 * kd));
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
-    a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
+    a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr;
     if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         mxh_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) F));
         h16_ = c.take<uint16_t>(C * F);
-        plan_ = c.take<int32_t>(4);
-        plan_rows_ = 0;
     } else if (g.native) {
         gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
         q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
-        ids_ = c.take<int32_t>(C + 1), bounds_ = c.take<int32_t>(2);
     } else {
         a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
@@ -97,13 +98,28 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     } else {
         stq_ = StqPromptScratch{};
     }
-    wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
-        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
-        zero_ = c.take<float>(2);
-        dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        // Taps run after the MLP, before the next attention input. Only x/tmp/mlp, the
+        // token positions and the running tap sum survive. Split hand-offs use the same fences.
+        Carve tap{c.base, qp_at};
+        wb_ = tap.take<uint16_t>(E * E);
+        blas_ws_ = tap.take<uint8_t>(kBlasWorkspace);
+        dact_ = tap.take<uint16_t>(C * E);
+        cpos_ = tap.take<int32_t>(C * 3);
+        c.at = std::max(c.at, tap.at);
+        dacc_ = c.take<float>(C * E);
     }
+}
+
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
+    layout_live(c, g, drafter, has_stq, stage_cells, mx8, prompt_chunk(g));
+    // Both the plan and the cuBLAS scalars have stable addresses even when the live carve moves.
+    loan_bytes_ = c.at;
+    if (mx8) {
+        plan_ = c.take<int32_t>(4);
+        plan_rows_ = 0;
+    }
+    if (drafter && g.draft.layers > 0) zero_ = c.take<float>(2);
 }
 
 uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
@@ -123,7 +139,10 @@ PromptPath::~PromptPath() {
     if (io_h_) cudaFreeHost(io_h_);
     if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
-    if (base_ && !m_->shared_region()) cudaFree(base_);
+    if (base_ && !m_->shared_region()) {
+        m_->streamer().drop_cache();
+        cudaFree(base_);
+    }
 }
 
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
@@ -179,9 +198,30 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     return unpark(err);
 }
 
+cudaError_t PromptPath::borrow_idle(cudaStream_t st) {
+    // A large request can claim the next pages before we begin its forward. Leave a gap
+    // on acquisition only, so one more KV page need not force a full cache refill.
+    return m_->streamer().borrow(m_->projection_room(), m_->card_spare(), kCardSlack, st);
+}
+
+bool PromptPath::lend_to_decode(cudaStream_t st, std::string& err) {
+    auto* trace = core::window_trace::active;
+    const auto t = trace ? core::window_trace::Clock::now() : core::window_trace::Clock::time_point{};
+    auto e = borrow_idle(st);
+    if (e == cudaSuccess) e = m_->streamer().cache_region(base_, loan_bytes_, st);
+    if (trace) {
+        trace->w.dense.workspace_us += core::window_trace::us(t, core::window_trace::Clock::now());
+        trace->w.dense.scratch = loan_bytes_;
+    }
+    if (e == cudaSuccess) return true;
+    err = std::string("caching streamed projections: ") + cudaGetErrorString(e);
+    return false;
+}
+
 void PromptPath::park() {
     if (!base_ || m_->shared_region()) return;
     cudaDeviceSynchronize();   // every chunk's stream has finished with them
+    m_->streamer().drop_cache();
     cudaFree(base_);
     base_ = nullptr;
 }
@@ -202,7 +242,14 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
-    if (zero_) cudaMemset(zero_, 0, sizeof(float));
+    if (zero_) {
+        // beta is zero; native draft products read alpha from the adjacent word.
+        constexpr float scalars[] = {0.f, 1.f};
+        if (core::device_copy(zero_, scalars, sizeof scalars, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "cannot initialize the prompt path's cuBLAS scalars";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -214,8 +261,33 @@ const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
     return io_ + kChunk;
 }
 
+void PromptPath::prepare_chunk(int rows, int64_t pos0, cudaStream_t st) {
+    auto& sm = m_->streamer();
+    if (!sm.active()) return;   // captured graphs, peer buffers and simultaneous reads have a fixed layout
+    const auto& g = m_->geo();
+    const auto& pack = m_->pack();
+    // Preserve the exact execution grid. Only the storage is right-sized. MX strips in
+    // the alternative STQ modes use all remaining space for the dequantized weights.
+    const bool fixed = pack.has_stq && stq_prompt_mode() != StqPromptMode::Fp16;
+    const int capacity = fixed ? prompt_chunk(g) : std::min(prompt_chunk(g), (rows + 127) / 128 * 128);
+    const int64_t cells = m_->kv_type() == KvType::F16 ? 0 : pos0 + rows;
+    Carve live;
+    layout_live(live, g, m_->has_drafter(), pack.has_stq, cells, pack.mx8, capacity);
+    if (live.at > loan_bytes_) throw std::runtime_error("prompt buffers exceed the planned workspace");
+    const size_t idle = (loan_bytes_ - live.at) & ~size_t(255);
+    if (auto* trace = core::window_trace::active) trace->w.dense.scratch = live.at;
+    // Shrink the loan before io_ or any activation can overwrite it. No CUDA allocation
+    // and no pointer move for cached weights shared with the preceding window.
+    auto rc = borrow_idle(st);
+    if (rc == cudaSuccess) rc = sm.cache_region(base_, idle, st);
+    if (rc != cudaSuccess) throw std::runtime_error(std::string("prompt workspace: ") + cudaGetErrorString(rc));
+    Carve bound{static_cast<uint8_t*>(base_) + idle};
+    layout_live(bound, g, m_->has_drafter(), pack.has_stq, cells, pack.mx8, capacity);
+}
+
 void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1) {
     const int E = m_->geo().n_embd;
+    prepare_chunk(n, pos0, st);
     const int32_t* pos = positions(n, pos0, st);
     cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
     cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
@@ -224,8 +296,12 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
                        int l1) {
-    const MuseGlimmerModel& m = *m_;
-    const Geometry& g = m.geo();
+    embed(tokens, rows, pos0, st);
+    forward(0, l1 < 0 ? m_->geo().n_layers : l1, rows, pos0, io_ + kChunk, caches, st, paced);
+}
+
+void PromptPath::embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    prepare_chunk(rows, pos0, st);
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens[i];
@@ -234,9 +310,39 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
-    embed_tokens(m, io_, rows, x_, st);
-    const int32_t* pos = io_ + kChunk;
-    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
+    embed_tokens(*m_, io_, rows, x_, st);
+}
+
+void PromptPath::begin_prefix(const int32_t* tokens, Prefix p, cudaStream_t st) {
+    embed(tokens, p.rows, p.pos, st);
+    const auto& g = m_->geo();
+    stq_rms_norm_f32(x_, m_->layer(0).attn_norm, g.rms_eps, p.rows, g.n_embd, tmp_, st);
+}
+
+void PromptPath::prefix_query(const StqDenseMat& q, int l, Prefix p, const SegKv& kv, cudaStream_t st) {
+    stq_prompt_gemm(q, tmp_, false, qg_, q.rows, p.rows, stq_, st);
+    attend(l, p.rows, p.pos, io_ + kChunk, kv, st);
+}
+
+void PromptPath::prefix_output(const StqDenseMat& o, int l, int n, cudaStream_t st) {
+    const auto& w = m_->layer(l);
+    stq_prompt_gemm(o, att_, false, tmp_, o.rows, n, stq_, st);
+    add_norm(x_, tmp_, w.post_attn, m_->geo().post_eps, n, m_->geo().n_embd, st);
+}
+
+void PromptPath::streamed_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, int l, int n,
+                              cudaStream_t st, core::ScopedStreamWeight& gg, core::ScopedStreamWeight& gu) {
+    const auto& g = m_->geo();
+    const auto* norm = m_->layer(l).ffn_norm;
+    if (stq_prompt_mode() != StqPromptMode::Fp16) {
+        stq_prompt_norm_mlp(gate, up, down, x_, norm, g.rms_eps, mlp_, g.n_embd, n, stq_, st);
+        return;
+    }
+    stq_prompt_prepare_down(gate, up, down, x_, norm, g.rms_eps, n, stq_, st);
+    gg.reset();
+    gu.reset();
+    m_->streamer().profile_stage(core::DenseStage::down, st);
+    stq_prompt_down(down, mlp_, g.n_embd, n, stq_, st);
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
@@ -267,11 +373,26 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const bool mx8 = m.pack().mx8;
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
+    core::DenseWeightStreamer* sm = m.streamer().active() ? &m.streamer() : nullptr;
+    if (sm) sm->begin_pass(m.layer_first_stream_id(l0));
+    const auto bind_m = [&](const Mat& src, core::ScopedStreamWeight& guard) {
+        guard = core::ScopedStreamWeight(sm, src.stream_id, src.w, st);
+        Mat out = src;
+        out.w = guard.get();
+        return out;
+    };
+    const auto bind_s = [&](const StqMat& src, core::ScopedStreamWeight& guard) {
+        if (sm && src.blob) sm->profile_resident(src.bytes);
+        guard = core::ScopedStreamWeight(sm, src.stream_id, src.blob, st);
+        StqMat out = src;
+        out.blob = guard.get();
+        return out;
+    };
     bk::PdlScope pdl(m.pack().has_stq, true);
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
         if (g.native) bk::rms_norm_rows(x_, m.layer(l).attn_norm, tmp_, rows, E, g.rms_eps, st);
-        else if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
+        else if (mx8 || m.layer(l).stq_qgkv.present()) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
     if (l0 == 0) attn_input(0);
@@ -297,25 +418,27 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         cudaMemcpyAsync(bounds_ + 1, ids_ + grid, sizeof(int32_t), cudaMemcpyDeviceToDevice, st);
     }
     const auto mul = [&](const Mat& mat, float* x, float* y, int64_t ld) {
+        core::ScopedStreamWeight gm;
+        const Mat am = bind_m(mat, gm);
         // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
-        const bool packed = mat.type == 30 || mat.gguf_scale != 1.0f;
-        float* dst = packed && ld != mat.rows ? gate_ : y;
-        if (mat.type == 30) {
-            bk::bf16_rows_dot(x, reinterpret_cast<const uint16_t*>(mat.w), dst, rows, mat.rows, mat.K, st);
+        const bool packed = am.type == 30 || am.gguf_scale != 1.0f;
+        float* dst = packed && ld != am.rows ? gate_ : y;
+        if (am.type == 30) {
+            bk::bf16_rows_dot(x, reinterpret_cast<const uint16_t*>(am.w), dst, rows, am.rows, am.K, st);
         } else {
             namespace mmq = prefill::mmq;
-            if (grid > rows) cudaMemsetAsync(x + rows * mat.K, 0, (grid - rows) * mat.K * sizeof(float), st);
-            mmq::quantize(x, ids == ids_ ? nullptr : ids, q8_, mat.type, mat.K, mat.K, grid, st);
+            if (grid > rows) cudaMemsetAsync(x + rows * am.K, 0, (grid - rows) * am.K * sizeof(float), st);
+            mmq::quantize(x, ids == ids_ ? nullptr : ids, q8_, am.type, am.K, am.K, grid, st);
             mmq::Product p;
-            p.w = mat.w, p.type = mat.type, p.w_rows = mat.rows, p.w_cols = mat.K;
-            p.expert_bytes = mmq::matrix_bytes(mat.type, mat.rows, mat.K);
+            p.w = am.w, p.type = am.type, p.w_rows = am.rows, p.w_cols = am.K;
+            p.expert_bytes = mmq::matrix_bytes(am.type, am.rows, am.K);
             p.n = 1, p.xq = q8_, p.bounds = bounds_, p.ids = ids, p.total_rows = p.max_rows = grid;
-            p.dst = dst, p.ld_dst = packed ? mat.rows : ld;
+            p.dst = dst, p.ld_dst = packed ? am.rows : ld;
             mmq_->run(p, st);
-            if (mat.gguf_scale != 1.0f) bk::scale_inplace(dst, rows * mat.rows, mat.gguf_scale, st);
+            if (am.gguf_scale != 1.0f) bk::scale_inplace(dst, rows * am.rows, am.gguf_scale, st);
         }
         if (dst != y) {
-            const size_t width = mat.rows * sizeof(float);
+            const size_t width = am.rows * sizeof(float);
             if (cudaMemcpy2DAsync(y, ld * sizeof(float), dst, width, width, rows, cudaMemcpyDeviceToDevice, st) != cudaSuccess)
                 throw std::runtime_error("museglimmer prompt: failed to interleave attention rows");
         }
@@ -328,48 +451,47 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
         }
         const LayerWeights& w = m.layer(l);
-        const LayerShape& s = w.sh;
+        if (sm) sm->profile_stage(core::DenseStage::projection, st);
         if (g.native) {
             mul(w.q, tmp_, qg_, QG);
             mul(w.attn_gate, tmp_, qg_ + qd, QG);
             mul(w.k, tmp_, qg_ + 2 * qd, QG);
             mul(w.v, tmp_, qg_ + 2 * qd + kd, QG);
         } else if (mx8) {
+            core::ScopedStreamWeight gqg;
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product p = one(w.qgkv, mxa_);
+            mx::Product p = one(bind_m(w.qgkv, gqg), mxa_);
             p.dst = qg_, p.ld_dst = QG;
             mx::run(p, st);
-        } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
-        else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
-        Prep p;
-        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
-        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
-        p.q_out = qp_;
-        p.kv.c[0] = caches[(size_t) l];
-        attn_prep(p, rows, st);
-        AttnPrompt a;
-        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
-        a.out = att_;
-        if (a.kv_type != KvType::F16 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
-            a.stage_k = tmp_;
-            a.stage_v = mlp_;
-            a.stage_bytes = stage_bytes_;
+        } else if (w.stq_qgkv.present()) {
+            core::ScopedStreamWeight gqg;
+            stq_prompt_gemm(dense_of(bind_s(w.stq_qgkv, gqg)), tmp_, false, qg_, QG, rows, stq_, st);
+        } else {
+            core::ScopedStreamWeight gqg;
+            const Mat am = bind_m(w.qgkv, gqg);
+            fp4d::product(am.w, am.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         }
-        attn_prompt(a, rows, st);
+        attend(l, rows, pos0, pos, caches[(size_t) l], st);
+        if (sm) sm->profile_stage(core::DenseStage::projection, st);
         if (mx8) {
+            core::ScopedStreamWeight go;
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
-            mx::Product p = one(w.o, mxa_);
-            p.dst = tmp_, p.ld_dst = E;
-            mx::run(p, st);
+            mx::Product output = one(bind_m(w.o, go), mxa_);
+            output.dst = tmp_, output.ld_dst = E;
+            mx::run(output, st);
         } else if (g.native) {
             mul(w.o, att_, tmp_, E);
-        } else if (w.stq_o.blob) {
-            stq_prompt_gemm(dense_of(w.stq_o), att_, false, tmp_, E, rows, stq_, st);
+        } else if (w.stq_o.present()) {
+            core::ScopedStreamWeight go;
+            stq_prompt_gemm(dense_of(bind_s(w.stq_o, go)), att_, false, tmp_, E, rows, stq_, st);
         } else {
+            core::ScopedStreamWeight go;
+            const Mat am = bind_m(w.o, go);
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
-            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+            fp4d::product(am.w, am.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
         }
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+        if (sm) sm->profile_stage(core::DenseStage::gate_up, st);
         if (g.native) {
             bk::rms_norm_rows(x_, w.ffn_norm, tmp_, rows, E, g.rms_eps, st);
             mul(w.gate, tmp_, gate_, F);
@@ -379,33 +501,79 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         } else if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product gu = one(w.gate_up, mxa_);
-            gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
-            mx::run(gu, st);
+            {
+                core::ScopedStreamWeight ggu;
+                mx::Product gu = one(bind_m(w.gate_up, ggu), mxa_);
+                gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
+                mx::run(gu, st);
+            }
             mx::quantize_f16(h16_, rows, F, F, mxh_, st);
-            mx::Product dn = one(w.down, mxh_);
+            core::ScopedStreamWeight gd;
+            mx::Product dn = one(bind_m(w.down, gd), mxh_);
             dn.dst = mlp_, dn.ld_dst = E;
             mx::run(dn, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
-            stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
-                                g.rms_eps, mlp_, E, rows, stq_, st);
-        } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
+        } else if (w.stq_gate.present() && w.stq_up.present() && w.stq_down.present()) {
+            core::ScopedStreamWeight gg, gu, gd;
+            const StqMat sg = bind_s(w.stq_gate, gg);
+            const StqMat su = bind_s(w.stq_up, gu);
+            const StqMat sd = bind_s(w.stq_down, gd);
+            if (sm) streamed_mlp(dense_of(sg), dense_of(su), dense_of(sd), l, rows, st, gg, gu);
+            else stq_prompt_norm_mlp(dense_of(sg), dense_of(su), dense_of(sd), x_, w.ffn_norm,
+                                     g.rms_eps, mlp_, E, rows, stq_, st);
+        } else if (!w.stq_gate.present() && !w.stq_up.present() && !w.stq_down.present()) {
             fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
-            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+            {
+                core::ScopedStreamWeight gg, gu;
+                const Mat mg = bind_m(w.gate, gg);
+                const Mat mu = bind_m(w.up, gu);
+                fp4d::swiglu_quantize_static(mg.w, mu.w, mg.scale, mu.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+            }
+            core::ScopedStreamWeight gd;
+            const Mat md = bind_m(w.down, gd);
+            fp4d::product(md.w, md.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
         }
-        FfnEnd fe;
-        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
-        const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
-        if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
-        ffn_end(fe, rows, E, st);
-        if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
-        for (int j = 0; j < kTaps; ++j)
-            if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        finish_layer(l, rows, st);
+        if (l + 1 < g.n_layers && !mx8 && !m.layer(l + 1).stq_qgkv.present()) attn_input(l + 1);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
+    if (sm) sm->profile_stage(core::DenseStage::idle, st);
+}
+
+void PromptPath::attend(int l, int rows, int64_t pos0, const int32_t* pos, const SegKv& kv, cudaStream_t st) {
+    const auto& m = *m_;
+    const auto& g = m.geo();
+    const auto& w = m.layer(l);
+    const auto& s = w.sh;
+    const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd;
+    m.streamer().profile_stage(core::DenseStage::attention, st);
+    Prep p;
+    p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+    p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
+    p.q_out = qp_;
+    p.kv.c[0] = kv;
+    attn_prep(p, rows, st);
+    AttnPrompt a;
+    a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = kv;
+    a.out = att_;
+    if (a.kv_type != KvType::F16 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
+        a.stage_k = tmp_;
+        a.stage_v = mlp_;
+        a.stage_bytes = stage_bytes_;
+    }
+    attn_prompt(a, rows, st);
+}
+
+void PromptPath::finish_layer(int l, int rows, cudaStream_t st) {
+    const auto& g = m_->geo();
+    FfnEnd fe;
+    fe.x = x_, fe.mlp = mlp_, fe.n_post = m_->layer(l).post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+    if (l + 1 < g.n_layers && (m_->pack().mx8 || m_->layer(l + 1).stq_qgkv.present()))
+        fe.next_w = m_->layer(l + 1).attn_norm, fe.xn = tmp_;
+    ffn_end(fe, rows, g.n_embd, st);
+    for (int j = 0; j < kTaps; ++j)
+        if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
 }
 
 }  // namespace basalt::models::museglimmer

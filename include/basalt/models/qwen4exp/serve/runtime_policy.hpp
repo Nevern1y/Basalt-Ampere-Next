@@ -32,6 +32,7 @@ struct RuntimePolicy {
     bool queue_shadow = false;
     bool swap_auto = false;
     bool vram_value = false;
+    bool own_prefill = false;
     bool host_stage_overlap = true;
     int host_stage_blocks = 8;
 
@@ -42,6 +43,7 @@ struct RuntimePolicy {
         p.pool_auto = in.local && !in.reproducible && !in.pool_workers_given && !in.no_pool && !in.dense &&
                       in.complement_ready && flag_fn("pool_auto", 0.0) != 0.0;
         p.queue_shadow = in.local && flag_fn("queue_shadow", 0.0) != 0.0;
+        p.own_prefill = in.local && !in.dense && !in.reproducible && in.batch <= 1 && flag_fn("own_prefill", 0.0) != 0.0;
         p.swap_auto = in.local && in.batch_adapt && !in.reproducible && !in.adapt_swaps_given &&
                       !in.adapt_every_given && in.batch == 1 && in.df_on && flag_fn("swap_auto", 0.0) != 0.0;
         p.completion_planner = in.local && !in.reproducible && flag_fn("queue_cost", 0.0) != 0.0;

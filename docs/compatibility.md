@@ -41,7 +41,7 @@ Run `bin/basalt --capabilities` (Windows: `bin\basalt.exe`) to see what is actua
 | `hy4flash` | [Hy4](https://huggingface.co/jesdga/Hy4-flash-Basalt/tree/fc0b6688915872ad3fbb1287372949061677f43c) · metadata | Also `hy_v4_flash`; latent experts, dense lead. Check license. |
 | `ernie55` | [Flash preview](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt/tree/0f668d8fea0577d08942dc6b38bb735ef336b5c3) · metadata | MXFP4 experts, no image adapter. |
 | `glm5next` | [Flash](https://huggingface.co/vwdubb/GLM-5.3-Flash-Basalt/tree/9ace52835cec1661f1b9b1bbb65782130cdd9d09) · metadata | Also `glm5-next`; KDA + MLA, no split. |
-| `museglimmer` | [1.5 30B NVFP4](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) · [STQ](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) · kernel/unit parity (`sm_86`) | Dense; NVFP4, MXFP8 and STQ `PAIR1`, DFlash2, ViT-G/14 vision, split up to 8 GPUs. Full-weight generation awaits testing. |
+| `museglimmer` | [Unbound 1.5 30B STQ 3.50bpw Attn4.00](https://huggingface.co/nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt): Windows `sm_86`, RTX 3080 10 GiB, 32 GiB RAM, streamed generation, INT8 KV, 32K context, DFlash2 and dynamic image input | Other [STQ](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt), [NVFP4](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) and MXFP8 packs, video and multi-GPU split were not validated by this run. |
 
 Metadata here means bounded ranges of the published headers, tokenizer, indexes and layouts, **not** synthetic zero-filled weights being run. Different revisions can be incompatible. The old private model is not a requirement. [PR #1 by sacgsxr](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) reported a 3080 12 GB + 3060 12 GB on Ubuntu 24.04, CUDA 13.0 and GCC 13.3, `qwen4exp` only. Its 283 tests (8 skipped) and short generations are not local results or evidence of speedup. Community reports for any `metadata`-only adapter, Ada (`sm_89`), bare-metal Linux, or dual-GPU setup are welcome via the [hardware & model test report template](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/new?template=hardware.yml).
 
@@ -57,6 +57,8 @@ python launch.py --model models/3d50f51ec4b145c27ef781ffced8d6f1/Inkling-2-Mini-
 In a separate run a competing CUDA process allocated 384 MiB after initial planning. The engine detected the measured shortfall, changed the spill from 2,207 to 2,653 experts **before** reading weights, and completed both requests at 4,096 tokens of configured capacity. This result covers one GPU, not concurrent peer placement.
 
 ### Modern packs
+
+Give `launch.py --model` the **original** pack, not an execution image under `state/next/converted`. The launcher prepares and reuses that image automatically. Keep the original file in place: the image references its expert weights.
 
 On Windows x64 with a 10 GiB RTX 3080 the complete **public NVFP4** revision `e986e975` generated with `--spec 0 --max-context 4096` and `--spec 7 --max-context 16384`. The second run exercised accepted DFlash2 proposals, function calling, Responses, three images with a schema, cancellation and recovery. Of 8,235 input tokens, 8,230 were reused after an intervening request. This does not imply bit-identical logits to a different implementation. On `main`, conversion creates a **Basalt v3 zero-copy sidecar** (~3.58 GiB for NVFP4 `e986e975`, ~11.2% of the 32.02 GiB source) instead of duplicating the experts as `v0.2.0-rc1` did. Inspect the pinned license and size before adding `--download`:
 

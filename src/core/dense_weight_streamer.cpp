@@ -1,0 +1,908 @@
+// src/core/dense_weight_streamer.cpp - see include/basalt/core/dense_weight_streamer.hpp.
+#include "basalt/core/dense_weight_streamer.hpp"
+
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/host_plan.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/phase_budget.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <new>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace basalt::core {
+namespace {
+
+uint64_t align256(uint64_t n) noexcept { return (n + 255u) & ~uint64_t(255u); }
+
+uint64_t effective_vram_bytes(const DenseTensorDesc& d) noexcept {
+    return d.vram_bytes != 0 ? d.vram_bytes : align256(d.bytes);
+}
+
+uint64_t sat_add(uint64_t a, uint64_t b) noexcept {
+    return b > std::numeric_limits<uint64_t>::max() - a ? std::numeric_limits<uint64_t>::max() : a + b;
+}
+
+// Coalesce only when it saves physical pages. Small slots already share pages in CUDA's allocator.
+uint64_t ring_charge(uint64_t stride, int slots) noexcept {
+    if (!stride || stride > UINT64_MAX / (uint64_t) slots - (2ull << 20)) return UINT64_MAX;
+    return std::min(cuda_malloc_bytes(stride * (uint64_t) slots), cuda_malloc_bytes(stride) * (uint64_t) slots);
+}
+
+struct RingSpec {
+    int slots = 0;
+    uint64_t slot_bytes = 0;
+    uint64_t vram_bytes = 0;
+};
+
+RingSpec compute_ring_spec(size_t count, uint64_t max_payload, const DenseOffloadBudget& budget) noexcept {
+    RingSpec rs;
+    if (count == 0 || max_payload == 0) return rs;
+    rs.slot_bytes = align256(max_payload);
+    const int min_s = std::clamp(budget.min_ring_slots, 1, DenseWeightStreamer::kMaxSlots);
+    const int max_s = std::clamp(budget.max_ring_slots, min_s, DenseWeightStreamer::kMaxSlots);
+    const int cap_by_count = static_cast<int>(std::min<size_t>(count, static_cast<size_t>(max_s)));
+    int slots = (count == 1) ? 1 : cap_by_count;
+    const int floor_s = std::min(cap_by_count, min_s);
+    while (slots > floor_s && ring_charge(rs.slot_bytes, slots) > budget.ring_vram_cap) {
+        --slots;
+    }
+    rs.slots = slots;
+    rs.vram_bytes = ring_charge(rs.slot_bytes, slots);
+    return rs;
+}
+
+bool by_spill_order(const DenseTensorDesc* a, const DenseTensorDesc* b) noexcept {
+    if (a->priority != b->priority) return a->priority < b->priority;
+    if (a->bytes != b->bytes) return a->bytes < b->bytes;
+    return a->id < b->id;
+}
+
+}  // namespace
+
+uint64_t compute_dense_host_budget(uint64_t ram_budget, bool ram_known, uint64_t pin_budget, bool pin_known,
+                                   uint64_t user_limit) noexcept {
+    // Fail closed when neither OS probe succeeded: without telemetry, allow only an explicit user limit.
+    if (!ram_known && !pin_known) return user_limit;
+    uint64_t limit = std::numeric_limits<uint64_t>::max();
+    if (ram_known) limit = std::min(limit, ram_budget);
+    if (pin_known) limit = std::min(limit, pin_budget);
+    if (user_limit > 0) limit = std::min(limit, user_limit);
+    return limit;
+}
+
+uint64_t safe_dense_host_budget(int device, uint64_t user_limit) {
+    bool ram_known = false;
+    const uint64_t ram_lim = platform::ram_budget(&ram_known, /*pinned=*/true);
+    bool pin_known = false;
+    uint64_t pin_lim = 0;
+    if constexpr (platform::kBoundHostRegistration) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
+            std::string why;
+            pin_known = platform::pin_budget(pin_lim, why, prop.luid, prop.luidDeviceNodeMask, false, false);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    return compute_dense_host_budget(ram_lim, ram_known, pin_lim, pin_known, user_limit);
+}
+
+bool measure_dense_room(uint64_t working_set, uint64_t& room, std::string& err) {
+    if constexpr (!platform::kBoundHostRegistration) return true;
+    if (!working_set) return true;
+    // An untouched cudaMalloc is charged to the process but not necessarily resident. A one-byte write
+    // makes the allocation resident without transferring the weight payload or filling the whole buffer.
+    if (working_set > room || cuda_malloc_bytes(working_set) > room) {
+        err = "insufficient VRAM for the planned resident working set";
+        return false;
+    }
+    void* probe = nullptr;
+    cudaError_t status = cudaMalloc(&probe, (size_t) working_set);
+    if (status == cudaSuccess) status = cudaMemset(probe, 0, 1);
+    if (status == cudaSuccess) status = cudaStreamSynchronize(nullptr);
+    const auto active = status == cudaSuccess ? gpu_placement_budget() : GpuBudget{};
+    if (probe) {
+        const auto released = cudaFree(probe);
+        if (status == cudaSuccess) status = released;
+    }
+    if (status != cudaSuccess || !active.total) {
+        err = "cannot measure resident VRAM";
+        if (status != cudaSuccess) err += std::string(": ") + cudaGetErrorString(status);
+        return false;
+    }
+    room = std::min(room, sat_add(working_set, active.spendable));
+    return true;
+}
+
+DenseOffloadPlan plan_dense_offload(const std::vector<DenseTensorDesc>& descs, const DenseOffloadBudget& budget) {
+    DenseOffloadPlan plan;
+    uint64_t total_vram = 0;
+    for (const DenseTensorDesc& d : descs) total_vram = sat_add(total_vram, effective_vram_bytes(d));
+
+    // Zero-overhead fast path: every weight fits alongside non-weight VRAM requirements.
+    if (sat_add(budget.vram_required, total_vram) <= budget.vram_free) {
+        plan.fits = true;
+        plan.vram_weights_bytes = total_vram;
+        return plan;
+    }
+
+    std::vector<const DenseTensorDesc*> mapped_cands;
+    std::vector<const DenseTensorDesc*> stream_cands;
+    for (const DenseTensorDesc& d : descs) {
+        if (d.must_resident || d.bytes == 0) continue;
+        if (d.allow_mapped) mapped_cands.push_back(&d);
+        else stream_cands.push_back(&d);
+    }
+    std::sort(mapped_cands.begin(), mapped_cands.end(), by_spill_order);
+    std::sort(stream_cands.begin(), stream_cands.end(), by_spill_order);
+
+    uint64_t remaining_vram = total_vram;
+    uint64_t host_used = 0;
+    bool host_blocked = false;
+    std::vector<const DenseTensorDesc*> skipped_for_host;
+
+    // Pass 1: zero-copy mapped tables (e.g. sparse row-indexed embeddings).
+    for (const DenseTensorDesc* d : mapped_cands) {
+        if (sat_add(budget.vram_required, remaining_vram) <= budget.vram_free) break;
+        if (d->bytes > budget.host_budget - std::min(host_used, budget.host_budget)) {
+            host_blocked = true;
+            skipped_for_host.push_back(d);
+            continue;
+        }
+        plan.mapped_ids.push_back(d->id);
+        const uint64_t vb = effective_vram_bytes(*d);
+        remaining_vram = remaining_vram > vb ? remaining_vram - vb : 0;
+        plan.host_mapped_bytes = sat_add(plan.host_mapped_bytes, d->bytes);
+        host_used = sat_add(host_used, d->bytes);
+    }
+
+    if (sat_add(budget.vram_required, remaining_vram) <= budget.vram_free) {
+        plan.fits = true;
+        plan.vram_weights_bytes = remaining_vram;
+        return plan;
+    }
+
+    // Pass 2: DMA-streamed projections, smallest lowest-priority first to minimize staging-slot bytes.
+    uint64_t max_payload = 0;
+    RingSpec rs;
+    for (const DenseTensorDesc* d : stream_cands) {
+        if (sat_add(sat_add(budget.vram_required, remaining_vram), rs.vram_bytes) <= budget.vram_free) break;
+        if (d->bytes > budget.host_budget - std::min(host_used, budget.host_budget)) {
+            host_blocked = true;
+            skipped_for_host.push_back(d);
+            continue;
+        }
+        plan.streamed_ids.push_back(d->id);
+        const uint64_t vb = effective_vram_bytes(*d);
+        remaining_vram = remaining_vram > vb ? remaining_vram - vb : 0;
+        plan.host_streamed_bytes = sat_add(plan.host_streamed_bytes, d->bytes);
+        host_used = sat_add(host_used, d->bytes);
+        max_payload = std::max(max_payload, d->bytes);
+        rs = compute_ring_spec(plan.streamed_ids.size(), max_payload, budget);
+    }
+
+    // Keep the preferred overlap whenever it fits. At a hard resource boundary, try the
+    // remaining legal depths before refusing a plan that could serve every simultaneous reader.
+    const int floor = std::min(rs.slots, std::max(1, budget.min_ring_slots));
+    while (rs.slots > floor && sat_add(sat_add(budget.vram_required, remaining_vram), rs.vram_bytes) > budget.vram_free) {
+        --rs.slots;
+        rs.vram_bytes = ring_charge(rs.slot_bytes, rs.slots);
+    }
+    std::sort(plan.streamed_ids.begin(), plan.streamed_ids.end());
+    plan.vram_weights_bytes = remaining_vram;
+    plan.ring_slots = rs.slots;
+    plan.ring_slot_bytes = rs.slot_bytes;
+    plan.ring_vram_bytes = rs.vram_bytes;
+
+    const uint64_t need_total = sat_add(sat_add(budget.vram_required, remaining_vram), rs.vram_bytes);
+    if (need_total <= budget.vram_free) {
+        plan.fits = true;
+        return plan;
+    }
+
+    plan.fits = false;
+    plan.vram_shortfall = need_total - budget.vram_free;
+
+    if (host_blocked) {
+        // Compute how much extra host RAM would have satisfied VRAM if the host cap had not blocked candidates.
+        std::sort(skipped_for_host.begin(), skipped_for_host.end(), by_spill_order);
+        uint64_t sim_rem_vram = remaining_vram;
+        uint64_t sim_host = host_used;
+        size_t sim_stream_count = plan.streamed_ids.size();
+        uint64_t sim_max_payload = max_payload;
+        RingSpec sim_rs = rs;
+        for (const DenseTensorDesc* d : skipped_for_host) {
+            if (sat_add(sat_add(budget.vram_required, sim_rem_vram), sim_rs.vram_bytes) <= budget.vram_free) break;
+            const uint64_t vb = effective_vram_bytes(*d);
+            sim_rem_vram = sim_rem_vram > vb ? sim_rem_vram - vb : 0;
+            sim_host = sat_add(sim_host, d->bytes);
+            if (!d->allow_mapped) {
+                ++sim_stream_count;
+                sim_max_payload = std::max(sim_max_payload, d->bytes);
+                sim_rs = compute_ring_spec(sim_stream_count, sim_max_payload, budget);
+            }
+        }
+        const uint64_t sim_need = sat_add(sat_add(budget.vram_required, sim_rem_vram), sim_rs.vram_bytes);
+        if (sim_need <= budget.vram_free) {
+            plan.host_shortfall = sim_host > budget.host_budget ? sim_host - budget.host_budget : 1;
+        } else {
+            plan.vram_shortfall = std::min(plan.vram_shortfall, sim_need - budget.vram_free);
+            plan.host_shortfall = sim_host > budget.host_budget ? sim_host - budget.host_budget : 0;
+        }
+    }
+
+    return plan;
+}
+
+// Event storage belongs to the ring, never to a captured graph. Read timestamps only at
+// existing completion points. The drafter's lookahead belongs to the following target pass.
+struct DenseWeightStreamer::Profile {
+    struct Span {
+        cudaEvent_t begin = nullptr, end = nullptr;
+        DenseStage stage = DenseStage::idle;
+        float start = 0, stop = 0;
+    };
+    struct Tail final : window_trace::Deferred {
+        Span spans[2]{};   // optional compaction, then commit
+        void collect(window_trace::Dense& d) noexcept override {
+            for (const Span& s : spans) {
+                if (s.stage == DenseStage::idle) continue;
+                float ms = 0;
+                const auto rc = cudaEventElapsedTime(&ms, s.begin, s.end);
+                if (rc == cudaSuccess) d.ms[(size_t) s.stage] += ms;
+                else {
+                    // A terminal request need not have a later synchronization point.
+                    // Do not stall its reply or report a missing interval as zero.
+                    d.ms[(size_t) s.stage] = -1;
+                    if (rc == cudaErrorNotReady) ++d.pending;
+                    else ++d.dropped;
+                }
+            }
+        }
+        ~Tail() override {
+            for (const auto& s : spans) {
+                if (s.begin) cudaEventDestroy(s.begin);
+                if (s.end) cudaEventDestroy(s.end);
+            }
+        }
+    };
+    std::vector<Span> spans;
+    size_t count = 0;
+    Span* current = nullptr;
+    window_trace::Dense data;
+    explicit Profile(size_t n) : spans(std::min<size_t>(8192, 256 + n * 8)) {}
+    ~Profile() {
+        for (auto& s : spans) {
+            if (s.begin) cudaEventDestroy(s.begin);
+            if (s.end) cudaEventDestroy(s.end);
+        }
+    }
+    Span* start(DenseStage stage, cudaStream_t st) noexcept {
+        if (count == spans.size()) { ++data.dropped; return nullptr; }
+        auto& s = spans[count];
+        if ((!s.begin && cudaEventCreate(&s.begin) != cudaSuccess) || (!s.end && cudaEventCreate(&s.end) != cudaSuccess) ||
+            cudaEventRecord(s.begin, st) != cudaSuccess) {
+            ++data.dropped;
+            return nullptr;
+        }
+        s.stage = stage;
+        ++count;
+        return &s;
+    }
+    void stop(Span* s, cudaStream_t st) noexcept {
+        if (s && cudaEventRecord(s->end, st) != cudaSuccess) { s->stage = DenseStage::idle; ++data.dropped; }
+    }
+    void transfer(uint64_t bytes, bool refill, window_trace::Clock::time_point begin) noexcept {
+        data.h2d += bytes;
+        data.refill += refill ? bytes : 0;
+        ++data.transfers;
+        data.enqueue_us += window_trace::us(begin, window_trace::Clock::now());
+    }
+    void collect() noexcept {
+        if (current) { ++data.dropped; current = nullptr; }
+        // A single DMA producer and serialized compute yield two time-ordered lists. Their
+        // intersection, not a sum of overlapping timers, is the useful overlap.
+        size_t compute = 0;
+        bool first = true;
+        for (size_t i = 0; i < count; ++i) {
+            auto& s = spans[i];
+            if (s.stage == DenseStage::idle) continue;
+            if (cudaEventQuery(s.end) != cudaSuccess ||
+                cudaEventElapsedTime(&s.start, spans[0].begin, s.begin) != cudaSuccess ||
+                cudaEventElapsedTime(&s.stop, spans[0].begin, s.end) != cudaSuccess) {
+                ++data.dropped;
+                s.stage = DenseStage::idle;
+                continue;
+            }
+            data.ms[(size_t) s.stage] += s.stop - s.start;
+            if (s.stage == DenseStage::h2d || s.stage == DenseStage::refill) {
+                if (first) data.first_ms = s.start;
+                first = false;
+                data.last_ms = s.stop;
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto& s = spans[i];
+            if (s.stage != DenseStage::h2d) continue;
+            while (compute < count) {
+                const auto& c = spans[compute];
+                if (c.stage <= DenseStage::ready || c.stop <= s.start) { ++compute; continue; }
+                if (c.start >= s.stop) break;
+                data.overlap_ms += std::max(0.f, std::min(c.stop, s.stop) - std::max(c.start, s.start));
+                if (c.stop > s.stop) break;
+                ++compute;
+            }
+        }
+        if (auto* w = window_trace::active) {
+            auto& d = w->w.dense;
+            for (size_t i = 0; i < data.ms.size(); ++i) d.ms[i] += data.ms[i];
+            d.transfers += data.transfers;
+            d.h2d += data.h2d;
+            d.refill += data.refill;
+            d.wasted += data.wasted;
+            d.cached += data.cached;
+            d.resident += data.resident;
+            d.enqueue_us += data.enqueue_us;
+            d.reclaim_us += data.reclaim_us;
+            d.overlap_ms += data.overlap_ms;
+            d.first_ms = data.first_ms;
+            d.last_ms = data.last_ms;
+            d.dropped += data.dropped;
+        }
+        data = {};
+        count = 0;
+    }
+};
+
+DenseWeightStreamer::DenseWeightStreamer() = default;
+
+void DenseWeightStreamer::mark(DenseStage stage, cudaStream_t st) noexcept {
+    profile_->stop(profile_->current, st);
+    profile_->current = stage != DenseStage::idle ? profile_->start(stage, st) : nullptr;
+}
+
+void DenseWeightStreamer::resident_read(uint64_t bytes) noexcept { profile_->data.resident += bytes; }
+
+void DenseWeightStreamer::profile_collect() noexcept {
+    if (!profile_ || (!profile_->count && !profile_->data.dropped && !profile_->data.cached && !profile_->data.reclaim_us)) return;
+    if (auto* w = window_trace::active) {
+        w->w.dense.generation = generation_;
+        w->w.dense.loan = loan_charge_;
+        if constexpr (platform::kBoundHostRegistration) {
+            cudaDeviceProp props{};
+            if (cudaGetDeviceProperties(&props, device_) == cudaSuccess) {
+                uint64_t unused = 0;
+                std::string why;
+                auto& d = w->w.dense;
+                (void) platform::pin_budget(unused, why, props.luid, props.luidDeviceNodeMask, false, true, &d.local, &d.local_budget);
+                (void) platform::pin_budget(unused, why, props.luid, props.luidDeviceNodeMask, false, false, &d.shared, &d.shared_budget);
+            }
+        }
+    }
+    profile_->collect();
+}
+
+void DenseWeightStreamer::profile_defer_tail() noexcept {
+    if (!profile_) return;
+    auto& p = *profile_;
+    if (auto* entry = window_trace::active) {
+        auto& d = entry->w.dense;
+        d.dropped += p.data.dropped;
+        if (p.count && p.count <= 2 && !p.current && !entry->tail) {
+            auto* tail = new (std::nothrow) Profile::Tail;
+            if (tail) {
+                for (size_t i = 0; i < p.count; ++i) std::swap(p.spans[i], tail->spans[i]);
+                entry->tail.reset(tail);
+            } else d.dropped += (unsigned) p.count;
+        } else d.dropped += (unsigned) p.count;
+    }
+    p.count = 0;
+    p.current = nullptr;
+    p.data = {};
+}
+
+DenseWeightStreamer::~DenseWeightStreamer() { release(); }
+
+bool DenseWeightStreamer::init(int device, const DenseOffloadPlan& plan, const std::vector<DenseTensorDesc>& all_descs,
+                               std::string& err) {
+    release();
+    if (plan.streamed_ids.empty()) return true;
+    if (device < 0) {
+        err = "dense weight streamer: invalid CUDA device ordinal";
+        return false;
+    }
+    if (plan.ring_slots < 1 || plan.ring_slots > kMaxSlots || plan.ring_slot_bytes == 0) {
+        err = "dense weight streamer: invalid staging ring configuration";
+        return false;
+    }
+
+    std::unordered_map<uint32_t, uint64_t> desc_bytes;
+    desc_bytes.reserve(all_descs.size());
+    for (const DenseTensorDesc& d : all_descs) desc_bytes[d.id] = d.bytes;
+
+    std::vector<uint32_t> sorted_ids = plan.streamed_ids;
+    std::sort(sorted_ids.begin(), sorted_ids.end());
+    for (size_t i = 0; i < sorted_ids.size(); ++i) {
+        if (i > 0 && sorted_ids[i] == sorted_ids[i - 1]) {
+            err = "dense weight streamer: duplicate tensor id in offload plan";
+            return false;
+        }
+        const auto it = desc_bytes.find(sorted_ids[i]);
+        if (it == desc_bytes.end() || it->second == 0) {
+            err = "dense weight streamer: missing or empty tensor descriptor for id " + std::to_string(sorted_ids[i]);
+            return false;
+        }
+        if (it->second > plan.ring_slot_bytes) {
+            err = "dense weight streamer: tensor id " + std::to_string(sorted_ids[i]) + " exceeds staging slot bytes";
+            return false;
+        }
+    }
+
+    const OnDevice on(device);
+    const uint64_t expected_ring_vram = ring_charge(plan.ring_slot_bytes, plan.ring_slots);
+    if (expected_ring_vram == UINT64_MAX || plan.ring_slot_bytes % 256 || !gpu_room_for(expected_ring_vram)) {
+        err = "dense weight streamer: insufficient spendable VRAM for " +
+              std::to_string(static_cast<unsigned long long>(expected_ring_vram >> 20)) + " MiB staging ring";
+        return false;
+    }
+
+    device_ = device;
+    n_slots_ = plan.ring_slots;
+    slot_bytes_ = plan.ring_slot_bytes;
+    ring_vram_bytes_ = expected_ring_vram;
+
+    const auto fail = [&](const std::string& msg) {
+        (void) cudaGetLastError();
+        release();
+        err = msg;
+        return false;
+    };
+
+    if (cudaStreamCreateWithFlags(&dma_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        return fail("dense weight streamer: cannot create async DMA stream");
+    }
+
+    const bool packed = ring_vram_bytes_ < cuda_malloc_bytes(slot_bytes_) * n_slots_;
+    for (int s = 0; s < n_slots_; ++s) {
+        Slot& sl = slots_[s];
+        if (packed && s) sl.dev = slots_[0].dev + s * slot_bytes_;
+        else if (cudaMalloc(&sl.dev, static_cast<size_t>(packed ? slot_bytes_ * n_slots_ : slot_bytes_)) != cudaSuccess)
+            return fail("dense weight streamer: out of device memory for DMA ring (" + std::to_string(expected_ring_vram >> 20) + " MiB)");
+        if (cudaEventCreateWithFlags(&sl.ready, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&sl.consumed, cudaEventDisableTiming) != cudaSuccess) {
+            return fail("dense weight streamer: cannot create staging slot events");
+        }
+    }
+
+    region_bytes_ = plan.loan_region_bytes;
+    pending_.reserve(sorted_ids.size());
+    loans_.reserve(sorted_ids.size());
+    selected_.reserve(sorted_ids.size());
+    if (diagnostics().profile && !diagnostics().draft_log.empty()) profile_ = std::make_unique<Profile>(sorted_ids.size());
+    entries_.reserve(sorted_ids.size());
+    id_to_idx_.reserve(sorted_ids.size());
+    for (uint32_t id : sorted_ids) {
+        const uint64_t bytes = desc_bytes[id];
+        void* h = nullptr;
+        // cudaHostAllocDefault avoids portable-registration multiplication across WDDM adapters.
+        if (host_alloc(&h, static_cast<size_t>(bytes), cudaHostAllocDefault) != cudaSuccess || h == nullptr) {
+            return fail("dense weight streamer: out of pinned host RAM for streamed tensor id " + std::to_string(id) +
+                        " (" + std::to_string(static_cast<unsigned long long>(bytes >> 20)) + " MiB)");
+        }
+        id_to_idx_.emplace(id, entries_.size());
+        host_bytes_ = sat_add(host_bytes_, bytes);
+        entries_.push_back(Entry{id, static_cast<uint8_t*>(h), bytes});
+    }
+    schedule();
+
+    return true;
+}
+
+void DenseWeightStreamer::release() {
+    if (device_ >= 0) {
+        const OnDevice on(device_);
+        profile_.reset();
+        if (dma_stream_ != nullptr) {
+            (void) cudaStreamSynchronize(dma_stream_);
+            (void) cudaStreamDestroy(dma_stream_);
+            dma_stream_ = nullptr;
+        }
+        const bool packed = ring_vram_bytes_ < cuda_malloc_bytes(slot_bytes_) * n_slots_;
+        for (int s = 0; s < kMaxSlots; ++s) {
+            Slot& sl = slots_[s];
+            if (sl.dev && (!packed || !s)) (void) cudaFree(sl.dev);
+            if (sl.ready != nullptr) (void) cudaEventDestroy(sl.ready);
+            if (sl.consumed != nullptr) (void) cudaEventDestroy(sl.consumed);
+            sl = Slot{};
+        }
+    }
+    readers_ = 0;
+    (void) reclaim();
+    scratch_ = nullptr;
+    scratch_limit_ = scratch_end_ = 0;
+    cached_bytes_ = 0;
+    pending_.clear();
+    selected_.clear();
+    for (Entry& e : entries_) {
+        if (e.host != nullptr) (void) cudaFreeHost(e.host);
+    }
+    entries_.clear();
+    id_to_idx_.clear();
+    device_ = -1;
+    n_slots_ = 0;
+    slot_bytes_ = 0;
+    ring_vram_bytes_ = 0;
+    host_bytes_ = 0;
+    next_prefetch_idx_ = 0;
+    evict_cursor_ = 0;
+}
+
+uint8_t* DenseWeightStreamer::host_ptr(uint32_t id) const noexcept {
+    const auto it = id_to_idx_.find(id);
+    return it == id_to_idx_.end() ? nullptr : entries_[it->second].host;
+}
+
+bool DenseWeightStreamer::contains(uint32_t id) const noexcept {
+    return id_to_idx_.find(id) != id_to_idx_.end();
+}
+
+int DenseWeightStreamer::find_slot(uint32_t id) const noexcept {
+    for (int s = 0; s < n_slots_; ++s) {
+        if (slots_[s].resident_id == id) return s;
+    }
+    return -1;
+}
+
+void DenseWeightStreamer::schedule() noexcept {
+    pending_.clear();
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        auto& e = entries_[i];
+        if (e.cached) continue;
+        e.order = pending_.size();
+        pending_.push_back(i);
+    }
+    next_prefetch_idx_ = pending_.size();  // a changed plan requires a new begin_pass
+    ++generation_;
+}
+
+void DenseWeightStreamer::prefetch_into(int slot, size_t entry_idx) {
+    Slot& sl = slots_[slot];
+    const Entry& e = entries_[entry_idx];
+    if (sl.unread) {
+        const auto wasted = entries_[id_to_idx_.at(sl.resident_id)].bytes;
+        stats_.wasted_prefetch_bytes += wasted;
+        if (profile_) profile_->data.wasted += wasted;
+    }
+    const auto start = profile_ ? window_trace::Clock::now() : window_trace::Clock::time_point{};
+    if (sl.has_consumed) {
+        auto* wait = profile_ ? profile_->start(DenseStage::consumed, dma_stream_) : nullptr;
+        (void) cudaStreamWaitEvent(dma_stream_, sl.consumed, 0);
+        if (profile_) profile_->stop(wait, dma_stream_);
+        sl.has_consumed = false;
+    }
+    auto* copy = profile_ ? profile_->start(DenseStage::h2d, dma_stream_) : nullptr;
+    (void) cudaMemcpyAsync(sl.dev, e.host, static_cast<size_t>(e.bytes), cudaMemcpyHostToDevice, dma_stream_);
+    if (profile_) {
+        profile_->stop(copy, dma_stream_);
+        profile_->transfer(e.bytes, false, start);
+    }
+    (void) cudaEventRecord(sl.ready, dma_stream_);
+    sl.resident_id = e.id;
+    sl.unread = true;
+    stats_.bytes_transferred += e.bytes;
+}
+
+// Wait on the previous reader only when changing compute streams. A non-final release
+// also needs a fence: the final reader may be running on a different stream.
+cudaError_t DenseWeightStreamer::consumed(Slot& sl, cudaStream_t st) {
+    if (sl.has_consumed && sl.last_consumer != st) {
+        const auto wait = cudaStreamWaitEvent(st, sl.consumed, 0);
+        if (wait != cudaSuccess) return wait;
+    }
+    const auto rc = cudaEventRecord(sl.consumed, st);
+    if (rc == cudaSuccess) {
+        sl.has_consumed = true;
+        sl.last_consumer = st;
+    }
+    return rc;
+}
+
+// Pack in use order, skipping holes. Only the start of each matrix is aligned, so an
+// unaligned last payload may end exactly at the boundary. All work is at a phase change.
+uint64_t DenseWeightStreamer::select(uint64_t bytes, bool charged) {
+    selected_.clear();
+    uint64_t end = 0;
+    for (const auto i : pending_) {
+        const uint64_t offset = align256(end);
+        if (offset > bytes) break;
+        if (entries_[i].bytes > bytes - offset) continue;
+        const uint64_t next = offset + entries_[i].bytes;
+        if (charged && cuda_malloc_bytes(next) > bytes) continue;
+        selected_.push_back(i);
+        end = next;
+    }
+    return end;
+}
+
+cudaError_t DenseWeightStreamer::promote(uint8_t* dst, size_t region, cudaStream_t st) {
+    uint64_t offset = 0;
+    for (const auto i : selected_) {
+        const auto& e = entries_[i];
+        const int s = find_slot(e.id);
+        if (s < 0) {
+            const auto start = profile_ ? window_trace::Clock::now() : window_trace::Clock::time_point{};
+            auto* copy = profile_ ? profile_->start(DenseStage::refill, st) : nullptr;
+            const auto rc = cudaMemcpyAsync(dst + offset, e.host, e.bytes, cudaMemcpyHostToDevice, st);
+            if (profile_) profile_->stop(copy, st);
+            if (rc != cudaSuccess) return rc;
+            if (profile_) profile_->transfer(e.bytes, true, start);
+            stats_.bytes_transferred += e.bytes;
+            stats_.refill_bytes += e.bytes;
+        } else {
+            Slot& sl = slots_[s];
+            auto rc = cudaStreamWaitEvent(st, sl.ready, 0);
+            if (rc == cudaSuccess) rc = cudaMemcpyAsync(dst + offset, sl.dev, e.bytes, cudaMemcpyDeviceToDevice, st);
+            if (rc == cudaSuccess) rc = consumed(sl, st);
+            if (rc != cudaSuccess) return rc;
+            sl.unread = false;
+            stats_.reused_device_bytes += e.bytes;
+        }
+        offset += align256(e.bytes);
+    }
+    // Publish only once every copy is ordered on the caller's stream. No partial pointers on failure.
+    offset = 0;
+    for (const auto i : selected_) {
+        Entry& e = entries_[i];
+        e.region = region;
+        e.cached = dst + offset;
+        offset += align256(e.bytes);
+        cached_bytes_ += e.bytes;
+    }
+    stats_.peak_cached = std::max(stats_.peak_cached, cached_bytes_);
+    schedule();
+    return cudaSuccess;
+}
+
+cudaError_t DenseWeightStreamer::reclaim_if_needed(uint64_t budget, uint64_t reserve) {
+    if (loans_.empty()) return cudaSuccess;
+    if (platform::gpu_memory_pages()) {
+        const auto free = gpu_placement_budget().spendable;
+        budget = std::min(budget, PhaseBudget{free, reserve}.keep(loan_charge_));
+    }
+    if (loan_charge_ <= budget) return cudaSuccess;
+    ++stats_.pressure_returns;
+    return trim(budget);
+}
+
+cudaError_t DenseWeightStreamer::borrow(uint64_t budget, uint64_t reserve, uint64_t headroom, cudaStream_t st) {
+    // Do not refill on every page fluctuation. Only open a fresh loan after full return
+    // and once the caller's growth margin fits again. Scratch has independent ownership.
+    if (!loans_.empty()) return reclaim_if_needed(budget, reserve);
+    if (pending_.size() <= (size_t) n_slots_ || budget <= headroom) return cudaSuccess;
+    if (readers_) return cudaErrorNotReady;
+    const auto free = gpu_placement_budget().spendable;
+    budget = PhaseBudget{std::min(budget, PhaseBudget{free, reserve}.available()), headroom}.available();
+    if (!budget) return cudaSuccess;
+    // Limit both the fragmentation charge and the number of synchronous frees on reclaim.
+    // Group complete projections into regions, never padding a slot-sized chunk per tensor.
+    const uint64_t part = region_bytes_ ? cuda_malloc_bytes(std::max(region_bytes_, budget / 8)) : budget;
+    while (loan_charge_ < budget && !pending_.empty()) {
+        const auto left = budget - loan_charge_;
+        const auto bytes = select(left <= part + part / 2 ? left : part, true);
+        if (!bytes) break;
+        uint8_t* base = nullptr;
+        const auto rc = cudaMalloc(&base, (size_t) bytes);
+        if (rc == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();   // optional: earlier regions and the ring are still valid
+            break;
+        }
+        if (rc != cudaSuccess) return rc;
+        const auto prior = cached_bytes_;
+        const auto copy = promote(base, 2 + loans_.size(), st);
+        if (copy != cudaSuccess) {
+            (void) cudaFree(base);
+            return copy;
+        }
+        loans_.push_back({base, cuda_malloc_bytes(bytes), cached_bytes_ - prior});
+        loan_charge_ += loans_.back().charge;
+        loan_payload_ += loans_.back().payload;
+        stats_.peak_loan = std::max(stats_.peak_loan, loan_charge_);
+    }
+    return cudaSuccess;
+}
+
+cudaError_t DenseWeightStreamer::trim(uint64_t budget) {
+    if (loan_charge_ <= budget) return cudaSuccess;
+    if (readers_) return cudaErrorNotReady;
+    const auto start = profile_ ? window_trace::Clock::now() : window_trace::Clock::time_point{};
+    const OnDevice on(device_);
+    cudaError_t rc = cudaSuccess;
+    while (loan_charge_ > budget) {
+        const auto& part = loans_.back();
+        rc = cudaFree(part.base);   // joins queued uses of this allocation on every stream
+        if (rc != cudaSuccess) break;
+        loan_charge_ -= part.charge;
+        cached_bytes_ -= part.payload;
+        loan_payload_ -= part.payload;
+        loans_.pop_back();
+    }
+    for (auto& e : entries_)
+        if (e.region >= 2 + loans_.size()) e.region = 0, e.cached = nullptr;
+    schedule();
+    ++stats_.loan_returns;
+    if (profile_) profile_->data.reclaim_us += window_trace::us(start, window_trace::Clock::now());
+    return rc;
+}
+
+cudaError_t DenseWeightStreamer::reclaim() { return trim(0); }
+
+cudaError_t DenseWeightStreamer::drop_cache() noexcept {
+    if (!scratch_) return cudaSuccess;
+    if (readers_) return cudaErrorNotReady;
+    for (auto& e : entries_)
+        if (e.region == 1) e.cached = nullptr, e.region = 0;
+    scratch_ = nullptr;
+    scratch_limit_ = scratch_end_ = 0;
+    cached_bytes_ = loan_payload_;
+    schedule();
+    return cudaSuccess;
+}
+
+cudaError_t DenseWeightStreamer::cache_region(void* scratch, uint64_t bytes, cudaStream_t st) {
+    if (!scratch || !bytes) return drop_cache();
+    if (scratch == scratch_ && bytes == scratch_limit_) return cudaSuccess;
+    if (readers_) return cudaErrorNotReady;
+    if (scratch != scratch_) {
+        const auto rc = drop_cache();
+        if (rc != cudaSuccess) return rc;
+    }
+    if (scratch_end_ > bytes) {
+        scratch_limit_ = 0;
+        // Keep complete matrices whose addresses survive. Never re-copy a retained prefix.
+        scratch_end_ = 0;
+        for (auto& e : entries_) {
+            if (e.region != 1) continue;
+            const uint64_t end = (uint64_t) (e.cached - scratch_) + e.bytes;
+            if (end <= bytes) scratch_end_ = std::max(scratch_end_, end);
+            else {
+                cached_bytes_ -= e.bytes;
+                e.region = 0;
+                e.cached = nullptr;
+            }
+        }
+        schedule();
+    }
+    const uint64_t offset = align256(scratch_end_);
+    if (offset < bytes && !pending_.empty() && entries_.size() > (size_t) n_slots_) {
+        if (const auto used = select(bytes - offset, false)) {
+            const auto rc = promote(static_cast<uint8_t*>(scratch) + offset, 1, st);
+            if (rc != cudaSuccess) return rc;
+            scratch_ = static_cast<uint8_t*>(scratch);
+            scratch_end_ = offset + used;
+        }
+    }
+    scratch_limit_ = bytes;
+    return cudaSuccess;
+}
+
+void DenseWeightStreamer::begin_pass(uint32_t start_id) {
+    if (!active()) return;
+    ++stats_.passes;
+    prefetch_pass(start_id);
+}
+
+void DenseWeightStreamer::prefetch_pass(uint32_t start_id) {
+    if (!active()) return;
+
+    const auto it = std::lower_bound(pending_.begin(), pending_.end(), start_id,
+                                     [&](size_t i, uint32_t sid) { return entries_[i].id < sid; });
+    const size_t idx0 = (size_t) (it - pending_.begin());
+    const size_t want = std::min((size_t) n_slots_, pending_.size() - idx0);
+    next_prefetch_idx_ = idx0 + want;
+
+    const auto in_targets = [&](uint32_t rid) noexcept {
+        for (size_t k = 0; k < want; ++k) {
+            if (entries_[pending_[idx0 + k]].id == rid) return true;
+        }
+        return false;
+    };
+
+    for (size_t k = 0; k < want; ++k) {
+        const size_t ti = pending_[idx0 + k];
+        if (find_slot(entries_[ti].id) >= 0) continue;
+        int chosen = -1;
+        for (int off = 0; off < n_slots_; ++off) {
+            const int s = (evict_cursor_ + off) % n_slots_;
+            if (slots_[s].active_uses == 0 && !in_targets(slots_[s].resident_id)) {
+                chosen = s;
+                break;
+            }
+        }
+        if (chosen < 0) break;
+        evict_cursor_ = (chosen + 1) % n_slots_;
+        prefetch_into(chosen, ti);
+    }
+}
+
+const uint8_t* DenseWeightStreamer::acquire(uint32_t id, const uint8_t* fallback_dev, cudaStream_t compute_stream) {
+    if (id == kNoStreamId || !active()) return fallback_dev;
+    const auto it = id_to_idx_.find(id);
+    if (it == id_to_idx_.end()) return fallback_dev;
+    const size_t entry_idx = it->second;
+
+    ++stats_.acquires;
+    auto& entry = entries_[entry_idx];
+    if (entry.cached) {
+        ++readers_;
+        ++entry.readers;
+        ++stats_.prefetch_hits;
+        stats_.bytes_from_cache += entry.bytes;
+        if (profile_) profile_->data.cached += entry.bytes;
+        return entry.cached;
+    }
+    int s = find_slot(id);
+    if (s >= 0) {
+        ++stats_.prefetch_hits;
+    } else {
+        ++stats_.on_demand_copies;
+        for (int off = 0; off < n_slots_; ++off) {
+            const int cand = (evict_cursor_ + off) % n_slots_;
+            if (slots_[cand].active_uses == 0) {
+                s = cand;
+                break;
+            }
+        }
+        if (s < 0) {
+            basalt::log::error("basalt core", "dense weight streamer: all %d staging slots busy acquiring tensor %u",
+                               n_slots_, id);
+            return nullptr;
+        }
+        evict_cursor_ = (s + 1) % n_slots_;
+        prefetch_into(s, entry_idx);
+        next_prefetch_idx_ = std::max(next_prefetch_idx_, entry.order + 1);
+    }
+
+    const auto previous = profile_ && profile_->current ? profile_->current->stage : DenseStage::idle;
+    profile_stage(DenseStage::ready, compute_stream);
+    (void) cudaStreamWaitEvent(compute_stream, slots_[s].ready, 0);
+    profile_stage(previous, compute_stream);
+    slots_[s].unread = false;
+    ++readers_;
+    ++slots_[s].active_uses;
+    return slots_[s].dev;
+}
+
+void DenseWeightStreamer::release_tensor(uint32_t id, cudaStream_t compute_stream) {
+    if (id == kNoStreamId || !active()) return;
+    const int s = find_slot(id);
+    if (s < 0 || slots_[s].active_uses <= 0) {
+        const auto it = id_to_idx_.find(id);
+        if (it != id_to_idx_.end() && entries_[it->second].readers > 0) {
+            --entries_[it->second].readers;
+            --readers_;
+        }
+        return;
+    }
+    --readers_;
+    --slots_[s].active_uses;
+    if (consumed(slots_[s], compute_stream) != cudaSuccess || slots_[s].active_uses) return;
+    while (next_prefetch_idx_ < pending_.size() && find_slot(entries_[pending_[next_prefetch_idx_]].id) >= 0)
+        ++next_prefetch_idx_;
+    if (next_prefetch_idx_ < pending_.size()) prefetch_into(s, pending_[next_prefetch_idx_++]);
+}
+
+bool DenseWeightStreamer::sync() {
+    if (device_ < 0 || dma_stream_ == nullptr) return true;
+    const OnDevice on(device_);
+    return cudaStreamSynchronize(dma_stream_) == cudaSuccess;
+}
+
+}  // namespace basalt::core

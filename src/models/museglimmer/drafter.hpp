@@ -19,6 +19,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/spec/dflash2_block.hpp"
+#include "basalt/spec/draft_policy.hpp"
 #include "models/museglimmer/model.hpp"
 
 #include <cuda_runtime.h>
@@ -31,7 +32,8 @@
 namespace basalt::models::museglimmer {
 
 struct DraftLayer {
-    Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
+    Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released (or native GGUF)
+    StqMat stq_gate, stq_up, stq_down;                   ///< Optional STQ_PAIR1 FFN compression for compact VRAM footprint
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
@@ -44,6 +46,7 @@ struct DraftWeights {
     const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
     const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
     std::vector<DraftLayer> layers;
+    bool has_stq = false;
     uint64_t bytes = 0;
 };
 
@@ -71,13 +74,12 @@ struct DraftScratch {
     int64_t att_cells = 0;
 };
 
-/// A session's drafter: its rings, what they hold, and its last block's drafts.
-constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::DraftTree)
 /// The tree's edge scores are the selector's terms over this temperature: its stated chances run high (an edge stated 0.6
 /// is kept about a third of the time), so the softer scores spend the tree's nodes on alternatives near the root more and
 /// on long paths less, which keeps more tokens a window. Only which drafts are verified changes.
 constexpr float kTreeTemp = 1.0f / 0.6f;
 
+/// A session's drafter: its rings, what they hold, and its last block's drafts.
 struct DraftState {
     std::vector<uint16_t*> dk, dv;   ///< [layer] fp16 [cells][n_kv][hd], position p in cell p % cells
     int64_t cells = 0;
@@ -97,8 +99,8 @@ struct DraftState {
     kernels::DraftTree* tree = nullptr;
     kernels::DraftTree* tree_h = nullptr;
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
-    bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
-    int tree_offered = 0;            ///< the nodes after the root that draft_end offered
+    bool tree_ready = false;         ///< solo tree available until the next window consumes it
+    spec::DraftProposal proposal;     ///< host topology bound to this session, launch and anchor
 };
 
 
@@ -127,6 +129,7 @@ struct DraftOps {
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
     void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
+    StqDecodeScratch* stq = nullptr;   // optional STQ decode scratch when drafter FFN is STQ_PAIR1
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
@@ -157,6 +160,10 @@ struct DraftOps {
             c.K = g.n_embd;
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
         } else {
+            if (k == spec::dflash2::Kind::Down && L.stq_down.blob != nullptr && stq != nullptr) {
+                stq_dense_gemm(dense_of(L.stq_down), a, true, y, L.stq_down.rows, R, *stq, s);
+                return;
+            }
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
             if (m.native()) return native_product(m, a, y, R, ws, s);
             c.fmt = kernels::wgemm::Format::Nvfp4;
@@ -183,6 +190,10 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float* h, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.stq_gate.blob != nullptr && L.stq_up.blob != nullptr && stq != nullptr) {
+            stq_dense_swiglu(dense_of(L.stq_gate), dense_of(L.stq_up), a, true, static_cast<uint16_t*>(hbuf), h, R, *stq, s);
+            return;
+        }
         if (L.gate.native()) return native_swiglu(L.gate, L.up, a, hbuf, h, R, ws, s);
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
@@ -219,8 +230,10 @@ inline void upload_positions(int32_t* h, int32_t* d, int n, int64_t pos, cudaStr
 // What the rings hold once rows pos .. pos + n - 1 are committed: a jump past the last row, a rewind below the first or
 // a new conversation leave only these.
 inline void note_commit(DraftState& ds, int64_t pos, int n) {
+    ds.tree_ready = false;
     if (pos == 0 || pos > ds.end || pos < ds.from) ds.from = pos;
     ds.end = pos + n;
+    ds.from = std::max(ds.from, ds.end - ds.cells);
 }
 
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).

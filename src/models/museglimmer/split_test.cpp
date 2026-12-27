@@ -136,8 +136,7 @@ int main() {
               "the existing projection buffers cover 106496 INT8 cells");
         check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + (152ull << 20),
               "only the excess of both FP16 planes is reserved at 256K");
-        check(shared_bytes(ps.geo, 0, KvType::I8, 1, false, ps.has_stq) <
-                  shared_bytes(ps.geo, 262144, KvType::I8, 1, false, ps.has_stq),
+        check(shared_bytes(ps, 0, KvType::I8, 1, false) < shared_bytes(ps, 262144, KvType::I8, 1, false),
               "split workspace excludes the single-device prompt planes at 256K");
         check(stq_decode_scratch_bytes(64, 19968, 19968) > stq_decode_scratch_bytes(16, 19968, 19968),
               "stq_decode_scratch_bytes scales with batch window rows");

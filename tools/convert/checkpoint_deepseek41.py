@@ -37,6 +37,7 @@ for _p in (str(HERE.parent), str(HERE)):
         sys.path.insert(0, _p)
 import ggufq  # noqa: E402
 import model_sections as S  # noqa: E402
+import fp8_fp4_codecs as codecs  # noqa: E402
 from checkpoint import _expert_job, bounded_imap  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile  # noqa: E402
 
@@ -102,24 +103,6 @@ def fp8_values(codes: np.ndarray, scales: np.ndarray, skip: int = 0) -> np.ndarr
     return v * np.repeat(np.repeat(s, 32, 0)[skip:skip + n], 32, 1)[:, :c]
 
 
-def mxfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
-    """The checkpoint's MXFP4 rows (codes [rows, 128]: value 2i in the low nibble of byte i, 2i + 1 in the high one;
-    E8M0 scales [rows, 8]) as ggml MXFP4 rows: per 32 values the scale byte, then 16 bytes whose low nibble is value j
-    and high nibble value j + 16."""
-    rows = codes.shape[0]
-    nb = ENGRAM_ROW // 32
-    c64 = np.ascontiguousarray(codes, dtype=np.uint8).view(np.uint64).reshape(rows, nb, 2)
-    lo, hi = c64[..., 0], c64[..., 1]
-    ev = (lo & np.uint64(0x0F0F0F0F0F0F0F0F)) | ((hi & np.uint64(0x0F0F0F0F0F0F0F0F)) << np.uint64(4))
-    od = ((lo >> np.uint64(4)) & np.uint64(0x0F0F0F0F0F0F0F0F)) | (hi & np.uint64(0xF0F0F0F0F0F0F0F0))
-    out = np.empty((rows, nb, 17), np.uint8)
-    out[..., 0] = scales
-    q = out[..., 1:].reshape(rows, nb, 8, 2)
-    q[..., 0] = ev.view(np.uint8).reshape(rows, nb, 8)
-    q[..., 1] = od.view(np.uint8).reshape(rows, nb, 8)
-    return out.reshape(-1)
-
-
 MXFP4_VALUES = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6], np.float32)
 MXFP4_CODES = MXFP4_VALUES * np.float32(2)     # the engine's kvalues_fp4: e2m1 doubled, against the halved scale
 
@@ -165,7 +148,7 @@ def _engram_job(args):
     scales = np.fromfile(s_path, np.uint8, n * 8, offset=s_off + r0 * 8).reshape(n, 8)
     if (scales == 255).any():
         return f"{pathlib.Path(s_path).name}: an Engram scale is NaN"
-    return mxfp4_rows(codes, scales).tobytes()
+    return codecs.mxfp4_rows(codes, scales).tobytes()
 
 
 def _dense_job(args):

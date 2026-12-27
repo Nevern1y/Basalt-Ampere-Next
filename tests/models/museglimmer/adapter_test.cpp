@@ -3,6 +3,7 @@
 // BASALT_MUSEGLIMMER_PACK), the pack's metadata and geometry. Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
+#include "models/museglimmer/model.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
@@ -65,6 +66,47 @@ int main(int argc, char** argv) {
         o.kv = "int8", o.spec = 99;
         check(a->finish_flags(o).has_value(), "--spec past the widest window is refused");
     }
+    {
+        mg::Pack p;
+        p.geo.draft.block = mg::kRows;
+        check(mg::verify_rows(p, 1, mg::kRows, false, false) == mg::kLookupRows,
+              "resident NVFP4 pack keeps lookup verify_rows width");
+        check(mg::verify_rows(p, 1, mg::kRows, false, true) == mg::kRows,
+              "offloaded NVFP4 pack clamps verify_rows to kRows");
+        p.has_stq = true;
+        check(mg::verify_rows(p, 1, 32, false, true) == 32 && mg::verify_rows(p, 2, 17, false, true) == 17,
+              "a wider PAIR1 verification has independent space for every target node");
+        check(mg::verify_rows(p, 1, 32, true) == mg::kRows,
+              "a split does not advertise a wider tree than it can back");
+        mg::Mat sm;
+        check(!sm.present(), "empty Mat is not present");
+        sm.stream_id = 0;
+        check(sm.present(), "streamed Mat with null device ptr is present");
+        mg::StqMat attention;
+        attention.stream_id = 1;
+        check(attention.present(), "a streamed PAIR1 projection is not an NVFP4 matrix while its DMA slot is unbound");
+    }
+    {
+        mg::Geometry g;
+        g.n_vocab = 4096;
+        g.n_layers = 2;
+        g.swa = {true, false};
+        g.window = 2048;
+        g.n_kv = 2;
+        g.hd = 128;
+        constexpr uint64_t page = 65536;
+        const auto bytes = [&](int positions, mg::KvType type, int first = 0) {
+            return mg::pool_bytes(g, type, positions, false, mg::kRows, page, first, g.n_layers);
+        };
+        // A 16-row logit buffer spans four pages plus a tail. Each K/V range maps its own pages.
+        check(bytes(1, mg::KvType::I8) == 7 * page, "first token maps only the first SWA and global pages beside logits");
+        check(bytes(120, mg::KvType::I8) == 7 * page && bytes(121, mg::KvType::I8) == 9 * page,
+              "the two 544-byte INT8 strides cross a page independently");
+        check(bytes(32768, mg::KvType::N4, 1) == 144 * page, "later card: only global NVFP4, no logits or window");
+        check(bytes(32768, mg::KvType::N4) == (5 + 144 + 65) * page, "NVFP4 keeps the window in FP16 and caps it at the ring");
+        check(bytes(8192, mg::KvType::I8) - bytes(4096 + 32, mg::KvType::I8) == 33 * page,
+              "only global cells grow after the sliding ring fills");
+    }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
     if (!pack.empty()) {
@@ -84,6 +126,11 @@ int main(int argc, char** argv) {
             o.model = pack;
             check(!a->finish_flags(o).has_value() && o.spec == block && a->planned_spec(o) == block,
                   "a pack with the drafter runs windows of its block (16) by default, one without plain decode");
+            o.spec_given = true;
+            o.spec = mg::kTreeNodes;
+            check(!a->finish_flags(o).has_value() && o.spec == (block ? mg::kTreeNodes : 0), "maximum target width with a drafter");
+            o.spec = mg::kTreeNodes + 1;
+            check(a->finish_flags(o).has_value(), "refuse an extra node before filling the tree arrays");
         }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");

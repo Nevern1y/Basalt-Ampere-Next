@@ -614,8 +614,20 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
         return;
     }
-    __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
-    run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
+    stq_prompt_prepare_down(gate, up, down, x, norm_w, eps, M, sc, st);
+    stq_prompt_down(down, y, ld_y, M, sc, st);
+}
+
+void stq_prompt_prepare_down(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
+                             const float* norm_w, float eps, int M, const StqPromptScratch& sc, void* stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh,
+                           reinterpret_cast<__half*>(sc.hi_down), sc.inv_down, sc, st);
+}
+
+void stq_prompt_down(const StqDenseMat& down, float* y, int64_t ld_y, int M, const StqPromptScratch& sc, void* stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    auto* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);

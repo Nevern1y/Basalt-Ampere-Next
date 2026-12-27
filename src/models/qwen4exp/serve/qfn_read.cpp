@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 #include "slot_read.hpp"
@@ -167,16 +168,14 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
         // stages the read is exclusive and lends as idle.
         // With measurable slack a standalone read need not evict and refill its decode cache.
         // Keep the same chunk grid and require room above the live desktop and graph reserve.
-        static const bool own_prefill = basalt::core::exp_flag("own_prefill") != 0;
-        const bool solo_room = own_prefill && !rt_.o.reproducible && rt_.o.prefill_auto && !rt_.multi_gpu &&
-                               !rt_.read_others_ && !rt_.peer.valid() && p.lent.empty() && rt_.o.batch <= 1;
+        const bool solo_room = rt_.own_prefill_ && rt_.o.prefill_auto && !rt_.read_others_ && p.lent.empty();
         if (!keep_loan && (beside_ || solo_room) && rt_.pf_parts.size() == 1) {
             const basalt::core::OnDevice on_own(p.dev);
             // the exact bytes of this chunk's layout at the ring depth set above (`part_slots` rounds them to slots)
             const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
             size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
             bool mem_read = false;
-            const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.live_reserve_ < 0 ? rt_.o.vram_reserve_mib : rt_.live_reserve_) << 20;
+            const uint64_t reserve = rt_.reserve_bytes();
             // the headroom the slots' cells and any other allocation need while the read runs
             const uint64_t own_floor = reserve + (beside_ ? rt_.kOwnHeadroom : std::max<uint64_t>(kGraphHeadroom, 256ull << 20));
             // a bigger region than the part holds: the held one goes back first, so its bytes count as free below
@@ -186,8 +185,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                 void* ptr = nullptr;
                 mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
                 if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
-                const bool room = mem_read && own_buffers_fit(free_b, own_floor, need) &&
-                                  own_buffers_fit(rt_.device_room(free_b), own_floor, need);
+                const bool room = mem_read && own_buffers_fit(rt_.device_room(free_b), own_floor, core::cuda_malloc_bytes(need));
                 bool kept = false;
                 if (room) {
                     kept = cudaMalloc(&ptr, (size_t) need) == cudaSuccess;

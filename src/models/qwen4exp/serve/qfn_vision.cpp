@@ -11,6 +11,7 @@
 // or continued finds its positions again.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "qfn_session.hpp"
@@ -180,10 +181,10 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     // Path A: allocate a temporary arena from free GPU 0 VRAM without borrowing expert-cache slots.
     const size_t arena = vis_enc.arena_bytes(tokens);
-    const uint64_t reserve = std::max<uint64_t>((uint64_t) o.vram_reserve_mib << 20, 256ull << 20);
+    const uint64_t reserve = std::max<uint64_t>(reserve_bytes(), 256ull << 20);
     size_t free_b = 0, total_b = 0;
     if (arena > 0 && basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess &&
-        free_b >= arena + reserve) {
+        !core::PhaseBudget{free_b, reserve}.shortfall(core::cuda_malloc_bytes(arena))) {
         void* tmp = nullptr;
         if (cudaMalloc(&tmp, arena) == cudaSuccess) {
             std::string eerr;

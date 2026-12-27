@@ -28,13 +28,13 @@ Result QfnSession::prepare() {
     if (b_ != 0 || e_.multi_gpu || basalt::core::exp_flag("safe_start") != 1) return {};
     const size_t floor = (size_t) e_.o.vram_reserve_mib << 20;
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess)
+    if (basalt::core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess)
         return {Status::Error, "safe start: cannot measure VRAM after loading"};
     while (free_b < floor && e_.o.vram_elastic) {
         const int64_t mapped = e_.xcache.mapped_bytes();
         int64_t slots = 0;
         if (auto r = set_vram_reserve(-1, slots); !r.ok()) return r;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess)
+        if (basalt::core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess)
             return {Status::Error, "safe start: cannot measure VRAM after shrinking"};
         // Driver accounting and the RAM homes themselves affect the observed gain.
         // Stop at the minimum loan; never retry an unchanged mapping.

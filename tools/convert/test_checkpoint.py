@@ -459,6 +459,16 @@ class CompleteSetTest(unittest.TestCase):
 
 
 class TruncationTest(unittest.TestCase):
+    def test_duplicate_or_noninteger_tensor_offsets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "x.safetensors"
+            for header in (b'{"a":{"data_offsets":[0,1]},"\\u0061":{"data_offsets":[1,2]}}',
+                           b'{"a":{"data_offsets":[false,1]}}', b'{"a":{"data_offsets":[0,1.0]}}',
+                           b'{"a":{"data_offsets":[0]}}', b'{"a":null}', b'[]', b'{'):
+                with self.subTest(header=header), self.assertRaises(S.ConvertError):
+                    p.write_bytes(len(header).to_bytes(8, "little") + header + b"xx")
+                    S.read_safetensors_header(p)
+
     def test_short_file_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "x.safetensors"

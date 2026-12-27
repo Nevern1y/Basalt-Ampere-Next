@@ -14,8 +14,16 @@ include(cmake/target_arch.cmake)
 # Public release identifier; keep project() at the inherited Basalt version.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/version-rtx30.txt")
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/version-rtx30.txt" BASALT_REPORTED_VERSION LIMIT_COUNT 1)
-# A version bump must not rebuild every CUDA kernel.
-add_compile_definitions($<$<COMPILE_LANGUAGE:CXX>:BASALT_VERSION="${BASALT_REPORTED_VERSION}">)
+# Keep the release stamp off unrelated compile commands, including CUDA kernels and unit tests.
+set_property(SOURCE
+  src/models/builtin.cpp
+  src/models/qwen4exp/load/token_path.cpp
+  src/program/bench_main.cpp
+  src/program/cli/gpu.cpp
+  src/program/cli/startup.cpp
+  src/program/serve/protocol.cpp
+  src/program/serve/session_engine.cpp
+  APPEND PROPERTY COMPILE_DEFINITIONS BASALT_VERSION="${BASALT_REPORTED_VERSION}")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -752,7 +760,7 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/kv_arena.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp src/core/head_draws.cpp)
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp src/core/head_draws.cpp src/core/dense_weight_streamer.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -939,6 +947,13 @@ if(BUILD_TESTING)
   target_link_libraries(region_copy_test PRIVATE core)
   basalt_gpu_test(NAME region_copy_test COMMAND region_copy_test)
   set_tests_properties(region_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_executable(dense_weight_plan_test tests/core/dense_weight_plan_test.cpp)
+  target_link_libraries(dense_weight_plan_test PRIVATE core)
+  basalt_cpu_test(NAME dense_weight_plan_test COMMAND dense_weight_plan_test)
+  add_executable(dense_weight_streamer_test tests/core/dense_weight_streamer_test.cu)
+  target_link_libraries(dense_weight_streamer_test PRIVATE core)
+  basalt_gpu_test(NAME dense_weight_streamer_test COMMAND dense_weight_streamer_test)
+  set_tests_properties(dense_weight_streamer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(conversation_validation_test tests/core/conversation_validation_test.cpp)
   target_link_libraries(conversation_validation_test PRIVATE model_qwen4exp_engine)
@@ -1355,6 +1370,12 @@ basalt_embed_manifest(community_row_test)
 basalt_cpu_test(NAME community_row_test COMMAND community_row_test)
 set_tests_properties(community_row_test PROPERTIES TIMEOUT 60)
 if(Python3_Interpreter_FOUND)
+  if(BASALT_MODEL_MUSEGLIMMER)
+    basalt_gpu_test(NAME museglimmer_slot_draft
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/museglimmer_slot_draft_test.py
+                            $<TARGET_FILE:basalt>)
+    set_tests_properties(museglimmer_slot_draft PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+  endif()
   if(BASALT_MODEL_QWEN4EXP)
   basalt_gpu_test(NAME generate_prompt_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/generate_prompt_test.py

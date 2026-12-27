@@ -40,9 +40,14 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
                       bool tree) {
     const int64_t keys = stage(tokens, rows, pos0, positions);
     if (tree)
-        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) rows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+    if (m_.streamer().active()) {
+        if (head > 0 && !sh_->prompt.lend_to_decode(stream_, err)) return false;
+        body(rows, head, keys, logits_, tree);
+        return check(err);
+    }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
@@ -138,30 +143,56 @@ void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStre
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
-void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
+void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree, const PromptPath::Prefix* prefix) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
+    if (m_.streamer().active()) m_.streamer().begin_pass();
     bk::PdlScope pdl(true, true);
     embed_tokens(m_, tok, rows, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-    layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
-    if (head <= 0) return;
+    layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree, prefix);
+    if (head > 0) project_head(rows, head, logits);
+    else m_.streamer().profile_stage(core::DenseStage::idle, stream_);
+}
+
+void Session::project_head(int rows, int head, float* logits) {
+    Shared& x = *x_;
+    const int E = g_.n_embd;
+    m_.streamer().profile_stage(core::DenseStage::head, stream_);
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    if (hm.type == 45) m_.streamer().profile_resident((uint64_t) hm.rows * hm.K / 64 * 36);
+    m_.streamer().profile_stage(core::DenseStage::idle, stream_);
 }
 
 // the keys a decode row's attention finds in L2 (attn_prep's warm_keys): every window layer's, the latest of a global
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
+void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree,
+                     const PromptPath::Prefix* prefix) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
+    core::DenseWeightStreamer* sm = m_.streamer().active() ? &m_.streamer() : nullptr;
+    const auto bind_m = [&](const Mat& src, core::ScopedStreamWeight& guard) {
+        guard = core::ScopedStreamWeight(sm, src.stream_id, src.w, st);
+        Mat out = src;
+        out.w = guard.get();
+        return out;
+    };
+    const auto bind_s = [&](const StqMat& src, core::ScopedStreamWeight& guard) {
+        if (sm && src.blob) sm->profile_resident(src.bytes);
+        guard = core::ScopedStreamWeight(sm, src.stream_id, src.blob, st);
+        StqMat out = src;
+        out.blob = guard.get();
+        return out;
+    };
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
+        if (sm) sm->profile_stage(core::DenseStage::projection, st);
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         Prep p;
@@ -171,14 +202,34 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             gate = x.qg + qd * rows;
             float* k = gate + qd * rows;
             float* v = k + kd * rows;
-            native_product(w.q, x.act, x.qg, rows, x.ws, st);
-            native_product(w.attn_gate, x.act, gate, rows, x.ws, st);
-            native_product(w.k, x.act, k, rows, x.ws, st);
-            native_product(w.v, x.act, v, rows, x.ws, st);
+            {
+                core::ScopedStreamWeight gq;
+                native_product(bind_m(w.q, gq), x.act, x.qg, rows, x.ws, st);
+            }
+            {
+                core::ScopedStreamWeight gg;
+                native_product(bind_m(w.attn_gate, gg), x.act, gate, rows, x.ws, st);
+            }
+            {
+                core::ScopedStreamWeight gk;
+                native_product(bind_m(w.k, gk), x.act, k, rows, x.ws, st);
+            }
+            {
+                core::ScopedStreamWeight gv;
+                native_product(bind_m(w.v, gv), x.act, v, rows, x.ws, st);
+            }
             p.k = k, p.v = v, p.ldq = qd, p.ldk = p.ldv = kd;
         } else {
-            if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
-            else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+            if (w.stq_qgkv.present()) {
+                core::ScopedStreamWeight gqg;
+                const auto q = dense_of(bind_s(w.stq_qgkv, gqg));
+                stq_dense_gemm(q, x.act, true, x.qg, QG, rows, x.stq, st);
+                // Finish the prefix's causal read before writing the tail's cell, including at SWA wrap.
+                if (prefix) sh_->prompt.prefix_query(q, l, *prefix, caches_[(size_t) l], st);
+            } else {
+                core::ScopedStreamWeight gqg;
+                product(x, bind_m(w.qgkv, gqg), x.qg, QG, rows, x.act, st);
+            }
             p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         }
         p.pos = pos;
@@ -189,6 +240,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.kv = kv_segs(l);
         p.tree = tree ? x.tree : nullptr;
         p.warm_keys = kWarmKeys;
+        if (sm) sm->profile_stage(core::DenseStage::attention, st);
         attn_prep(p, rows, st);
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = gate, a.ld_gate = p.ldq, a.sh = s, a.kv_type = m_.layer_kv_type(l);
@@ -197,44 +249,79 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
-        if (w.stq_o.blob) {
-            a.stq_suh = w.stq_o.suh();
+        if (w.stq_o.present()) {
+            // Acquire stq_o before reading .suh() so streamed blobs are never dereferenced while null.
+            core::ScopedStreamWeight go;
+            const StqMat stq_o = bind_s(w.stq_o, go);
+            a.stq_suh = stq_o.suh();
             a.stq_hi = x.stq.act_hi;
             a.stq_inv = x.stq.act_inv;
             a.stq_r0 = 0;
             a.stq_T = rows;
+            attn_rows(a, qd, rows, st);
+            if (sm) sm->profile_stage(core::DenseStage::projection, st);
+            if (prefix) sh_->prompt.prefix_output(dense_of(stq_o), l, prefix->rows, st);
+            stq_dense_gemm_prepped(dense_of(stq_o), x.tmp, E, rows, x.stq, st);
+        } else {
+            attn_rows(a, qd, rows, st);
+            core::ScopedStreamWeight go;
+            product(x, bind_m(w.o, go), x.tmp, E, rows, x.act, st);
         }
-        attn_rows(a, qd, rows, st);
-        if (a.stq_suh) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
-        else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.attn_scr, false, x.tmp, E, rows, x.stq, st);
-        else product(x, w.o, x.tmp, E, rows, x.act, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
+        if (sm) sm->profile_stage(core::DenseStage::gate_up, st);
         if (m_.pack().mx8) {
-            mx8_mlp(x, w, rows, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
-            stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
-                          x.stq, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob) {
-            stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
-                             nullptr, rows, x.stq, st);
-            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            core::ScopedStreamWeight ggu, gd;
+            LayerWeights lw = w;
+            lw.gate_up = bind_m(w.gate_up, ggu);
+            lw.down = bind_m(w.down, gd);
+            mx8_mlp(x, lw, rows, st);
+        } else if (w.stq_gate.present()) {   // the loader requires all three STQ projections together
+            if (!sm) {
+                stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows, x.stq, st);
+            } else {
+                core::ScopedStreamWeight gd;
+                StqDenseMat down;
+                {
+                    core::ScopedStreamWeight gg, gu;
+                    const auto gate_mat = dense_of(bind_s(w.stq_gate, gg));
+                    const auto up_mat = dense_of(bind_s(w.stq_up, gu));
+                    stq_dense_gate_up(gate_mat, up_mat, x.act, true, rows, x.stq, st);
+                    // Down's first consumer is the fused SwiGLU, not the gate/up products. The two slots
+                    // are free for next-layer DMA as soon as SwiGLU has read their output scales.
+                    down = dense_of(bind_s(w.stq_down, gd));
+                    stq_dense_prepare_down(gate_mat, up_mat, down, rows, x.stq, st);
+                    if (prefix) sh_->prompt.streamed_mlp(gate_mat, up_mat, down, l, prefix->rows, st, gg, gu);
+                }
+                sm->profile_stage(core::DenseStage::down, st);
+                stq_dense_gemm_prepped(down, x.mlp, E, rows, x.stq, st);
+                if (prefix) sh_->prompt.finish_layer(l, prefix->rows, st);
+            }
         } else if (g_.native) {
-            native_swiglu(w.gate, w.up, x.act, x.act_h, nullptr, rows, x.ws, st);
-            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            {
+                core::ScopedStreamWeight gg, gu;
+                native_swiglu(bind_m(w.gate, gg), bind_m(w.up, gu), x.act, x.act_h, nullptr, rows, x.ws, st);
+            }
+            core::ScopedStreamWeight gd;
+            product(x, bind_m(w.down, gd), x.mlp, E, rows, x.act_h, st);
         } else {
-            wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
-            c.K = E;
-            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
-            c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
-            c.n = 2;
-            c.epi = wg::Epilogue::SwiGLU;
-            c.act_out = x.act_h;
-            wg::gemm(c, x.act, rows, x.ws, st);
-            if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
-            else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            {
+                core::ScopedStreamWeight gg, gu;
+                const Mat mg = bind_m(w.gate, gg);
+                const Mat mu = bind_m(w.up, gu);
+                wg::Call c;
+                c.fmt = wg::Format::Nvfp4;
+                c.K = E;
+                c.m[0] = {mg.w, mg.rows, mg.scale, nullptr, g_.n_ff};
+                c.m[1] = {mu.w, mu.rows, mu.scale, nullptr, g_.n_ff};
+                c.n = 2;
+                c.epi = wg::Epilogue::SwiGLU;
+                c.act_out = x.act_h;
+                wg::gemm(c, x.act, rows, x.ws, st);
+            }
+            core::ScopedStreamWeight gd;
+            product(x, bind_m(w.down, gd), x.mlp, E, rows, x.act_h, st);
         }
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
@@ -264,24 +351,27 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     if (history_len_ > 0) {
         const size_t n = (size_t) m_.verify_rows() * history_len_;
         if (d_hist_len_ < n) {
-            bool ok = true;
-            d_hist_ = (int32_t*) alloc(n * 4, ok);
-            if (!ok) {
+            int32_t* next = nullptr;
+            if (cudaMalloc(&next, n * sizeof(*next)) != cudaSuccess) {
                 cudaGetLastError();
                 err = "out of device memory for the sampling history";
                 return nullptr;
             }
+            if (d_hist_) cudaFree(d_hist_);
+            d_hist_ = next;
             d_hist_len_ = n;
         }
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
     }
     sampling_ = sp;
     sp.row_offsets = offsets;
+    m_.streamer().profile_stage(core::DenseStage::sample, st);
     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;
     }
+    m_.streamer().profile_stage(core::DenseStage::idle, st);
     return pick_h_;
 }
 

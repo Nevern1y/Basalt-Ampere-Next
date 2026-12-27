@@ -16,6 +16,7 @@ sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
 import checkpoint_deepseek41 as D  # noqa: E402
 import model_sections as S  # noqa: E402
+import fp8_fp4_codecs as codecs  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import HEADER_BYTES, ModelFile, ModelWriter, append_section, undo_append  # noqa: E402
@@ -279,8 +280,8 @@ class BitExactPerfParityTest(unittest.TestCase):
         codes[0, :] = np.arange(0, 128, dtype=np.uint8)
         codes[1, :] = np.arange(128, 256, dtype=np.uint8)
         scales = rng.integers(0, 255, size=(17, 8), dtype=np.uint8)
-        np.testing.assert_array_equal(D.mxfp4_rows(codes, scales), _ref_mxfp4_rows(codes, scales))
-        np.testing.assert_array_equal(D.mxfp4_rows(codes[1::2], scales[1::2]), _ref_mxfp4_rows(codes[1::2], scales[1::2]))
+        np.testing.assert_array_equal(codecs.mxfp4_rows(codes, scales), _ref_mxfp4_rows(codes, scales))
+        np.testing.assert_array_equal(codecs.mxfp4_rows(codes[1::2], scales[1::2]), _ref_mxfp4_rows(codes[1::2], scales[1::2]))
 
     def test_csf_decode_bit_exact(self):
         rng = np.random.default_rng(47)

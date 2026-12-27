@@ -9,6 +9,7 @@
 // through llama.cpp's MMQ on int8 tensor cores.  An NVFP4 matrix's fp32 tensor scale is applied after its product.
 #pragma once
 
+#include "basalt/core/dense_weight_streamer.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -35,9 +36,11 @@ enum class Mixer { Gdn, Attention };
 struct Linear {
     int type = -1;
     const void* w = nullptr;
+    uint32_t stream_id = core::kNoStreamId;
     int64_t rows = 0, cols = 0;
     const float* scale = nullptr;
     const float* row_scales = nullptr;
+    bool present() const noexcept { return w != nullptr || stream_id != core::kNoStreamId; }
 };
 
 struct Layer {
@@ -115,6 +118,7 @@ struct Weights {
     Linear head;
     Mtp mtp;
     BlockDrafter dflash;
+    std::shared_ptr<core::DenseWeightStreamer> streamer;   ///< Optional async DMA staging ring for streamed projections.
 };
 
 /// Which drafter a model's sessions run.
@@ -127,6 +131,7 @@ struct Options {
     bool draft = false;                 ///< run the pack's drafter
     Drafter drafter = Drafter::None;    ///< which one
     uint64_t host_embedding_bytes = 0;  ///< the token embedding the adapter keeps in page-locked RAM (a row lookup per token)
+    uint64_t host_weight_bytes = 0;     ///< dense layer weights kept in pinned host RAM and streamed over async DMA
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     bool vision = false;                ///< requests may carry images
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values

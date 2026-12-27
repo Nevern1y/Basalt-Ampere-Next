@@ -277,6 +277,16 @@ int main() {
         }
         // copies 0 and 1 share granule 2: dropping copy 1 alone frees granules 3..4, not granule 2
         expect(c.pages(1) == 3 && c.pages(2) == 5, "a shared granule stays while a copy uses it");
+        expect(!c.growth(c.bytes()) && c.growth(c.bytes() + 1) == G && c.growth(c.bytes() + G + 1) == 2 * G,
+               "promotions pay only new pages including an unaligned final byte");
+        CopyLayout prefix;
+        prefix.gran = G;
+        for (auto stride : st) {
+            const uint64_t paid = prefix.bytes();
+            const auto grow = prefix.growth((prefix.end.empty() ? 0 : CopyLayout::aligned(prefix.end.back())) + stride);
+            prefix.append(stride);
+            expect(prefix.bytes() == paid + grow, "the reservation and physical promotion use the same page price");
+        }
     }
     {   // give_back: a fake room and copies ranked hottest first; a demote drops the coldest until enough granules are free
         const uint64_t G = 2u << 20, copy = 3u << 20;   // copies straddle granules, so a drop may free one or two

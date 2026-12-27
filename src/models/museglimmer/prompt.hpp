@@ -9,6 +9,7 @@
 // MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
 #pragma once
 
+#include "basalt/core/dense_weight_streamer.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
@@ -32,6 +33,14 @@ struct Mat;
 class PromptPath {
 public:
     ~PromptPath();
+    // A mixed pass keeps the canonical prompt buffers and the decode row disjoint.
+    struct Prefix { int rows; int64_t pos; };
+    void begin_prefix(const int32_t* tokens, Prefix p, cudaStream_t st);
+    void finish_layer(int l, int rows, cudaStream_t st);
+    void prefix_query(const StqDenseMat& q, int layer, Prefix p, const SegKv& kv, cudaStream_t st);
+    void prefix_output(const StqDenseMat& o, int layer, int n, cudaStream_t st);
+    void streamed_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, int layer, int n,
+                      cudaStream_t st, core::ScopedStreamWeight& gg, core::ScopedStreamWeight& gu);
     bool init(const MuseGlimmerModel& m, std::string& err);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
     /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
@@ -48,6 +57,8 @@ public:
     void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1);
     /// The positions pos0 .. pos0 + rows - 1 on the card for forward() (staged before the call returns), queued on `st`.
     const int32_t* positions(int rows, int64_t pos0, cudaStream_t st);
+    /// During decode there is no simultaneous prompt producer on a streamed placement.
+    bool lend_to_decode(cudaStream_t st, std::string& err);
     /// [vision] The buffers go back to the driver while a request's pictures are encoded (park) and come back after
     /// (unpark: false when the card no longer has their room). Nothing may run a chunk between the two.
     void park();
@@ -74,11 +85,17 @@ public:
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
 
 private:
+    cudaError_t borrow_idle(cudaStream_t st);
+    void prepare_chunk(int rows, int64_t pos0, cudaStream_t st);
+    void embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    void attend(int l, int rows, int64_t pos0, const int32_t* pos, const SegKv& kv, cudaStream_t st);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, cudaStream_t st);
     size_t stage_bytes_ = 0;
+    size_t loan_bytes_ = 0;   // ephemeral buffers only: the cached MX plan and cuBLAS scalars stay intact
     struct Carve;
-    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    void layout_live(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8, int capacity);
+    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
@@ -112,7 +129,7 @@ private:
     cudaStream_t main_st_ = nullptr;
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
-    float* zero_ = nullptr;                                     // the products' beta
+    float* zero_ = nullptr;                                     // [beta=0, native alpha=1] outside the loan
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)
     int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]

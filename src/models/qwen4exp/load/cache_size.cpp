@@ -400,7 +400,7 @@ int cache_size(Context& context) {
             // ExpertCache::open already zeroes the complete arena including read-past padding.
             const auto ready = cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
-            if (ready != cudaSuccess || basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess)
+            if (ready != cudaSuccess || basalt::core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess)
                 return fatal_start_error("expert cache: failed to verify VRAM after committing slots");
             const int64_t want = safe_start ? commit_floor : (int64_t) o.vram_reserve_mib << 20;
             if ((int64_t) free_b >= want - (safe_start ? 0 : 64ll << 20)) break;

@@ -154,6 +154,10 @@ public:
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
+    /// Physical cost still needed to restore the entire segmented arena, including the read guard and last page.
+    int64_t unmapped_bytes() const { return segmented() ? (int64_t) reserved_ - mapped_bytes() : 0; }
+    /// Largest backed prefix fitting the budget. Unlike shrink(), this rounds DOWN, also in a mixed-size tail.
+    int64_t backed_within(int64_t budget) const;
     /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.

@@ -80,6 +80,14 @@ void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, 
 void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, uint16_t* act_h,
                       float* y_f32, int T, const StqDecodeScratch& sc, void* stream);
 
+/// Launch the two input products into sc.inner_u. No dependency on the down projection yet.
+void stq_dense_gate_up(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, int T,
+                       const StqDecodeScratch& sc, void* stream);
+/// Consume the products and the three scale vectors, leaving down's input in sc.act_hi/sc.act_inv.
+/// Gate and up can be recycled after this launch, before stq_dense_gemm_prepped(down, ...).
+void stq_dense_prepare_down(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, int T,
+                            const StqDecodeScratch& sc, void* stream);
+
 /// Fused dense STQ MLP for T in 1..64: y = down * (silu(gate * x) * (up * x)), fusing SwiGLU output Hadamard directly
 /// with down's input Hadamard + hi/lo split in FP32 without a BF16 round-trip.
 void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x, bool x_bf16,
@@ -107,6 +115,12 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
 /// with down's input Hadamard + scaling, then runs down into y[M][ld_y].
 void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x, bool x_bf16,
                     float* y, int64_t ld_y, int M, const StqPromptScratch& sc, void* stream);
+
+/// FP16 prompt only. Once the last strip has consumed both output scales, gate and up can
+/// be recycled. The down product then needs only its matrix and the prepared activations.
+void stq_prompt_prepare_down(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
+                             const float* norm_w, float eps, int M, const StqPromptScratch& sc, void* stream);
+void stq_prompt_down(const StqDenseMat& down, float* y, int64_t ld_y, int M, const StqPromptScratch& sc, void* stream);
 
 /// Fused RMS norm + dense STQ prompt MLP for M in 1..kChunk: avoids materializing the [M][E] normed FP32 buffer
 /// between add_norm and gate/up input Hadamard/quantization.

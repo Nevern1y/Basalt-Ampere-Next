@@ -1,5 +1,6 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_cache.hpp"
 
@@ -217,6 +218,13 @@ int64_t ExpertCache::mapped_bytes() const {
     return mapped_segs_ > 0 ? seg_off_[(size_t) mapped_segs_ - 1] + seg_size_[(size_t) mapped_segs_ - 1] : 0;
 }
 
+int64_t ExpertCache::backed_within(int64_t budget) const {
+    const auto mapped = mapped_bytes();
+    if (budget >= mapped) return mapped;
+    if (budget <= 0 || !mapped_segs_) return 0;
+    return *(std::upper_bound(seg_off_.begin(), seg_off_.begin() + mapped_segs_, budget) - 1);
+}
+
 int64_t ExpertCache::slots_within(int64_t bytes) const {
     if (bytes >= full_bytes()) return slots_;
     if (bytes <= 0) return 0;
@@ -308,15 +316,16 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     // `device_slot()` walks off the end. So the free-VRAM figure is read and compared BEFORE the allocation,
     // and the two numbers are named in the refusal.
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
-        if ((uint64_t) free_b < want) {
+    if (basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess) {
+        const uint64_t gran = seg_req_ > 0 || tail_req_ > 0 ? vmm::granularity() : 0;
+        const uint64_t charge = gran ? (want + gran - 1) / gran * gran : cuda_malloc_bytes(want);
+        if (charge < want || charge > free_b) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
-                          "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
-                          "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
-                          (long long) n_slots, (long long) blob_bytes, (double) want / 1073741824.0,
-                          (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
-                          (double) total_b / 1073741824.0);
+                          "ExpertCache: %lld slots x %lld B require %.2f GiB, but only %.2f GiB of VRAM is free "
+                          "within the device budget (%.2f GiB total). Lower --expert-cache.",
+                          (long long) n_slots, (long long) blob_bytes, (double) charge / 1073741824.0,
+                          (double) free_b / 1073741824.0, (double) total_b / 1073741824.0);
             err = buf;
             return false;
         }

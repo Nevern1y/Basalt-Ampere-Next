@@ -111,6 +111,8 @@ void Session::draft_reset(int64_t pos) {
     if (!ds_) return;
     ds_->from = ds_->end = pos;
     ds_->pending = 0;
+    ds_->tree_ready = false;
+    ds_->proposal.invalidate();
 }
 
 // One block after `anchor`, the token at `pos`: a pass of one block (batch_draft.cpp).
@@ -125,26 +127,46 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     DraftState& ds = *ds_;
     if (ds.pending == 0) return {};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the drafter failed"};
-    if (ds.tree_ready) {
-        // a solo window: the whole tree (a row costs a window about 1% of a plain step's time, less than a node far down
-        // a likely path is worth), its nodes marked as a tree's by the chance 2: the window takes them all, and its verify
-        // reports the kept path's length, as deep as the tree goes
-        const bk::DraftTree& tr = *ds.tree_h;
-        n = std::min({tr.n_nodes, max_n + 1, ds.pending + 1}) - 1;
-        for (int i = 0; i < n; ++i) {
-            ids[i] = tr.tokens[i + 1];
-            conf[i] = 2.0f;
-        }
-        ds.tree_offered = n;
-        ds.pending = 0;
+    static_assert(kTreeNodes == spec::DraftProposal::kMaxNodes);
+    auto& proposal = ds.proposal;
+    const int limit = std::clamp(max_n, 0, ds.pending);
+    ds.pending = 0;
+    if (limit == 0) {
+        ds.tree_ready = false;
         return {};
     }
-    n = std::min(ds.pending, max_n);
-    for (int i = 0; i < n; ++i) {
-        ids[i] = ds.ids_h[i];
-        conf[i] = ds.conf_h[i];
+    using Kind = spec::DraftProposal::Kind;
+    proposal.begin(ds.tree_ready ? Kind::Tree : Kind::Linear, ds.end, ds.tok_h[0], std::min(g_.draft.block, max_window()));
+    if (ds.tree_ready) {
+        const bk::DraftTree& tr = *ds.tree_h;
+        if (tr.n_nodes < 1 || tr.n_nodes > kTreeNodes || tr.tokens[0] != proposal.tokens[0]) {
+            ds.tree_ready = false;
+            proposal.invalidate();
+            return {model::Status::Error, "museglimmer: invalid draft tree root"};
+        }
+        // The selector can exhaust its frontier (e.g. top_k=1). Do not expose zero-mass padding
+        // as real edges. Rebuild masks and depths from the prefix instead of trusting unused rows.
+        for (int i = 1; i < tr.n_nodes && i <= limit; ++i) {
+            if (tr.edge_p[i] == 0) break;
+            if (!proposal.append(tr.parent[i], tr.tokens[i], tr.edge_p[i])) {
+                ds.tree_ready = false;
+                proposal.invalidate();
+                return {model::Status::Error, "museglimmer: invalid draft tree edge"};
+            }
+            ids[n] = tr.tokens[i];
+            conf[n++] = 2.0f;  // compatibility marker for callers without typed proposals
+        }
+        ds.tree_ready = n > 0;
+    } else {
+        for (; n < limit; ++n) {
+            if (!proposal.append(n, ds.ids_h[n], ds.conf_h[n])) {
+                proposal.invalidate();
+                return {model::Status::Error, "museglimmer: invalid linear draft"};
+            }
+            ids[n] = ds.ids_h[n];
+            conf[n] = ds.conf_h[n];
+        }
     }
-    ds.pending = 0;
     return {};
 }
 

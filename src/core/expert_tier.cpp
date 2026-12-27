@@ -5,6 +5,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
+#include "basalt/core/phase_budget.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/route_report.hpp"
@@ -1646,15 +1647,14 @@ bool ExpertTier::lend(uint64_t bytes) {
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
-    if (free_b >= bytes + free_floor_) return true;
-    const uint64_t miss = bytes + free_floor_ - free_b;
+    const uint64_t miss = PhaseBudget{free_b, free_floor_}.shortfall(bytes);
+    if (!miss) return true;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
     const int64_t mapped = cache_.mapped_bytes();
     int64_t keep_b = mapped;
     if (miss > beside) {   // whole segments of the arena's tail
-        const int64_t more = (int64_t) (miss - beside), seg = cache_.segment_bytes();
-        if (more >= mapped || seg <= 0) return false;
-        keep_b = (mapped - more) / seg * seg;
+        if (miss - beside >= (uint64_t) mapped || !cache_.segmented()) return false;
+        keep_b = cache_.backed_within(mapped - (int64_t) (miss - beside));
     }
     std::vector<int64_t> keep((size_t) n_layers_);
     const int64_t kept_slots = cache_.slots_within(keep_b);
@@ -1689,20 +1689,19 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     // this arena directly, so reclaiming down to modules_ + free_floor_ keeps ~0.5-1 GiB/card of expert slots alive
     // without starving CUDA graph capture or kernel module loading when vram-reserve-mib is 0.
     const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (modules_ > 0 ? std::min(reserve_, modules_) : reserve_);
-    if (partial_lend() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_bytes()) {   // a bounded lend: map the tail again
+    if (partial_lend() && lent_per_layer_ == 0 && cache_.unmapped_bytes() > 0) {   // a bounded lend: map the tail again
         uint64_t free_b = 0, total_b = 0;
         std::string why;
         if (!core::device_memory(-1, free_b, total_b, why)) {
             err = s_.name + ": cannot query the free device memory: " + why;
             return false;
         }
-        const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
-        const bool all = free_b >= free_floor_ + (uint64_t) lent;
-        const int64_t room = all ? lent : free_b > reclaim_room + free_floor_ ? (int64_t) (free_b - reclaim_room - free_floor_) : 0;
+        const int64_t mapped = cache_.mapped_bytes(), lent = cache_.unmapped_bytes();
+        const int64_t room = (int64_t) PhaseBudget{free_b, free_floor_}.restore(lent, reclaim_room);
         std::string e;
-        const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
+        const bool ok = cache_.grow(mapped + room, e);
         count_live();
-        if (!ok || !all)
+        if (!ok || room < lent)
             basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
                               (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                               ok ? "" : ": ", e.c_str());
@@ -1857,11 +1856,11 @@ bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;
     if (lent_per_layer_ > 0) closed += (uint64_t) std::max(lent_per_layer_, planned_per_layer_) * one_each_;
-    else if (partial_lend() && cache_.mapped_bytes() < cache_.full_bytes()) closed += (uint64_t) (cache_.full_bytes() - cache_.mapped_bytes());
+    else if (partial_lend() && cache_.unmapped_bytes() > 0) closed += (uint64_t) cache_.unmapped_bytes();
     else if (per_layer_ < planned_per_layer_) closed += (uint64_t) (planned_per_layer_ - per_layer_) * one_each_;
     if (ext_per_layer_ == 0 && ext_n_ > 0) closed += (uint64_t) ext_n_ * one_each_;
     if (closed == 0) return 0;
-    return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;
+    return PhaseBudget{free_bytes, free_floor_}.shortfall(closed);
 }
 
 void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20; }

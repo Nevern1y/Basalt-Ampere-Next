@@ -1,6 +1,7 @@
 // basalt/program/serve/loan_moves.cpp - see loan_moves.hpp.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "loan_moves.hpp"
+#include "basalt/core/phase_budget.hpp"
 
 #include <algorithm>
 
@@ -48,7 +49,7 @@ void settle_trades(int32_t* table, int32_t n, const std::vector<IssuedTrade>& is
 }
 
 bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes) {
-    return need_bytes > 0 && free_bytes > reserve_bytes && need_bytes <= free_bytes - reserve_bytes;
+    return need_bytes > 0 && !core::PhaseBudget{free_bytes, reserve_bytes}.shortfall(need_bytes);
 }
 
 }  // namespace basalt::models::qwen4exp::serve

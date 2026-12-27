@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/phase_budget.hpp"
 #include "../../../program/serve/state.hpp"
 #include "qfn_runtime.hpp"
 #include "checkpoint_layout.hpp"
@@ -410,6 +411,7 @@ private:
     bool logit_hash{};
     std::vector<float> lh_buf{};
     bool batch_adapt{};
+    bool own_prefill_ = false;
     int64_t ba_win{};
     int64_t ba_swaps{};
     int64_t ba_rounds{};
@@ -531,7 +533,10 @@ private:
     void slot_kv_trim(int b, int64_t positions);
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
-    int64_t room_above_reserve() const;   ///< free device memory past the reserve and the window graphs' room
+    uint64_t reserve_bytes() const {
+        return (uint64_t) std::max<int64_t>(0, live_reserve_ < 0 ? o.vram_reserve_mib : live_reserve_) << 20;
+    }
+    core::PhaseBudget kv_room(uint64_t headroom) const;
     int64_t slot_kv_bytes(int b);
     std::string kv_line(int b);
     size_t running_bytes(int b);

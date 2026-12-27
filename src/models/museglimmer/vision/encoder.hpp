@@ -61,6 +61,9 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+/// Page-locked bytes held from staging to unload, including widened vectors and alignment.
+uint64_t staging_bytes(const Geometry& g);
+
 /// The device bytes of the region for a picture of `cells` cells (0: the largest picture), from the geometry alone.
 uint64_t region_bytes(const Geometry& g, int cells = 0);
 

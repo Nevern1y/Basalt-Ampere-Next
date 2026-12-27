@@ -270,6 +270,19 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPro
     mg::stq_prompt_norm_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x, d_nw, 1e-6f, d_y, E, kFull, sc, st);
     need_cuda(cudaStreamSynchronize(st), "sync fused norm mlp");
     need_cuda(cudaMemcpy(y_fus.data(), d_y, y_fus.size() * 4, cudaMemcpyDeviceToHost), "copy fus");
+    if (mg::stq_prompt_mode() == mg::StqPromptMode::Fp16) {
+        mg::stq_prompt_prepare_down(mgate.dev(), mup.dev(), mdown.dev(), d_x, d_nw, 1e-6f, kFull, sc, st);
+        // Reuse both leases before down, including the last-read scale planes.
+        for (const auto matrix : {mgate.dev(), mup.dev()}) {
+            need_cuda(cudaMemsetAsync(const_cast<uint8_t*>(matrix.trellis), 0, (size_t) matrix.rows * matrix.K * matrix.rate_n / 128, st), "recycle codes");
+            need_cuda(cudaMemsetAsync(const_cast<uint16_t*>(matrix.svh), 0, matrix.rows * sizeof(uint16_t), st), "recycle scales");
+        }
+        mg::stq_prompt_down(mdown.dev(), d_y, E, kFull, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync early release");
+        need_cuda(cudaMemcpy(y_split.data(), d_y, y_split.size() * sizeof(float), cudaMemcpyDeviceToHost), "read early release");
+        check(std::memcmp(y_split.data(), y_fus.data(), y_fus.size() * sizeof(float)) == 0,
+              "last gate/up consumer precedes down for every row and strip");
+    }
     const double rel_fus = agg_rel_err(y_fus.data(), y_sep.data(), y_sep.size());
     check(rel_fus < 1e-4, std::string("[") + tag + "] stq_prompt_norm_mlp fused vs separate (agg_rel=" +
                               std::to_string(rel_fus) + ")");

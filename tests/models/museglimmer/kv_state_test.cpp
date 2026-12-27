@@ -8,6 +8,8 @@
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/spec/draft_policy.hpp"
+#include "models/museglimmer/model.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -86,6 +88,20 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     need(a->start(req, started), "start");
     model::ModelSession& s = *started.sessions.front();
     need(s.prepare(), "prepare");
+    const auto& loaded = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
+    if (loaded.streamer().active()) {
+        const auto before = greedy(s, 954, 0, 1);
+        const auto free = loaded.kv_pool().pool.free();
+        need(s.kv_back(kContext), "grow through the borrowed pages");
+        check(loaded.streamer().loan_bytes() <= loaded.kv_pool().pool.free(), "mandatory KV has priority over the loan");
+        check(greedy(s, 954, 0, 1) == before, "KV growth does not change the previous pick");
+        int64_t slots = 0;
+        need(s.set_low_memory(true, slots), "release spare copies");
+        check(!loaded.streamer().loan_bytes(), "low memory returns revocable weight copies");
+        need(s.set_low_memory(false, slots), "wake");
+        s.kv_trim(0);
+        check(loaded.kv_pool().pool.free() >= free, "park returns the KV quota from before growth");
+    }
     need(s.kv_back(kContext), "kv_back");
     const std::string at_kv = std::string(" (--kv ") + kv + ")";
     std::vector<int32_t> prompt(kPrompt);
@@ -96,6 +112,37 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     p.total_tokens = kPrompt - 1;
     need(s.prefill_chunk(p), "prefill");
     const std::vector<int32_t> lead = greedy(s, prompt.back(), kPrompt - 1, 8);
+    if (loaded.mixed_prompt()) {
+        auto& mixed = dynamic_cast<model::PromptTailSession&>(s);
+        // Read one grid once, branch across both sides of the boundary and compare every logit,
+        // not just the argmax. At exactly a full grid the decode row is the next grid's first.
+        std::vector<float> reference((size_t) started.model->desc().n_vocab), actual(reference.size());
+        for (int end : {2047, 2048, 2049, 4095, 4096, 4097}) {
+            const int pos = end - 1;
+            const int first = (pos - 1) / models::museglimmer::kChunk * models::museglimmer::kChunk;
+            model::PrefillRequest pre;
+            pre.tokens = prompt.data() + first; pre.n_tokens = pre.total_tokens = pos - first; pre.pos = first;
+            if (first) {
+                model::PrefillRequest head;
+                head.tokens = prompt.data(); head.n_tokens = head.total_tokens = first;
+                need(s.prefill_chunk(head), "back first grid");
+            }
+            need(s.prefill_chunk(pre), "reference grid");
+            int32_t id = -1, got = -2;
+            model::DecodeRequest row;
+            row.tokens = prompt.data() + pos; row.pos = pos; row.n_tokens = 1; row.logits = reference.data(); row.next_token = &id;
+            need(s.decode_window(row), "reference tail");
+            bool ready = false;
+            need(mixed.prefill_tail(pre, *row.tokens, ready), "mixed grid");
+            check(ready, "a final prompt chunk using prompt arithmetic can share the weights");
+            row.logits = actual.data(); row.next_token = &got;
+            need(mixed.decode_tail(row), "mixed tail");
+            check(id == got && std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)) == 0,
+                  "whole logits at grid/SWA boundary " + std::to_string(end));
+        }
+        need(s.prefill_chunk(p), "refill original prompt");
+        check(greedy(s, prompt.back(), kPrompt - 1, 8) == lead, "grid forks do not poison a subsequent prompt");
+    }
     const int64_t at = kPrompt - 1 + 8;
     int32_t ids[32] = {};
     float conf[32] = {};
@@ -110,6 +157,15 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
     check(save(s, at) == state, "saved again it has the same bytes" + at_kv);
+    if (drafter) {
+        int32_t replay[32] = {};
+        float prob[32] = {};
+        int n = 0;
+        need(s.draft_begin(lead.back(), at, 15), "draft after short rewind");
+        need(s.draft_end(replay, prob, 15, n, {}), "read drafts after short rewind");
+        check(n == nd && !std::memcmp(ids, replay, nd * sizeof(*ids)) && !std::memcmp(conf, prob, nd * sizeof(*conf)),
+              "a rewind inside the ring margin reproduces the draft tree" + at_kv);
+    }
     check(greedy(s, lead.back(), at, 24) == first, "the same greedy tokens after restoring the wrapped rings" + at_kv);
     // the 13 global layers' cells parked and put back: their bytes are the format's cells, and the tokens do not change
     std::vector<core::ConversationKv> cells;
@@ -118,9 +174,24 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     const size_t cell = name == "nvfp4" ? 144 : name == "int8" ? 272 : 512;
     check(cells.size() == 13 && cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
           "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
+    if (drafter && s.streamed_verification()) {
+        need(s.draft_begin(lead.back(), at, 15), "launch a tree before preemption");
+        need(s.draft_end(ids, conf, 15, nd, {}), "read pending tree before preemption");
+        auto* proposal = dynamic_cast<model::TreeDraftSession&>(s).draft_proposal();
+        check(nd > 0 && proposal && proposal->tree(), "preemption starts with a pending tree" + at_kv);
+        const auto generation = proposal->generation;
+        s.kv_trim(0);
+        check(!proposal->tree() && !proposal->n_nodes && proposal->generation != generation,
+              "parking invalidates the outstanding proposal before its cells are restored" + at_kv);
+    }
     need(s.restore_cells(cells, at), "restore_cells");
-    check(restore(s, state, at) && greedy(s, lead.back(), at, 24) == first,
-          "the same greedy tokens after parking and restoring the global cells" + at_kv);
+    check(restore(s, state, at), "restore the parked running state" + at_kv);
+    if (drafter) {
+        need(s.draft_begin(lead.back(), at, 15), "draft after replacing the positional prefix");
+        need(s.draft_end(ids, conf, 15, nd, {}), "read drafts after replacing the prefix");
+        check(nd == 0, "a parked branch cannot use another conversation's draft cells" + at_kv);
+    }
+    check(greedy(s, lead.back(), at, 24) == first, "the same greedy tokens after parking and restoring the global cells" + at_kv);
     // within 12 positions of the context end: fewer than a drafter block remain
     const int64_t next = at + 24, end = kContext - 12;
     std::vector<int32_t> more((size_t) (end - next));

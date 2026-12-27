@@ -1,4 +1,4 @@
-"""Bit-exact IEEE-754 E4M3/UE4M3 rounding and vectorized NVFP4 row quantization helpers."""
+"""Bit-exact E4M3/UE4M3 rounding, NVFP4 quantization and MXFP4 row packing."""
 from __future__ import annotations
 
 import numpy as np
@@ -101,6 +101,28 @@ def _e4m3_f64_into(flat: np.ndarray, out: np.ndarray, mag_buf: np.ndarray, tmp_b
         np.greater(m, inf_u, out=b)
         if b.any():
             o[b] = np.uint8(0x7D) | ((u[b] >> sh_s) & sign_u).astype(np.uint8) if keep_neg_zero else np.uint8(0x7D)
+
+
+def mxfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """Paired E2M1 nibbles and one UE8M0 byte per 32 values to ggml MXFP4 blocks.
+
+    Value 2i is the low nibble in the checkpoint. Pair it with value 2i+16 in
+    the packed row, preserving the bit patterns, including the sign of zero.
+    """
+    rows, half = codes.shape
+    if half % 16 or scales.shape != (rows, half // 16):
+        raise S.ConvertError(f"mxfp4_rows: shape mismatch codes={codes.shape} scales={scales.shape}")
+    nb = half // 16
+    words = np.ascontiguousarray(codes, dtype=np.uint8).view(np.uint64).reshape(rows, nb, 2)
+    lo, hi = words[..., 0], words[..., 1]
+    mask = np.uint64(0x0F0F0F0F0F0F0F0F)
+    even = (lo & mask) | ((hi & mask) << np.uint64(4))
+    odd = ((lo >> np.uint64(4)) & mask) | (hi & ~mask)
+    out = np.empty((rows, nb, 17), np.uint8)
+    out[..., 0] = scales
+    out[..., 1::2] = even.view(np.uint8).reshape(rows, nb, 8)
+    out[..., 2::2] = odd.view(np.uint8).reshape(rows, nb, 8)
+    return out.reshape(-1)
 
 
 def mxfp8_scaled(x: np.ndarray, scales: np.ndarray | None) -> bytes:

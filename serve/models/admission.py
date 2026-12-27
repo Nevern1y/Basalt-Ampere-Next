@@ -128,7 +128,7 @@ def _cache(arch, g, layers, context, resident):
     return context * layers * row, 0
 
 
-def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, vision, spec, adapter):
+def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, vision_bytes, spec, adapter, native_context):
     dense_stack = arch in ('qwen35', 'qwen35moe')
     if args.kv_resident is not None and not dense_stack:
         raise Problem('unsupported_feature', '--kv-resident is unavailable for this adapter')
@@ -155,10 +155,12 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
     if not single_slot:
         flags += ['--max-running', str(slots)]
     embed = tensors.get('token_embd.weight', {}).get('bytes', 0)
+    # Muse indexes the STQ projections in the tensor table itself. Its embedded tower is staged in host RAM.
+    muse = arch == 'museglimmer'
     weights = sum(t['bytes'] for n, t in tensors.items() if n != 'token_embd.weight'
-                  and t.get('section', 'gguf') not in ('engram', 'experts')
+                  and t.get('section', 'gguf') not in ('engram', 'experts') and not (muse and n.startswith('v.'))
                   and (spec >= 2 or not n.startswith(('assistant.', 'mtp.', 'dflash.', 'dspark.'))))
-    weights += sizes.get('dense', 0) + sizes.get('stq', 0)
+    weights += sizes.get('dense', 0) + (0 if muse else sizes.get('stq', 0))
     experts = sizes.get('experts', 0)
     # The resident hybrid allocates its entire expert section on device. Other adapters
     # have pageable tiers: leave a working set for staging, not the full file size.
@@ -177,15 +179,27 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
     host = (4096 + (0 if args.scenario == 'benchmark' else 384 if args.scenario == 'low-ram' else 512)) * MIB + embed
     if not dense_stack and not spill_to_ram:
         host += min(1024 * MIB, experts)
-    if vision:
-        host += sizes.get('vision/mmproj', 0)
+    host += vision_bytes
     draft = sum(v for k, v in sizes.items() if k.startswith(('mtp/', 'dspark', 'dfly'))) if spec >= 2 else 0
     fixed = (reserve + 1024 + 16 * slots) * MIB + tier
     split = args.gpu_mode == 'split'
+    # Admission checks the joint lower bounds, not a GPU placement. Count sparse selector rows
+    # alongside movable projections, never the head or the dense parts of the drafter.
+    movable = 0
+    if muse and not split and len(free) == 1:
+        movable = sum(t['bytes'] for name, t in tensors.items()
+                      if name.startswith('blk.') and name.endswith('.weight') and len(t['shape']) == 2)
+        if spec >= 2:
+            movable += sum(tensors[name]['bytes'] for name in ('dflash.selector.pred', 'dflash.selector.succ')
+                           if name in tensors)
+        limit = getattr(args, 'resident_budget_gib', None)
+        if limit is not None:
+            movable = min(movable, max(0, int(limit * 1024 * MIB) - embed))
 
-    def price(n):
+    def price(n, *, allow_streaming=True):
         state, pinned = _cache(arch, g, layers, n, resident)
-        stack = weights + state * slots
+        # The shared pool guarantees one full context, not a full context per idle session.
+        stack = weights + state * (1 if muse and not split else slots)
         costs = []
         for i, fraction in enumerate(fractions):
             if split:
@@ -196,6 +210,12 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
                 part = ceil(stack * fraction) if dense_stack else 0
             costs.append(ceil((fixed + part + (0 if i else draft)) / MIB))
         host_spill = 0
+        if movable and allow_streaming:
+            # Don't make a snapshot of free VRAM the server's minimum-free threshold: either tier can absorb
+            # a change in desktop usage until the engine starts. The two minima use the other tier's capacity.
+            host_room = max(0, available * MIB - host - slots * pinned)
+            host_spill = max(0, fixed + stack + draft - free[0] * MIB)
+            costs[0] = ceil((fixed + stack + draft - min(movable, host_room)) / MIB)
         if spill_to_ram:
             # Missing expert homes must be pinned, not demand-paged. Never combine different GPUs' KV budgets.
             room = sum(max(0, avail - need) for avail, need in zip(free, costs)) * MIB
@@ -207,12 +227,16 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
         lo, hi = 1, g['context_length'] // 1024
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            costs, ram = price(mid * 1024)
+            costs, ram = price(mid * 1024, allow_streaming=False)
             if ram <= available and all(c <= room for c, room in zip(costs, free)):
                 lo = mid
             else:
                 hi = mid - 1
         context = lo * 1024
+        # Don't grow an automatic context by pushing the entire model across PCIe. If streaming is
+        # unavoidable, start with the binary's own default. Explicit context sizes are never changed.
+        if movable and native_context:
+            context = max(context, min(native_context, g['context_length']))
     costs, ram = price(context)
     return context, reserve, costs, ram, flags
 
@@ -237,6 +261,9 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
         'vision', (bool(sizes.get('vision/mmproj')) or bool(g.get('vision.block_count'))) and adapter['vision'])
     if args.vision == 'on' and not vision:
         raise Problem('unsupported_feature', 'Dynamic vision requires an image adapter and a projector')
+    vision_bytes = sizes.get('vision/mmproj', 0) if vision else 0
+    if vision and arch == 'museglimmer':
+        vision_bytes += sum(t['bytes'] for n, t in meta['tensors'].items() if n.startswith('v.'))
     free = tuple(min(c['free_mib'], c['capacity_mib']) for c in cards)
     fractions = tuple(c['share'] for c in cards)
     if args.vram_reserve_mib is not None and not 0 <= args.vram_reserve_mib < min(c['capacity_mib'] for c in cards):
@@ -268,7 +295,7 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
             raise Problem('unsupported_feature', 'This adapter has no local expert scheduler, verify reads or branch cache controls')
         spec = defaults['spec'] if args.spec is None else args.spec
         context, reserve, costs, ram, flags = _generic(args, arch, g, layers, sizes, meta['tensors'], free,
-                                                      fractions, available, vision, spec, adapter)
+                                                      fractions, available, vision_bytes, spec, adapter, defaults.get('max_context'))
         kv = defaults['kv'] or 'adapter'
         drafter = (defaults.get('drafter') or pack.get('drafter') or 'adapter') if spec >= 2 else ''
     flags += ['--max-context', str(context)]
@@ -305,7 +332,7 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
                         os_floor_mib=4096,
                         checkpoint_pool_mib=0 if args.scenario == 'benchmark' else 384 if args.scenario == 'low-ram' else 512,
                         embed_mib=(meta.get('tensors', {}).get('token_embd.weight', {}).get('bytes', 0) + (1 << 20) - 1) >> 20,
-                        vision_mib=(sizes.get('vision/mmproj', 0) + (1 << 20) - 1) >> 20 if vision else 0,
+                        vision_mib=ceil(vision_bytes / MIB),
                         total_mib=max(ram, (args.min_free_ram_gib or 0) * 1024),
                     ),
                 ))
