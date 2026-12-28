@@ -91,12 +91,12 @@ struct Prefill::Run::Chunk {
     void copy_ahead(int64_t L);
     // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
     void wait_issued(size_t k) {
-        while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+        a_issued.wait_for(k + 1);
     }
     void give_back(size_t upto) {
         // flush the compute stream so release events reach the copy engine before the issuer reuses those slots
         (void) cudaStreamQuery(m.cs);
-        a_consumed.store(upto, std::memory_order_release);
+        a_consumed.publish(upto);
     }
     Run& run;
     decltype(Run::m)& m = run.m;
@@ -147,8 +147,7 @@ struct Prefill::Run::Chunk {
     // the stream is issued by its own host thread, so the thread launching the layers' kernels never waits
     // behind a host copy of an unpinned blob (that wait would leave the GPU idle).  The same copies in the same order into the same slots, and a slot is refilled only once
     // the compute stream has recorded that it is done with it: the same results.
-    std::atomic<size_t> a_issued{0}, a_consumed{0};
-    std::atomic<bool> a_stop{false};
+    StreamProgress a_issued, a_consumed;
     double iss_ms = 0;
     int64_t iss_streamed = 0, iss_dma = 0;
     struct RouteSnapshot {
@@ -164,10 +163,10 @@ struct Prefill::Run::Chunk {
     } route_snapshot;
     std::thread issuer;
     struct IssuerJoin {
-        std::atomic<bool>* stop;
-        std::thread* t;
-        ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
-    } issuer_join{&a_stop, &issuer};
+        StreamProgress& consumed;
+        std::thread& t;
+        ~IssuerJoin() { if (t.joinable()) { consumed.cancel(); t.join(); } }
+    } issuer_join{a_consumed, issuer};
     const bool threaded_issue = stream_all;
     bool peer_async = false;
     const int ahead_n = !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&

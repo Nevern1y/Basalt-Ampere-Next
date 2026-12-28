@@ -73,6 +73,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     };
     Geometry& g = p.geo;
     if (const Json* native = kv->get("museglimmer.native_gguf")) g.native = native->b;
+    if (const Json* channels = kv->get("museglimmer.attention.channel_norm")) g.channel_norm = channels->b;
     g.n_layers = (int) num("block_count");
     g.n_embd = (int) num("embedding_length");
     g.n_ff = (int) num("feed_forward_length");
@@ -161,6 +162,17 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
+        if (atx::supported(r.type)) {
+            const Json* off = t.get("offset");
+            if (!g.native || section != "gguf" || r.shape.size() != 2 || !r.shape[0] || !r.shape[1] ||
+                r.shape[0] > (uint64_t) g.n_ff || r.shape[1] > (uint64_t) g.n_vocab || r.shape[1] % 16 ||
+                !r.bytes || r.bytes != r.shape[1] * atx::row_bytes(r.type, (int) r.shape[0]) ||
+                !off || off->u64() % 32 || off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+                err = path + ": invalid ATX slab or section extent for " + name;
+                return false;
+            }
+            g.atx = true;
+        }
         int n = 0;
         if (stq_pair_type(r.type, n)) {
             if (section != "stq") {
@@ -200,6 +212,19 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
+    }
+    if (g.channel_norm) {
+        for (int l = 0; l < g.n_layers; ++l) {
+            for (const char* gain : {"attn_q_norm.weight", "attn_k_norm.weight"}) {
+                const auto key = "blk." + std::to_string(l) + "." + gain;
+                const auto* t = p.find(key);
+                if (!t || t->type != 0 || t->shape.size() != 1 || t->shape[0] != (uint64_t) g.hd ||
+                    t->bytes != sizeof(float) * g.hd || t->section != "gguf") {
+                    err = "missing or invalid per-channel attention gain: " + key;
+                    return false;
+                }
+            }
+        }
     }
     if (!text_table(p, err)) {
         err = path + ": " + err;

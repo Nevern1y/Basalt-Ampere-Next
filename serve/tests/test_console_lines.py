@@ -179,6 +179,29 @@ class Lines(unittest.TestCase):
 
 
 class Hardware(unittest.TestCase):
+    def test_windows_mapped_weights_and_kv_are_not_all_of_system_usage(self):
+        mib = 1 << 20
+        info = {"cards": "0000:01:00.0/1286/13.1/2570/754", "local_mib": "00000000:01:00.0/7800",
+                "ram_experts_mib": 4500, "ram_kv_mib": 2200}
+        cards, l3 = engine_facts(info)
+        static = {"gpus": [{"index": 0, "bus": "0:1:0.0"}]}
+        now = {"gpus": [{"index": 0, "mem_used": 8990 * mib, "mem_total": 10240 * mib}],
+               "ram_used": 24000 * mib, "ram_total": 32000 * mib, "ram_cached": None}
+        hw = hardware_view(now, static, info, cards, l3)
+        self.assertEqual(hw["gpus"][0]["vram_parts"], {"experts": 2570*mib, "kv": 754*mib,
+                                                        "engine": 4476*mib, "other": 1190*mib})
+        self.assertEqual(hw["ram_parts"], {"experts": 4500*mib, "kv": 2200*mib, "page_cache": None, "other": 17300*mib})
+        now["gpus"][0]["mem_used"] = 4000 * mib   # stale DXGI, but a coherent engine allocation
+        self.assertEqual(hardware_view(now, static, info, cards, l3)["gpus"][0]["vram_parts"],
+                         {"experts": 2570*mib, "kv": 754*mib, "other": 676*mib})
+        now["gpus"][0]["mem_used"] = 1024 * mib   # released before the server sees the exit
+        now["ram_used"] = 1024 * mib
+        hw = hardware_view(now, static, info, cards, l3)
+        self.assertIsNone(hw["ram_parts"])
+        self.assertIsNone(hw["gpus"][0]["vram_parts"])
+        self.assertIsNone(hw["gpus"][0]["expert_slots"])
+        self.assertEqual(parse_cards("bad/9/-/1/0;0:1:0.0/8/-/-1/0"), {})
+
     def test_peer_slots_follow_the_card_bus(self):
         info = {"cards": "0000:01:00.0/2/-/1/0;0000:08:00.0/4/-/2/0",
                 "peer_slots": "00000000:08:00.0/4/3/1/0/1/2/3/4/5/0;bad/3;0000:01:00.0/2/x/0/0/0/0/0/0/0/0"}

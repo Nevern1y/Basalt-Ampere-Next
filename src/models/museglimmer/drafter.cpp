@@ -3,6 +3,7 @@
 #include "models/museglimmer/drafter.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/session_internal.hpp"
 #include "models/museglimmer/split_run.hpp"
@@ -50,13 +51,24 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     // Pack where the residual lives. Only the BF16 input to the projection crosses the split.
     wg::pack(x, E, E, rows, dact_, st);
     if (main_) {
-        int dev = 0;
-        split_check(cudaGetDevice(&dev), "cudaGetDevice");
-        split_check(cudaMemcpyPeerAsync(main_->dact_, m_->device(), dact_, dev, (size_t) rows * E * sizeof(uint16_t), st), "cudaMemcpyPeerAsync");
+        const int64_t half = (int64_t) rows * E / 2;   // bf16 pairs in a float-sized word
+        if (deferred_) {
+            const SplitTap& tap = deferred_[j];
+            bk::copy_from_mapped(tap.host, reinterpret_cast<const float*>(dact_), half, st);
+            return;
+        }
+        if (tap_host_) {
+            bk::copy_from_mapped(tap_host_, reinterpret_cast<const float*>(dact_), half, st);
+        } else {
+            int dev = 0;
+            split_check(cudaGetDevice(&dev), "cudaGetDevice");
+            split_check(cudaMemcpyPeerAsync(main_->dact_, m_->device(), dact_, dev, (size_t) rows * E * sizeof(uint16_t), st), "cudaMemcpyPeerAsync");
+        }
         split_check(cudaEventRecord(tap_sent_, st), "cudaEventRecord");
         {
             const core::OnDevice on(m_->device());
             split_check(cudaStreamWaitEvent(main_st_, tap_sent_, 0), "cudaStreamWaitEvent");
+            if (tap_host_) bk::copy_from_mapped(reinterpret_cast<float*>(main_->dact_), tap_host_, half, main_st_);
             main_->project_tap(j, rows, main_st_);
             split_check(cudaEventRecord(tap_used_, main_st_), "cudaEventRecord");
         }
@@ -66,14 +78,24 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     project_tap(j, rows, st);
 }
 
-void PromptPath::project_tap(int j, int rows, cudaStream_t st) {
-    const int E = m_->geo().n_embd;
-    // the chunk's MLP output is spent once its layer has ended
-    product(m_->drafter().fc[j], j == 0 ? dacc_ : mlp_, E, dact_, rows, st);
-    if (j > 0) bk::add_scaled(dacc_, mlp_, nullptr, (int64_t) rows * E, st);
+float* PromptPath::dacc_at(int slot) const {
+    return (slot < 0 ? tap_slot_ : slot) == 0 ? dacc_ : m_->split_accumulator();
 }
 
-void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st) {
+void PromptPath::consume_tap(const SplitTap& tap, int j, int rows, cudaStream_t st, int slot) {
+    bk::copy_from_mapped(static_cast<float*>(dact_), tap.host, (int64_t) rows * m_->geo().n_embd / 2, st);
+    project_tap(j, rows, st, slot);
+}
+
+void PromptPath::project_tap(int j, int rows, cudaStream_t st, int slot) {
+    const int E = m_->geo().n_embd;
+    float* acc = dacc_at(slot);
+    // the chunk's MLP output is spent once its layer has ended
+    product(m_->drafter().fc[j], j == 0 ? acc : mlp_, E, dact_, rows, st);
+    if (j > 0) bk::add_scaled(acc, mlp_, nullptr, (int64_t) rows * E, st);
+}
+
+void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, int slot) {
     if (!m_->has_drafter()) return;
     const Geometry& g = m_->geo();
     const DraftWeights& w = m_->drafter();
@@ -93,8 +115,9 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
     };
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
     Ops ops{*this, w, kd, st};
-    upload_positions(cpos_h_, cpos_, rows, pos0, st);
-    wg::norm_pack(dacc_, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
+    // A cancelled pipeline can queue two consecutive commits before the first has consumed its positions.
+    draft_positions(cpos_, rows, pos0, st);
+    wg::norm_pack(dacc_at(slot), w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
                                   ds.dv.data(), pos0, ds.cells, st);
     note_commit(ds, pos0, rows);

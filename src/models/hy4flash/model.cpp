@@ -10,6 +10,7 @@
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
@@ -524,7 +525,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         if (req.ple_io == "ram") {
             if (!engram_->open_ram(path, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false))
                 return {model::Status::Error, "hy4flash: " + err};
-        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+        } else if (!engram_->open(path, e.file_offset, e.rows, platform::kDefaultTableReadDepth, 1 << 20, err, e.row_bytes)) {
             return {model::Status::Error, "hy4flash: " + err};
         }
     }

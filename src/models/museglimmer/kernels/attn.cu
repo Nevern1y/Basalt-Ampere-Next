@@ -114,7 +114,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     }
     const float4 v4 = *reinterpret_cast<const float4*>(src + lane * D);
     x[0] = v4.x, x[1] = v4.y, x[2] = v4.z, x[3] = v4.w;
-    if (kind < 2) {   // the weightless norm (eps inside the root, as the reference's pow(mean + eps, -0.5))
+    if (kind < 2) {   // eps inside the root, as the reference's pow(mean + eps, -0.5)
         float ss = 0.f;
 #pragma unroll
         for (int i = 0; i < D; ++i) ss += x[i] * x[i];
@@ -122,6 +122,10 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         const float f = kind == 0 ? inv * p.q_scale : inv;
 #pragma unroll
         for (int i = 0; i < D; ++i) x[i] *= f;
+        if (const float* gain = kind == 0 ? p.q_norm : p.k_norm) {
+#pragma unroll
+            for (int i = 0; i < D; ++i) x[i] *= gain[lane * D + i];
+        }
         rotate(x, lane, sh.rot, pos, p.rope);
     }
     if (kind == 0) {

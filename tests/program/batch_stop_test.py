@@ -47,8 +47,15 @@ class Engine:
         self._reader = threading.Thread(target=self._drain, daemon=True)
         try:
             self._reader.start()
-            while self.read("READY").split()[0] != "READY":
-                pass
+            self.info: dict[str, str] = {}
+            while True:
+                parts = self.read("READY").split()
+                if parts[0] == "READY":
+                    break
+                if parts[0] == "INFO":
+                    for item in parts[1:]:
+                        key, _, value = item.partition("=")
+                        self.info[key] = value
         except BaseException:
             self.stop()
             raise

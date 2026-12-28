@@ -1265,6 +1265,14 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(batch_stop_test PROPERTIES TIMEOUT 600)
 endif()
 
+# Alternating long solo conversations on a Swift pack with a cache too small for two snapshots.
+if(BASALT_EXCHANGE_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME conversation_exchange_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/conversation_exchange_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_EXCHANGE_MODEL} -- ${BASALT_EXCHANGE_ARGS})
+  set_tests_properties(conversation_exchange_test PROPERTIES TIMEOUT 600)
+endif()
+
 # a pass that continues a reply takes no turn checkpoint inside it (same model variable as above)
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME reply_checkpoint_test
@@ -2474,6 +2482,11 @@ if(BUILD_TESTING)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)
   target_include_directories(prefill_pinned_copy_test PRIVATE src)
   basalt_cpu_test(NAME prefill_pinned_copy_test COMMAND prefill_pinned_copy_test)
+  add_executable(prefill_staging_test tests/models/qwen4exp/prefill/prefill_staging_test.cpp)
+  target_include_directories(prefill_staging_test PRIVATE src)
+  target_link_libraries(prefill_staging_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_staging_test COMMAND prefill_staging_test)
+  set_tests_properties(prefill_staging_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
   # the prompt path's routed-entry histogram against a host count
   add_executable(prefill_route_count_test tests/models/qwen4exp/prefill/prefill_route_count_test.cpp)
   target_link_libraries(prefill_route_count_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})

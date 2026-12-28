@@ -1,8 +1,10 @@
 """GGUF block layout, folded norms and the DFlash tap columns, independent of a downloaded checkpoint."""
+import json
 import pathlib
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -12,6 +14,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
 import museglimmer_gguf as mg  # noqa: E402
+from convert_job import Job, die  # noqa: E402
 from gguf_reader import BLOCK_GEOMETRY, GGML_TYPES  # noqa: E402
 from gguf_writer import GGUFWriter, TYPE_IDS  # noqa: E402
 
@@ -45,11 +48,76 @@ class GlimmerBlocks(unittest.TestCase):
         self.assertEqual(size, len(raw))
         return raw
 
+    def test_streamed_pack_roundtrip_and_atomic_failure(self):
+        self.plan.kv = {"general.name": "tiny", "tokenizer.ggml.model": "gpt2",
+                        "tokenizer.ggml.tokens": ["a", "b", "ab"], "tokenizer.ggml.merges": ["a b"]}
+        self.plan.norm(self.src, "norm", 32)
+        self.plan.matrix(self.src, "q", 256, 256, rotary=True)
+        self.plan.matrix(self.src, "bf", 256, 256)
+        out = self.file.with_suffix(".basalt")
+        args = SimpleNamespace(out=out, force=False)
+
+        def publish():
+            mg.MG.write_pack(args, Job, die, self.plan.kv, self.plan.items,
+                             lambda ts: dict(arch="museglimmer", gguf_kv=self.plan.kv, tensors=ts))
+
+        publish()
+        mg.verify(out, self.plan)
+        original = out.read_bytes()
+        m = mg.ModelFile(str(out))
+        tensors = json.loads(m.read("meta"))["tensors"]
+        self.assertEqual(tensors["q"]["how"], "rotary_rows")
+        self.assertEqual(tensors["bf"]["type_id"], 30)
+        self.assertEqual(m.read("gguf")[tensors["bf"]["offset"]:], self.b.tobytes())
+        with self.assertRaisesRegex(SystemExit, "--force"):
+            publish()
+        args.force = True
+        with self.file.open("r+b") as f:
+            f.truncate(self.src.start + self.src.ts["bf"].offset + 1)
+        with self.assertRaises((OSError, ValueError)):
+            publish()
+        self.assertEqual(out.read_bytes(), original)
+        self.assertEqual(list(out.parent.glob("*.partial")), [])
+        with out.open("r+b") as f:
+            f.seek(m.section_location("gguf")[1] + tensors["bf"]["offset"])
+            f.write(b"\xff")
+        with self.assertRaisesRegex(mg.S.ConvertError, "gguf: section checksum mismatch"):
+            mg.verify(out, self.plan)
     def test_rotary_moves_rows_only(self):
         self.plan.matrix(self.src, "q", 256, 256, rotary=True)
         self.assertEqual(self.plan.items[-1][1:4], ("IQ2_XXS", 16, [256, 256]))
         order = [head+i for head in (0, 128) for start in (0, 1) for i in range(start, 128, 2)]
         self.assertEqual(self.data(), self.q[order].tobytes())
+
+    def test_atx_rotary_keeps_whole_slabs_and_reorders_healed_gains(self):
+        rng = np.random.default_rng(3080)
+        w = GGUFWriter()
+        w.add('general.architecture', 'muse-glimmer')
+        gains = np.linspace(.97, 1.02, 128, dtype='<f4')
+        w.add_f32('gain', gains)
+        blobs = {}
+        for tid, size in [(128, 130), (129, 194), (130, 258), (131, 424), (155, 164), (157, 228)]:
+            ty = GGML_TYPES[tid]
+            blobs[ty] = rng.bytes(128 * size)
+            w.add_raw(ty, [512, 128], ty, blobs[ty])
+        path = self.file.with_name('compact.gguf')
+        with patch.dict(TYPE_IDS, {GGML_TYPES[t]: t for t in mg.ATX}):
+            w.write(path)
+        src = mg.Source(path, 'muse-glimmer')
+        for ty, raw in blobs.items():
+            self.plan.matrix(src, ty, 512, 128, rotary=True)
+            self.assertEqual(self.data(), raw)
+        self.plan.head_norm(src, 'gain')
+        self.assertEqual(self.data(), np.concatenate((gains[::2], gains[1::2])).tobytes())
+
+    def test_incomplete_atx_slab(self):
+        w = GGUFWriter()
+        w.add('general.architecture', 'muse-glimmer')
+        w.add_raw('output.weight', [512, 15], 'AIT2_U2_512', bytes(15 * 130))
+        with patch.dict(TYPE_IDS, {'AIT2_U2_512': 128}):
+            w.write(self.file)
+        with self.assertRaisesRegex(mg.S.ConvertError, 'whole ATX slabs'):
+            mg.Source(self.file, 'muse-glimmer')
 
     def test_gsq_rco_q2_0(self):
         # GSQ-RCO uses Q2_0 in both ordinary projections and rotary Q rows.

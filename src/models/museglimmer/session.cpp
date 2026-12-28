@@ -73,6 +73,10 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 
 }  // namespace
 
+uint64_t native_prompt_bytes(int device) {
+    return core::cuda_malloc_bytes(prefill::mmq::Context::fixup_bytes(device)) + core::cuda_malloc_bytes(4100);
+}
+
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, bool streamed) {
     const Geometry& g = pack.geo;
     const bool use_draft = drafter && g.draft.layers > 0;
@@ -89,11 +93,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
         if (sessions > 1 && !streamed) lay_shared(s, g, kRows, false, count, true, use_draft, stq_scr, pack.mx8);
     }
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0, pack.mx8));
-    if (g.native) {
-        int device = 0;
-        cudaGetDevice(&device);
-        sum += core::cuda_malloc_bytes(prefill::mmq::Context::fixup_bytes(device)) + core::cuda_malloc_bytes(4100);
-    }
+    if (g.native) sum += native_prompt_bytes(-1);
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;

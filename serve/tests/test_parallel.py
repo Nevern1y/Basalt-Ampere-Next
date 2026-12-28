@@ -922,6 +922,14 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(len(lines), 2, lines)
         self.assertTrue(all(" dl=" not in l and " acc=" in l for l in lines), lines)
 
+    def test_batch_file_counts_replace_admission_counts_and_missing_is_unknown(self):
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e._parse_done("DONE 1 10 1.0 2.0 length 0 0 0 3 8 0 5 0.0 10 0 1")
+        e._bdone_last("BDONE 0 30 stop 9.0 20 40 6 90 100 20 7".split())
+        self.assertEqual(e.last["file_reads"], 7)
+        e._bdone_last("BDONE 0 30 stop 9.0 20 40 6 90 100 20".split())
+        self.assertNotIn("file_reads", e.last)
+
     def test_windows_of_a_request_in_several_runs_add_up(self):
         e = ProcessEngine("missing-executable", [], lazy=True)
         e.batch = 2

@@ -71,9 +71,6 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::seq)& seq = chunk.seq;
     decltype(Chunk::seq_start)& seq_start = chunk.seq_start;
     decltype(Chunk::consumed)& consumed = chunk.consumed;
-    decltype(Chunk::a_issued)& a_issued = chunk.a_issued;
-    decltype(Chunk::a_consumed)& a_consumed = chunk.a_consumed;
-    decltype(Chunk::a_stop)& a_stop = chunk.a_stop;
     decltype(Chunk::iss_ms)& iss_ms = chunk.iss_ms;
     decltype(Chunk::iss_streamed)& iss_streamed = chunk.iss_streamed;
     decltype(Chunk::iss_dma)& iss_dma = chunk.iss_dma;
@@ -181,9 +178,6 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::seq)& seq = experts.seq;
     decltype(Experts::seq_start)& seq_start = experts.seq_start;
     decltype(Experts::consumed)& consumed = experts.consumed;
-    decltype(Experts::a_issued)& a_issued = experts.a_issued;
-    decltype(Experts::a_consumed)& a_consumed = experts.a_consumed;
-    decltype(Experts::a_stop)& a_stop = experts.a_stop;
     decltype(Experts::iss_ms)& iss_ms = experts.iss_ms;
     decltype(Experts::iss_streamed)& iss_streamed = experts.iss_streamed;
     decltype(Experts::iss_dma)& iss_dma = experts.iss_dma;

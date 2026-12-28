@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -103,6 +104,11 @@ int main() {
 #endif
 #ifdef BASALT_MODEL_MUSEGLIMMER
     expect("museglimmer", true);
+    if (const char* path = std::getenv("BASALT_MUSEGLIMMER_PACK")) {
+        const auto actual = models::check_pack(path);
+        check(actual.code.empty() && actual.arch == "museglimmer" && !actual.single_gpu,
+              ("the native launcher admits the Muse pack for a layer split: " + actual.error).c_str());
+    }
 #else
     expect("museglimmer", false);
 #endif

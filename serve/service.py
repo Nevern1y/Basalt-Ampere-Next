@@ -1153,6 +1153,9 @@ class Service(ServiceThink):
         processed = min(max(int(s["read"]), cache), total) if s.get("read") is not None else cache
         return {"total": total, "cache": cache, "processed": processed, "time_ms": int(s.get("ms") or 0)}
 
+    def _resident(self, loaded: bool) -> bool:
+        return loaded and not self.loading and getattr(self.engine, "asleep", False) is not True
+
     def metrics(self, include_slots: bool = False) -> dict:
         """GET /metrics: engine facts, live state, recent requests, hardware and speed history."""
         account = self.accounting
@@ -1168,13 +1171,14 @@ class Service(ServiceThink):
             totals_with_cost(totals, account.cost_input_per_million, account.cost_output_per_million,
                              account.cost_cache_write_per_million, account.cost_cache_hit_per_million)
         busy = bool(s.get("busy"))
+        loaded = self.loaded()
         if self.loading:
             state = "loading"
         elif busy and s.get("first_token") is None and not decoding:
             state = "reading"
         elif busy:
             state = "generating"
-        elif not self.loaded():
+        elif not loaded:
             state = "unloaded"
         elif getattr(self.engine, "asleep", False) is True:
             state = "asleep"
@@ -1189,7 +1193,11 @@ class Service(ServiceThink):
                 "tok_s": round(self._tok_s(), 1) if state == "generating" else None,
                 "phase": s.get("phase") if busy else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if busy else None}
-        info = dict(getattr(self.engine, "info", {}) or {})
+        # The sampler outlives the child. Never subtract an old process's allocations
+        # from current machine totals (also during a failed start or driver sleep).
+        resident = self._resident(loaded)
+        facts = getattr(self.engine, "info", {}) or {}
+        info = dict(facts) if resident else {k: facts[k] for k in ("version", "commit") if k in facts}
         experts_total = info.get("spill_total")          # every routed (layer, expert) pair, on the SSD or not
         spill = spill_of(info)
         cards, l3 = engine_facts(info)
@@ -1201,12 +1209,12 @@ class Service(ServiceThink):
         with self.status_lock:
             self._drop_stale_best()
             best = {k: dict(v) for k, v in self.best.items()}
-        console = getattr(self.engine, "console", None)
-        return {**({"slots": rows if self.loaded() else []} if include_slots else {}),
+        console = getattr(self.engine, "console", None) if resident else None
+        return {**({"slots": rows if resident else []} if include_slots else {}),
                 "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
-                "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
+                "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}) if resident else {},
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 
@@ -1271,9 +1279,10 @@ class Service(ServiceThink):
         images = self.vision is not None
         loaded = self.loaded()
         serving = max(1, int(getattr(self.engine, "batch", 0) or 0))
-        info = getattr(self.engine, "info", {}) or {}
+        resident = self._resident(loaded)
+        info = (getattr(self.engine, "info", {}) or {}) if resident else {}
         actual = None
-        if loaded:
+        if resident:
             # The suffix lookup can widen a verifier beyond the requested draft window.
             # A one-row verifier means plain decode, not a one-token drafter.
             width = info.get("spec")
@@ -1295,7 +1304,7 @@ class Service(ServiceThink):
             "cache_max_tokens": ctx,
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)
             "context": {"native": ctx, "max_positions": ctx,
-                        "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling")},
+                        "elastic_kv_ceiling": info.get("elastic_kv_ceiling")},
             "concurrency": {"serving": serving, "requested": self.requested_slots,
                             **self.scheduler()},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
@@ -1303,7 +1312,7 @@ class Service(ServiceThink):
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
-            "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
+            "vram": dict(info.get("vram") or {},
                          elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic")),
                          **self.vram_state()),
             "machine": {
@@ -2243,7 +2252,8 @@ class Service(ServiceThink):
                             routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
-                            ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
+                            ssd_share = round(min(last["file_reads"], last["lookups"] - last["hits"]) / routed, 6) \
+                                if last.get("file_reads") is not None and routed and last.get("lookups") is not None else None
                             seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read
                             account = self.accounting
                             account.requests_done += 1

@@ -98,6 +98,7 @@ int run() {
     src.homes_commit();
     require(src.has_resident(1, 3) && src.equals_file(1, 3, src.blob(1, 3)), "a homed expert reads its file bytes");
     uint64_t homed = src.homes_bytes();
+    require(src.host_storage_bytes() == src.resident_bytes() + homed, "resize homes missing from host storage");
     require(homed >= (uint64_t) give.size() * blob && homed > (192ull << 20), "several regions were taken");
 
     // every expert but each 20th goes back into a slot: the regions with a survivor stay, an empty one is returned
@@ -108,6 +109,7 @@ int run() {
     }
     const uint64_t returned = src.homes_reclaim();
     require(returned > 0 && src.homes_bytes() + returned == homed, "a region with no expert was not returned");
+    require(src.host_storage_bytes() + returned == src.resident_bytes() + homed, "released homes still charged");
     homed -= returned;
     require(src.homes_bytes() > (96ull << 20), "regions with a survivor were freed");
 

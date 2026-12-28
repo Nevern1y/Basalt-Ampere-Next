@@ -22,10 +22,26 @@ int64_t QfnEngine::gpu_slots() const {
 
 // the experts each card holds: the main card's cache, each layer split stage's, each tier card's
 std::vector<basalt::model::ModelSession::CardExperts> QfnEngine::cards_experts() {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-    std::vector<basalt::model::ModelSession::CardExperts> out{{dev, (int64_t) xcache.slots(), (uint64_t) xcache.mapped_bytes()}};
-    for (const auto& st : stages) out.push_back({st->dev, (int64_t) st->cache.slots(), (uint64_t) st->cache.mapped_bytes()});
+    std::vector<basalt::model::ModelSession::CardExperts> out;
+    const auto add = [&](int dev, const core::ExpertCache& cache, const core::SessionState& solo, size_t stage, double link) {
+        const auto bytes = [](const core::SessionState& s) { return s.fixed_state_bytes + core::session_kv_mapped_bytes(s); };
+        uint64_t kv = bytes(solo);
+        if (!bslot_ss.empty())
+            for (const auto& slot : bslot_ss[stage]) if (slot.get() != &solo) kv += bytes(*slot);
+        // A diagnostic split may put several stages on the same physical device.
+        for (auto& c : out) if (c.device == dev) {
+            c.slots += cache.slots();
+            c.bytes += cache.mapped_bytes();
+            c.kv_bytes += (int64_t) kv;
+            return;
+        }
+        out.push_back({dev, cache.slots(), (uint64_t) cache.mapped_bytes(), (int64_t) kv, link});
+    };
+    add(0, xcache, ss, 0, main_link_gbps);
+    for (size_t i = 0; i < stages.size(); ++i) {
+        const auto& st = *stages[i];
+        add(st.dev, st.cache, st.ss, i + 1, 0);
+    }
     if (peer.valid()) out.push_back({peer.device(), (int64_t) peer.cache().slots(), (uint64_t) peer.cache().mapped_bytes()});
     for (const auto& xpe : xpeers)
         if (xpe->valid()) out.push_back({xpe->device(), (int64_t) xpe->cache().slots(), (uint64_t) xpe->cache().mapped_bytes()});
@@ -198,11 +214,12 @@ std::string QfnEngine::info_words() {
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     // "Experts in VRAM" is every stage's cache, not one card's.  The caches hold disjoint pairs, so they add.
-    const int64_t slots_primary = (int64_t) xcache.slots();
-    const int64_t mib_primary = (int64_t) (xcache.bytes() >> 20);
+    const auto cards = cards_experts();
+    const int64_t slots_primary = cards.front().slots;
+    const int64_t mib_primary = (int64_t) (cards.front().bytes >> 20);
     const int64_t slots_all = gpu_slots();
-    int64_t mib_all = mib_primary;
-    for (const auto& st : stages) mib_all += (int64_t) (st->cache.bytes() >> 20);
+    int64_t mib_all = 0;
+    for (const auto& card : cards) mib_all += (int64_t) (card.bytes >> 20);
     char line[1200];
     std::snprintf(line, sizeof line,
                   "kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
@@ -224,8 +241,7 @@ std::string QfnEngine::info_words() {
                   (long long) o.conversation_cache_min_free_mib, o.conversation_cache_min_tokens, (long long) o.tail_role_token,
                   o.vram_elastic && xcache.segmented() ? 1 : 0,
                   // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
-                  (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
-                                             : basalt::kernels::cpu::expert_layout().total) >> 20));
+                  (long long) ((srcp == &src ? src.host_storage_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20));
     return line;
 }
 

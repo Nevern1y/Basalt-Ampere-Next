@@ -272,6 +272,22 @@ int main() {
         std::printf("no GPU: skipped\n");
         return 77;
     }
+    // Two deferred commits, distinct positions and a non-vector-aligned tail, without a host fence between them.
+    constexpr int first = 256, tail = 17;
+    std::vector<int32_t> pos(3 * (first + tail));
+    int32_t* device = nullptr;
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaMalloc(&device, pos.size() * sizeof(int32_t)) != cudaSuccess) return 1;
+    mg::draft_positions(device, first, 2047, stream);
+    mg::draft_positions(device + 3 * first, tail, 65519, stream);
+    if (cudaStreamSynchronize(stream) != cudaSuccess ||
+        cudaMemcpy(pos.data(), device, pos.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
+    cudaFree(device);
+    cudaStreamDestroy(stream);
+    for (int i = 0; i < first + tail; ++i)
+        for (int axis = 0; axis < 3; ++axis)
+            if (pos[3 * i + axis] != (i < first ? 2047 + i : 65519 + i - first)) return 1;
     std::mt19937 g(7);
     for (int rows : {1, 2, 3, 5, 8, 16, 64, 2048}) glue(rows, g);
     for (int rows : {1, 3, 4, 6, 16})

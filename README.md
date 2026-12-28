@@ -10,7 +10,9 @@
   <a href="#download"><strong>Download</strong></a> &nbsp; · &nbsp;
   <a href="#quick-start">Quick start</a> &nbsp; · &nbsp;
   <a href="docs/compatibility.md">Supported models</a> &nbsp; · &nbsp;
-  <a href="docs/building.md">Build from source</a>
+  <a href="docs/building.md">Build from source</a> &nbsp; · &nbsp;
+  <a href="#contributors">Contributors</a> &nbsp; · &nbsp;
+  <a href="#community-testers">Community Testers</a>
 </p>
 
 <p align="center">
@@ -52,11 +54,12 @@ Basalt Ampere Next builds **10 native CUDA adapters** (`BASALT_MODELS=all`). The
 | :--- | :--- | :--- | :--- |
 | **Qwen4-35B-A3B** | `qwen4exp` | Swift Q4_K, NVFP4 (v3 sidecar), `experts.layout v8`, DFlash2 / MTP, vision | **Verified locally** |
 | **Inkling-2-Mini** | `inkling2` | NVFP4-MX8, dynamic RAM spill, DSpark (`spec=16`), vision, checkpoints | **Verified locally** |
-| **Muse Glimmer 1.5 30B** | `museglimmer` | Streamed dense weights, NVFP4 / MXFP8 / STQ (`PAIR1`), DFlash 2, vision, split up to 8 GPUs | STQ tested on one RTX 3080 |
+| **Muse Glimmer 1.5 30B** | `museglimmer` | Streamed dense weights, NVFP4 / MXFP8 / STQ (`PAIR1`), [native GGUF import](docs/model-file/museglimmer.md#atx-compact-gguf), DFlash 2, vision, split up to 8 GPUs | STQ and ATX Compact on one RTX 3080 · [community split report](#contributors) |
 | **Qwen3.8-Flash-Next** | `qwen4exp` | 262K+ YaRN, MTP, vision, MoE tiering | Compiled · Needs testing |
 | **Qwen3.6-35B-A3B** | `qwen35moe` | 262K, MTP, vision, resident MoE | Compiled · Needs testing |
 | **Qwen3.8-27B** | `qwen35` | 262K, DFlash2 / MTP, vision, dense | Compiled · Needs testing |
-| **Gemma 4** (12B / 26B-A4B / 31B) | `gemma4` | 262K, assistant drafter, F8 scales, vision (26B/31B) | Compiled · Needs testing |
+| **Gemma 4 26B-A4B NVFP4-F8** | `gemma4` | Text generation, FP16 KV, assistant drafter (`--spec 7`) on Windows beta.2 | [**Community verified — RTX 3060 12 GB**](docs/compatibility.md#gemma-4-on-rtx-3060) |
+| **Gemma 4** (12B / 31B) | `gemma4` | 262K, assistant drafter, F8 scales, vision (31B) | Compiled · Needs testing |
 | **DeepSeek-V4.1-Flash** | `deepseek41` | 1M, DSpark, Engram, DSML tools, vision | Compiled · Needs testing |
 | **Hy4-flash** | `hy4flash` | 1M, DFly2, MLA + sliding window, vision | Compiled · Needs testing |
 | **ERNIE-5.5-Flash** | `ernie55` | 1M, DSpark, HCA + MLA-DSA, XML tools | Compiled · Needs testing |
@@ -66,11 +69,11 @@ Basalt Ampere Next builds **10 native CUDA adapters** (`BASALT_MODELS=all`). The
 
 - **Qwen4-35B-A3B** (`qwen4exp`) — Swift Q4_K and public NVFP4 (`e986e975`) via Basalt v3 zero-copy sidecar, `experts.layout v8` mixed-quant kernel parity, DFlash2 and MTP drafting, vision, cancellation, and prefix reuse. MXFP8 is verified on real expert blobs (not full-pack generation yet); Qwen4 STQ still awaits full-weight testing.
 - **Inkling-2-Mini** (`inkling2`) — NVFP4-MX8 with dynamic RAM spill, DSpark (`spec=16`), vision with VRAM return, and checkpoint round-trip verification.
-- **[Muse Glimmer 1.5 30B](docs/models/museglimmer.md)** (`museglimmer`) — Unbound STQ 3.50 / Attn4.00, streamed projections, INT8 KV, DFlash 2, dynamic vision, cancellation and prefix reuse. This does not validate every pack, the maximum context or multi-GPU execution.
+- **[Muse Glimmer 1.5 30B](docs/models/museglimmer.md)** (`museglimmer`) — Unbound STQ 3.50 / Attn4.00 with INT8 KV, DFlash 2 and dynamic vision. The [ATX Compact import](docs/model-file/museglimmer.md#atx-compact-gguf) is a separate **source build** feature, tested with text, FP16 KV, 64K context and no drafter. It is not in the beta.3 downloads.
 
 ### Compiled, not yet verified on full weights
 
-- **Qwen3.8-Flash-Next** (`qwen4exp`), **Qwen3.6-35B-A3B** (`qwen35moe`), **Qwen3.8-27B** (`qwen35`), **Gemma 4** 12B / 26B-A4B / 31B (`gemma4`), **DeepSeek-V4.1-Flash** (`deepseek41`), **Hy4-flash** (`hy4flash`), **ERNIE-5.5-Flash** (`ernie55`), and **GLM-5.3-Flash** (`glm5next`).
+- **Qwen3.8-Flash-Next** (`qwen4exp`), **Qwen3.6-35B-A3B** (`qwen35moe`), **Qwen3.8-27B** (`qwen35`), **Gemma 4** 12B / 31B (`gemma4`), **DeepSeek-V4.1-Flash** (`deepseek41`), **Hy4-flash** (`hy4flash`), **ERNIE-5.5-Flash** (`ernie55`), and **GLM-5.3-Flash** (`glm5next`).
 - These adapters compile cleanly and pass unit/header/index checks, but have **not** yet been verified end-to-end on full weights on our single RTX 3080 10 GB test bench.
 
 ### Planned (not yet native)
@@ -131,8 +134,23 @@ The dashboard and API are shared. Only `.basalt` packs use the native engine. Fo
 
 [Model compatibility](docs/compatibility.md) · [GPU configuration](docs/configuration/gpus.md) · [Build and test](docs/building.md) · [Report your GPU](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/new?template=hardware.yml)
 
+## Contributors
+
+Thanks to the people who brought hardware we don't have on our test bench, shared reproducible results and contributed the fixes.
+
+| Contributor | Contribution | Test system |
+| :--- | :--- | :--- |
+| [**@Sergey-LIC**](https://github.com/Sergey-LIC) | [Pipelined Muse Glimmer prompts across two GPUs without P2P](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/4) and [fixed GGUF pack creation](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/5). Verified prefix reuse, vision and DFlash 2 on UD-Q6_K_XL. | Ubuntu 24.04 · 2 × RTX 3090 |
+| [**@sacgsxr**](https://github.com/sacgsxr) | [Fixed the Linux build and tested peer and split modes](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) on two different Ampere GPUs. | Linux · RTX 3080 12 GB + RTX 3060 12 GB |
+
+**From Sergey's [original benchmark](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/4):** overlapping prompt chunks raised prefill from 1,346 to 2,195 tokens/s on a 15.8K-token prompt with `--spec 4`. Decode stayed at about 49 tokens/s. These figures describe that two-card configuration, not a single RTX 3080 or the ATX pack.
+
+## Community Testers
+
+Thank you, [**@bassi-corner**](https://github.com/bassi-corner), for [testing Gemma 4 26B-A4B NVFP4-F8 on an RTX 3060 12 GB](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/6) and sharing the expert placement, per-task timings and checkpoint warning. This Windows beta.2 report covers text generation on that machine. We have not run the full Gemma pack on our RTX 3080.
+
 ## Credits and license
 
-Maintained independently by [Nevern1y](https://github.com/Nevern1y). Built on [BasaltFit-Ampere](https://github.com/migk153/BasaltFit-Ampere/tree/24c93d645bda8424a81d4783cd6bd27a9692b0e2), [Basalt-RTX40](https://github.com/FahadAlAlawi/basalt-RTX40) and [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo. Thanks to [@sacgsxr](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) for Linux fixes and dual-GPU testing.
+Maintained independently by [Nevern1y](https://github.com/Nevern1y). Built on [BasaltFit-Ampere](https://github.com/migk153/BasaltFit-Ampere/tree/24c93d645bda8424a81d4783cd6bd27a9692b0e2), [Basalt-RTX40](https://github.com/FahadAlAlawi/basalt-RTX40) and [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo.
 
 [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES) · [NVIDIA CUDA terms](https://docs.nvidia.com/cuda/eula/index.html). Model weights have separate licenses.

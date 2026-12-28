@@ -135,21 +135,55 @@ void Runtime::stats_tick(bool force) {
     std::vector<uint8_t> homes;
     std::vector<uint32_t> routed;
     if (expert_map(total, homes, routed)) out += ConsoleStats::map_line(total, homes, routed);
-    std::string cards;
-    for (const CardFacts& c : card_facts()) {
-        char bus[32] = {}, gbps[32] = "-";
-        if (cudaDeviceGetPCIBusId(bus, sizeof bus, c.device) != cudaSuccess) continue;
-        if (c.h2d_gbps > 0) std::snprintf(gbps, sizeof gbps, "%.1f", c.h2d_gbps);
-        cards += (cards.empty() ? "" : ";") + std::string(bus) + "/" + std::to_string(c.expert_slots) + "/" + gbps + "/" +
-                 std::to_string(c.expert_bytes >> 20) + "/" + (c.kv_bytes >= 0 ? std::to_string(c.kv_bytes >> 20) : "-");
-    }
-    if (!cards.empty() && cards != cards_sent_) {
-        cards_sent_ = cards;
-        out += "INFO cards=" + cards + "\n";
-    }
+    append_placement(out);
     if (out.empty()) return;
     std::fputs(out.c_str(), stdout);
     std::fflush(stdout);
+}
+
+void Runtime::append_placement(std::string& out) {
+    const auto host = slot_session(0).host_memory();
+    std::string ram;
+    if (host.experts >= 0) ram += " ram_experts_mib=" + std::to_string(host.experts >> 20);
+    if (host.kv >= 0) ram += " ram_kv_mib=" + std::to_string(host.kv >> 20);
+    if (!ram.empty() && ram != host_sent_) {
+        host_sent_ = ram;
+        out += "INFO" + ram + "\n";
+    }
+    const auto devices = card_facts();
+    std::string cards;
+    for (const CardFacts& c : devices) {
+        char bus[32] = {}, gbps[32] = "-";
+        if (cudaDeviceGetPCIBusId(bus, sizeof bus, c.device) != cudaSuccess) continue;
+        if (c.h2d_gbps > 0) std::snprintf(gbps, sizeof gbps, "%.1f", c.h2d_gbps);
+        cards += (cards.empty() ? "" : ";") + std::string(bus) + "/" + std::to_string(c.slots) + "/" + gbps + "/" +
+                 std::to_string(c.bytes >> 20) + "/" + (c.kv_bytes >= 0 ? std::to_string(c.kv_bytes >> 20) : "-");
+    }
+    if (!cards.empty() && cards != cards_sent_) {
+        cards_sent_ = cards;
+        // DXGI reports this process, NVML reports the whole card. Query DXGI only
+        // on placement changes, never once per decode window or dashboard client.
+        std::string local;
+        int64_t slots = 0;
+        uint64_t mib = 0;
+        for (const auto& c : devices) {
+            slots += c.slots;
+            mib += c.bytes >> 20;
+            if constexpr (platform::kBoundHostRegistration) {
+                cudaDeviceProp prop{};
+                char bus[32]{};
+                uint64_t room = 0, used = 0;
+                std::string note;
+                if (cudaGetDeviceProperties(&prop, c.device) == cudaSuccess &&
+                    cudaDeviceGetPCIBusId(bus, sizeof bus, c.device) == cudaSuccess &&
+                    platform::pin_budget(room, note, prop.luid, prop.luidDeviceNodeMask, false, true, &used))
+                    local += (local.empty() ? "" : ";") + std::string(bus) + "/" + std::to_string(used >> 20);
+            }
+        }
+        out += "INFO cards=" + cards + " local_mib=" + local + " expert_slots=" + std::to_string(slots) +
+               " expert_cache_mib=" + std::to_string(mib) + " expert_slots_primary=" + std::to_string(devices.front().slots) +
+               " expert_cache_primary_mib=" + std::to_string(devices.front().bytes >> 20) + "\n";
+    }
 }
 
 Flow Runtime::dispatch() {

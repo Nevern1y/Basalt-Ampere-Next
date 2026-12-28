@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "stream_copy.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -49,12 +50,12 @@ struct Stager {
     std::vector<Job> jobs;
     std::unique_ptr<std::atomic<int>[]> ready;
     size_t ready_cap = 0;
-    // gen << 32 | n << 16 | next index: a claim is a CAS on the generation it woke for (a thread late from the
-    // previous layer can never take a job of this one)
-    std::atomic<uint64_t> head{0};
-    std::atomic<int> issued{0}, active{0};
-    std::atomic<bool> abort{false};
-    uint32_t gen = 0;
+    // A worker joins a generation under mu, not once per expert. finish drains
+    // all members before start can recycle jobs, buffers or completion flags.
+    std::atomic<size_t> next{0};
+    StreamProgress issued;
+    uint64_t gen = 0;
+    size_t active = 0;
     bool quit = false;
     std::mutex mu;
     std::condition_variable cv;
@@ -74,7 +75,7 @@ struct Stager {
                 pageable[(size_t) i].resize(blob_bytes);
                 buf[i] = pageable[(size_t) i].data();
             }
-            if (cudaEventCreateWithFlags(&dma_done[i], cudaEventDisableTiming) != cudaSuccess) return false;
+            if (cudaEventCreateWithFlags(&dma_done[i], cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) return false;
         }
         for (int t = 0; t < nthreads; ++t) threads.emplace_back([this] { work(); });
         return true;
@@ -92,27 +93,21 @@ struct Stager {
     }
     void work() {
         cudaSetDevice(device);
-        uint32_t seen = 0;
+        uint64_t seen = 0;
         for (;;) {
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [&] { return quit || gen != seen; });
                 if (quit) return;
                 seen = gen;
+                if (issued.cancelled()) continue;  // finish may have drained before this thread woke
+                ++active;
             }
             for (;;) {
-                active.fetch_add(1, std::memory_order_acq_rel);
-                const int j = claim(seen);
-                if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
-                const int b = j % kRing;
-                if (j >= kRing)   // job j - kRing's DMA from this buffer is queued
-                    while (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing)
-                        std::this_thread::yield();
-                if (abort.load(std::memory_order_acquire)) {
-                    active.fetch_sub(1, std::memory_order_acq_rel);
-                    break;
-                }
-                // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
+                const size_t j = next.fetch_add(1, std::memory_order_relaxed);
+                if (j >= jobs.size() || !issued.wait_for(j < (size_t) kRing ? 0 : j - kRing + 1)) break;
+                const size_t b = j % kRing;
+                // Wait for completion, too. For the first ring this is the previous generation's last DMA from
                 // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
                 // was a ring entry the routing skipped (an event never recorded returns at once)
                 cudaEventSynchronize(dma_done[b]);
@@ -124,10 +119,12 @@ struct Stager {
                     if (a < jobs.size() && jobs[a].fd < 0) basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
                     std::memcpy(buf[b], jb.src, jb.bytes);
                 }
-                ready[(size_t) j].store(1, std::memory_order_release);
+                ready[j].store(1, std::memory_order_release);
+                ready[j].notify_one();
                 core::progress_beat();   // an expert's blob is on its way: the drive is behind us, not stopped
-                active.fetch_sub(1, std::memory_order_acq_rel);
             }
+            std::lock_guard<std::mutex> lock(mu);
+            if (--active == 0) cv.notify_all();
         }
     }
     static bool read_file(const Job& jb, uint8_t* dst) {
@@ -140,15 +137,6 @@ struct Stager {
             done += (size_t) n;
         }
         return true;
-    }
-    int claim(uint32_t g) {
-        uint64_t cur = head.load(std::memory_order_acquire);
-        for (;;) {
-            if ((uint32_t) (cur >> 32) != g) return -1;
-            const int n = (int) ((cur >> 16) & 0xffff), j = (int) (cur & 0xffff);
-            if (j >= n) return -1;
-            if (head.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire)) return j;
-        }
     }
     /// A layer's jobs; the previous layer's are finished (finish()).
     void start(std::vector<Job>&& js) {
@@ -166,27 +154,26 @@ struct Stager {
             else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
         }
         while (any_file && (int) threads.size() < kIoThreads) threads.emplace_back([this] { work(); });
-        abort.store(false, std::memory_order_relaxed);
-        issued.store(0);
+        next.store(0, std::memory_order_relaxed);
+        issued.reset();
         ++gen;
-        head.store((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16, std::memory_order_release);
         cv.notify_all();
     }
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+        ready[(size_t) j].wait(0, std::memory_order_acquire);
         return buf[j % kRing];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     void issued_one(int j, cudaStream_t copy) {
         cudaEventRecord(dma_done[j % kRing], copy);
-        issued.store(j + 1, std::memory_order_release);
+        issued.publish((size_t) j + 1);
     }
     /// No job is running after this (the end of a layer, or an early return in the middle of one).
     void finish() {
-        head.store((uint64_t) gen << 32, std::memory_order_release);   // n = 0: nothing more to claim
-        abort.store(true, std::memory_order_release);
-        while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+        std::unique_lock<std::mutex> lock(mu);
+        issued.cancel();
+        cv.wait(lock, [&] { return active == 0; });
     }
 };
 // A stager job for the expert's blob `b`: read from the model file when that is where it lives.

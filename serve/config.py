@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from serve import ROOT
+from serve.engine.flags import checkpoint_base_mib
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.console import tagged
@@ -278,13 +279,14 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
 SCENARIOS = ("agent", "interactive", "low-ram", "benchmark")
 
 
-def scenario_flags(name: str, physical_mib: int, available_mib: int) -> dict[str, int]:
-    """Limits, not allocations. Native admission also checks free RAM on every handoff."""
+def scenario_flags(name: str, physical_mib: int, available_mib: int) -> dict[str, int | str]:
+    """Only scenario defaults opt in to native sizing. An explicit numeric pool stays a cap."""
     if name == "benchmark":
         return {"prompt-cache": 0, "checkpoint-pool-mib": 0, "conversation-cache-mib": 0,
                 "conversation-cache-slots": 0, "conversation-cache-disk-mib": 0}
+    pool = f"auto:{checkpoint_base_mib(name)}"
     if name == "low-ram":
-        return {"prompt-cache": 2, "checkpoint-pool-mib": 384, "prompt-cache-root": 2048,
+        return {"prompt-cache": 2, "checkpoint-pool-mib": pool, "prompt-cache-root": 2048,
                 "conversation-cache-mib": 0, "conversation-cache-slots": 0}
     agent = name == "agent"
     # Preserve the core's own RAM floor. Keep room for the incoming image while
@@ -293,7 +295,7 @@ def scenario_flags(name: str, physical_mib: int, available_mib: int) -> dict[str
     room = max(0, available_mib - floor)
     budget = min(8192, physical_mib // 8, room // 4) if agent else min(1024, physical_mib // 32, room // 8)
     slots = min(3 if agent else 1, budget // 256)
-    return {"prompt-cache": 3, "checkpoint-pool-mib": 512, "prompt-cache-root": 2048,
+    return {"prompt-cache": 3, "checkpoint-pool-mib": pool, "prompt-cache-root": 2048,
             "conversation-cache-mib": budget if slots else 0, "conversation-cache-slots": slots,
             "conversation-cache-min-free-mib": floor,
             "conversation-cache-min-tokens": 4096 if agent else 16384}

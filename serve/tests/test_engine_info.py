@@ -35,6 +35,23 @@ class EngineInfo(unittest.TestCase):
     def test_the_facts_parse_as_numbers_where_they_are(self):
         self.assertEqual(info_facts("INFO a=1 b=-2 kv=int8 c=\n"), {"a": 1, "b": -2, "kv": "int8", "c": ""})
 
+    def test_restarted_worker_does_not_inherit_unreported_allocations(self):
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d) / "engine.py"
+            script.write_text(FAKE.replace("INFO engine=fake", "INFO engine=fake cards=0:1:0.0/1286/-/2570/754 spill_experts=6681"), encoding="utf-8")
+            real = subprocess.Popen
+            with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script)], **kw)):
+                engine = ProcessEngine("basalt", [])
+                try:
+                    self.assertEqual(engine.info["spill_experts"], 6681)
+                    script.write_text(FAKE, encoding="utf-8")
+                    engine.restart()
+                    self.assertNotIn("cards", engine.info)
+                    self.assertNotIn("spill_experts", engine.info)
+                    self.assertEqual(engine.known_ctx, 4096)
+                finally:
+                    engine.close()
+
     def test_a_later_info_line_updates_the_fact_and_stays_out_of_the_reply(self):
         with tempfile.TemporaryDirectory() as d:
             script, log = Path(d) / "fake_engine.py", Path(d) / "engine.log"

@@ -25,6 +25,11 @@ void check(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
+__global__ void draft_positions_kernel(int32_t* out, int rows, int32_t first) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < rows) out[3 * row] = out[3 * row + 1] = out[3 * row + 2] = first + row;
+}
+
 // The block's sum of v (every thread gets it), in a fixed order.
 template <int T = kThreads>
 __device__ float block_sum(float v) {
@@ -288,6 +293,12 @@ __global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int6
 }
 
 }  // namespace
+
+void draft_positions(int32_t* out, int rows, int64_t first, void* stream) {
+    if (rows <= 0) return;
+    draft_positions_kernel<<<(rows + kThreads - 1) / kThreads, kThreads, 0, (cudaStream_t) stream>>>(out, rows, (int32_t) first);
+    check("draft positions");
+}
 
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
                 float* out, void* stream, bool norm) {

@@ -125,6 +125,13 @@ int main(int argc, char** argv) {
     Pack pack;
     std::string err;
     if (!open_pack(path, pack, err)) return std::fprintf(stderr, "open: %s\n", err.c_str()), 1;
+    if (pack.geo.native && !pack.file.meta().get("gguf_kv")->get("museglimmer.vision.block_count")) {
+        for (const auto& [name, tensor] : pack.tensors) {
+            if (name.starts_with("v.")) return std::fprintf(stderr, "vision weights without geometry\n"), 1;
+        }
+        std::printf("skip: this GGUF was packed without a vision projector\n");
+        return 77;
+    }
     Geometry g;
     if (!read_geometry(*pack.file.meta().get("gguf_kv"), pack.geo.n_embd, pack.geo.rms_eps, g, err))
         return std::fprintf(stderr, "geometry: %s\n", err.c_str()), 1;

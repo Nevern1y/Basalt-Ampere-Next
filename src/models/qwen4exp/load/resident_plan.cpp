@@ -1,6 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "basalt/core/checkpoint_transfer.hpp"
+#include "../../../program/serve/session_engine.hpp"
 #include "context.hpp"
 #include "../serve/checkpoint_layout.hpp"
 
@@ -174,20 +174,17 @@ int resident_plan(Context& context) {
                 for (int b = 0; ok && b < 2; ++b)
                     ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
         }
-        if (ok && o.serve && o.prompt_cache > 0) {
+        if (!ok) return fatal_start_error("out of host memory for the prompt path's buffers");
+        if (o.serve && o.prompt_cache > 0) {
             size_t bytes = basalt::models::qwen4exp::serve::slot_checkpoint_bytes(ss, g, *context.dflash2);
-            for (size_t i = 0; i < stages.size(); ++i) bytes += basalt::core::conversation_checkpoint_bytes(stages[i]->ss, g);
-            const size_t pool = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
-                                                                              o.prompt_cache, o.batch);
-            if (pool == 0)
-                return fatal_start_error("--checkpoint-pool-mib " + std::to_string(o.checkpoint_pool_mib) +
-                                         " fits fewer than two checkpoints of this model (" +
-                                         std::to_string((bytes + (1u << 20) - 1) >> 20) +
-                                         " MiB each): raise it, or turn checkpoints off with --prompt-cache 0");
-            // Reserve packed snapshots, not separate GDN blocks too small for the shared server to reuse.
-            ok = basalt::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1, &basalt::core::kCheckpointPin);
+            for (const auto& stage : stages) {
+                const size_t part = basalt::core::conversation_checkpoint_bytes(stage->ss, g);
+                if (part > SIZE_MAX - bytes) return fatal_start_error("checkpoint size overflows across stages");
+                bytes += part;
+            }
+            if (!basalt::program::serve::reserve_checkpoint_pool(o, bytes, err)) return fatal_start_error(err);
+            if (bytes >= basalt::core::CheckpointBytes::allocator_type::kMinBytes) o.checkpoint_block_bytes = bytes;
         }
-        if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
     }
     // the GPU cache's last slots are lent to the prompt path (and the elastic KV): their experts are kept in RAM too
     int64_t lend_from = -1;

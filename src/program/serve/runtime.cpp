@@ -209,7 +209,7 @@ void Runtime::note_state_refused(const char* what, const std::string& why) {
 
 bool Runtime::slot_turn_checkpoint(int b) {
     BSlot& sl = bs[(size_t) b];
-    if (o.prompt_cache <= 0) return true;
+    if (!check_pool) return true;
     ckd_finish();   // the save before this one lands first
     ConvCheckpoint c;
     if (!capture_check(slot_session(b), sl.p, ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c)) {
@@ -257,7 +257,7 @@ void Runtime::trim_check_pool() {
         }
         const size_t most = basalt::program::conv_cache::pool_most(o.prompt_cache, o.batch);
         if (held <= most && (check_bytes == 0 || held_bytes <= check_pool * check_bytes)) return;
-        const auto [chain, at] = basalt::program::conv_cache::pool_victim(stamps);
+        const auto [chain, at] = basalt::program::conv_cache::pool_victim(stamps, check_pool);
         std::vector<ConvCheckpoint>& ch = *chains[chain];
         if (ckd_inflight(ch[at].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again

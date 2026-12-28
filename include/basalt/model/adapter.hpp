@@ -196,6 +196,18 @@ protected:
     ~PromptTailSession() = default;
 };
 
+/// Optional destructive handoff of an exclusively owned parked image. Growth is
+/// the additional peak over its existing buffers; nullopt declines the exchange.
+/// Refused leaves both sides intact. After an Error neither side may be reused.
+class CellExchangeSession {
+public:
+    virtual std::optional<size_t> exchange_growth(const std::vector<core::ConversationKv>& cells,
+                                                   int64_t incoming, int64_t outgoing) const = 0;
+    virtual Result exchange_cells(std::vector<core::ConversationKv>& cells, int64_t incoming, int64_t outgoing) = 0;
+protected:
+    ~CellExchangeSession() = default;
+};
+
 /// Model-owned per-conversation state (recurrent state, KV, windows).
 class ModelSession {
 public:
@@ -390,7 +402,16 @@ public:
     struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0; };
     virtual ExpertCounts expert_counts() const { return {}; }
     /// The experts each GPU holds now (CUDA ordinal, slots, their VRAM bytes); empty without routed experts.
-    struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
+    struct CardExperts {
+        int device = 0;
+        int64_t slots = 0;
+        uint64_t bytes = 0;
+        int64_t kv_bytes = -1;   ///< all slots on this device, when split across cards
+        double h2d_gbps = 0;
+    };
+    /// Model-wide allocations in host RAM. A negative value means unavailable.
+    struct HostMemory { int64_t experts = -1, kv = -1; };
+    virtual HostMemory host_memory() const { return {}; }
     virtual std::vector<CardExperts> experts_by_card() const { return {}; }
     /// Share of routed experts currently off all GPUs (0 when every expert is on a card).
     virtual double off_card_expert_share() const { return 0.0; }

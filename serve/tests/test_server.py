@@ -1579,7 +1579,7 @@ class SsdShare(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             for _ in range(2):
                 list(svc.run(tok.encode("hi"), False, None, 10, {}, threading.Event()))
-        self.assertEqual([r["ssd_share"] for r in svc.history], [0.04, None])
+        self.assertEqual([r["ssd_share"] for r in svc.history], [0.04, 0.0])
         self.assertIn("pcie=20.0%  ssd=4.0%", out.getvalue())
 
     def test_spill_in_metrics(self):

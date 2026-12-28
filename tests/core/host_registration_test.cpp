@@ -164,11 +164,14 @@ int main() {
         if (!host_vmm) std::printf("host VMM unavailable; ordinary registration tested\n");
         if (host_vmm) {
             // One expert can straddle the boundary between two physical backing allocations.
-            constexpr uint64_t boundary = 2ull << 30;
+            constexpr uint64_t boundary = vmm::kHostPieceBytes;
             RamAllocation spanning;
-            require(spanning.allocate(boundary + chunk) && spanning.allocation_pinned(), "multi-piece host mapping");
-            std::memset(spanning.data() + boundary - chunk, 0x2b, 2 * chunk);
-            roundtrip(spanning.data() + boundary - chunk, 2 * chunk, cards);
+            constexpr uint64_t extent = (2ull << 30) + chunk;
+            require(spanning.allocate(extent) && spanning.allocation_pinned(), "multi-piece host mapping");
+            for (uint64_t edge = boundary; edge < extent; edge += boundary) {
+                std::memset(spanning.data() + edge - chunk, 0x2b, 2 * chunk);
+                roundtrip(spanning.data() + edge - chunk, 2 * chunk, cards);
+            }
             int32_t* gpu = nullptr;
             ck(cudaMalloc(&gpu, 128));
             const auto* src = spanning.data() + boundary - 64;

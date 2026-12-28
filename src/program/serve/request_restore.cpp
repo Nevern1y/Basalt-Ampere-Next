@@ -307,11 +307,15 @@ Flow Request::restore() {
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
+    if (incoming) restore_t0 = Clock::now();   // an in-place restore runs inside park_current
+    Runtime::ParkTarget target{incoming ? &*incoming : nullptr,
+                               incoming && !incoming_lent && !incoming->from_slot && !from_disk, !in_live};
     if ((!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+        !runtime_.park_current(incoming || slot_source >= 0 ? 0 : resume, target)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    cells_mounted = target.mounted;
     if (slot_source >= 0) {
         const auto t0 = Clock::now();
         if (!runtime_.copy_from_slot(slot_source, slot_ck, runtime_.err)) {
@@ -353,8 +357,9 @@ Flow Request::restore() {
         }
     }
     runtime_.park_keep = -1;
-    restore_t0 = Clock::now();
+    const bool imported = incoming || slot_source >= 0;
     if (incoming) {
+        if (!cells_mounted) restore_t0 = Clock::now();
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
     }
     if (incoming && incoming_lent) {
@@ -416,6 +421,9 @@ Flow Request::restore() {
             return Flow::error;
         }
     }
+    // A disk image or another slot can bring more states than this pool allows. Mount first: trimming
+    // before checkpoint_mount could evict the very state selected for this request.
+    if (imported && !runtime_.checks.empty()) runtime_.trim_check_pool();
     draft_begin();
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since

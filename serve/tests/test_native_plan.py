@@ -40,14 +40,11 @@ class NativePlan(unittest.TestCase):
             with self.assertRaisesRegex(Problem, 'duplicate'):
                 basalt._profile(args, facts)
 
-    def test_low_ram_checkpoint_pool_fits_inkling_and_restart_skips_oom(self):
+    def test_restart_skips_deterministic_pool_and_oom_failures(self):
         from unittest import mock
-        from serve.config import scenario_flags
         from serve.engine.process import EngineStartError, ProcessEngine
-        flags = scenario_flags('low-ram', 16384, 8192)
-        self.assertEqual(flags['checkpoint-pool-mib'], 384)
-        self.assertEqual(flags['conversation-cache-mib'], 0)
-        self.assertGreaterEqual(flags['checkpoint-pool-mib'], 2 * 186)
+        self.assertTrue(ProcessEngine.is_non_retryable_start_error(
+            EngineStartError('--checkpoint-pool-mib 371 fits fewer than two checkpoints of this model')))
         # Deterministic OOM / reserve refusal must fail fast without retrying or sleeping.
         self.assertTrue(ProcessEngine.is_non_retryable_start_error(
             EngineStartError('inkling2: --vram-reserve-mib 9500 MiB cannot be met after loading')))
@@ -192,6 +189,14 @@ class NativePlan(unittest.TestCase):
         card = dict(share=1., free_mib=8000, capacity_mib=10000)
         result = budget(args, pack, meta, {}, [card], 32000, None, adapter, defaults)
         self.assertEqual(result['kv'], 'fp16')
+        host = result['phases']['host']
+        self.assertTrue(host['checkpoint_pool_auto'])
+        for scenario, enabled in [('low-ram', True), ('benchmark', False)]:
+            other = budget(Namespace(**{**vars(args), 'scenario': scenario}), pack, meta, {}, [card.copy()],
+                           32000, None, adapter, defaults)['phases']['host']
+            self.assertEqual(other['checkpoint_pool_auto'], enabled)
+            self.assertEqual(host['total_mib'] - other['total_mib'],
+                             host['checkpoint_pool_mib'] - other['checkpoint_pool_mib'])
         for flag in ('--kv', '--exp', '--adapt-swaps', '--prefill', '--short-read'):
             self.assertNotIn(flag, result['flags'])
         first = card['load_mib']

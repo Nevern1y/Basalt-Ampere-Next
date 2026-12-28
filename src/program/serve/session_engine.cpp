@@ -32,6 +32,37 @@
 
 namespace basalt::program::serve {
 
+std::optional<size_t> reserve_checkpoint_pool(const CommonOptions& o, size_t bytes, std::string& error) {
+    using Blocks = core::CheckpointBytes::allocator_type;
+    if (!bytes || o.prompt_cache <= 0) return 0;
+    const size_t held = Blocks::free_reserved(bytes);
+    std::optional<uint64_t> room;
+    if (o.checkpoint_block_bytes) {
+        room = 0;   // the expert planner has already spent the remainder
+    } else {
+        bool known = false;
+        const uint64_t budget = platform::ram_budget(&known);
+        const uint64_t headroom = platform::kRamHardFloor +
+                                  std::max<size_t>(1, o.gpus.cards.size()) * core::CheckpointDeferral::kBounceBytes;
+        if (known) room = budget > headroom ? budget - headroom : 0;
+    }
+    const auto plan = conv_cache::plan_pool((uint64_t) o.checkpoint_pool_mib << 20, o.checkpoint_pool_auto,
+                                           bytes, o.prompt_cache, o.batch, room, held);
+    if (!plan.target && !o.checkpoint_pool_auto) {
+        error = "--checkpoint-pool-mib " + std::to_string(o.checkpoint_pool_mib) +
+                " fits fewer than two checkpoints of this model (" + std::to_string(1 + ((bytes - 1) >> 20)) +
+                " MiB each): raise it, or turn checkpoints off with --prompt-cache 0";
+        return std::nullopt;
+    }
+    if (plan.add && !Blocks::reserve(bytes, plan.add, &core::kCheckpointPin)) {
+        // reserve rolled back the entire new allocation, not the blocks the loader already owns.
+        basalt::log::warn("basalt serve", "checkpoint reservation failed: out of host memory for %zu blocks of %.1f MiB",
+                          plan.add, (double) bytes / 1048576.0);
+        return held > 1 ? held - 1 : 0;
+    }
+    return plan.keep;
+}
+
 namespace {
 
 constexpr int32_t kEmbeddingsMagic = 0x31455653;
@@ -137,6 +168,10 @@ public:
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                     sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1" : "");
         kv_ceiling_note();
+        // A client can request metrics immediately after READY, before the first STATS reply.
+        std::string placement;
+        append_placement(placement);
+        std::fputs(placement.c_str(), stdout);
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
         return 0;
@@ -460,13 +495,17 @@ public:
         return sessions_[0]->expert_map(total, homes, routed);
     }
     std::vector<CardFacts> card_facts() override {
-        std::vector<CardFacts> out;
-        for (const basalt::model::ModelSession::CardExperts& c : sessions_[0]->experts_by_card())
-            out.push_back({c.device, c.slots, 0.0, c.bytes, out.empty() ? -1 : 0});
-        // every session's KV is on the main card; a second card holds experts only
-        int64_t kv = 0;
-        for (const auto& s : sessions_) kv = kv < 0 || s->kv_bytes() < 0 ? -1 : kv + s->kv_bytes();
-        if (!out.empty()) out[0].kv_bytes = kv;
+        auto out = sessions_[0]->experts_by_card();
+        // Adapters without per-card backing figures report per-session KV on the main card.
+        if (!out.empty() && out.front().kv_bytes < 0) {
+            int64_t kv = 0;
+            for (const auto& s : sessions_) {
+                const int64_t bytes = s->kv_bytes();
+                if (bytes < 0) { kv = -1; break; }
+                kv += bytes;
+            }
+            out.front().kv_bytes = kv;
+        }
         return out;
     }
     /// The session's conversation as an image: its running state and its positional state by layer.
@@ -527,9 +566,32 @@ public:
         }
         return true;
     }
+    // A rewind restores the matched checkpoint, never the saved leaf. Only an exclusive
+    // image can release that leaf: a borrowed prefix goes back to the cache intact.
+    bool exchange_room(ParkTarget& target, size_t required, size_t& held) {
+        if (target.rewind) {
+            core::CheckpointBytes{}.swap(target.image->live.state_a);
+            target.image->live.frozen.reset();
+            held = target.image->bytes();
+        }
+        if (conversations->make_room(required, held)) return true;
+        if (checks.size() < 2) return false;
+        // If the whole outgoing chain would be lost, save its deepest turn instead.
+        // The vector keeps its capacity; count only payloads actually released. No
+        // in-flight save refers to this chain and the incoming restore replaces it.
+        auto last = std::max_element(checks.begin(), checks.end(), [](const auto& a, const auto& b) {
+            return a.ids.size() < b.ids.size();
+        });
+        for (auto it = checks.begin(); it != checks.end(); ++it)
+            if (it != last) required -= it->bytes();
+        if (!conversations->make_room(required, held)) return false;
+        if (last != checks.begin()) checks.front() = std::move(*last);
+        checks.resize(1);
+        return true;
+    }
     // The outgoing conversation leaves the session for the RAM tier, or the disk tier when there is no RAM tier or
     // no room in it.
-    bool park_current(size_t held, int64_t kept) override {
+    bool park_current(int64_t kept, ParkTarget& target) override {
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
         if ((!conversations->enabled() && !disk.enabled()) || !live_ok || live.empty()) return true;
         int64_t deepest = 0;
@@ -554,14 +616,35 @@ public:
         // Don't hold a long discarded suffix just to avoid copying a much shorter branch.
         if (!peak || peak > cells + (cells >> 1)) reuse = {};
         const size_t retained = reuse.bytes();
-        const size_t fresh = state + (retained ? peak : cells) + live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
+        const size_t keys = live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
+        const size_t fresh = state + (retained ? peak : cells) + keys;
         size_t estimate = fresh + (move_chain ? checks.capacity() : checks.size()) * sizeof(ConvCheckpoint);
         size_t shared = 0;
         for (auto& c : checks) {
             estimate += c.bytes();
             if (!move_chain) { c.freeze(); shared += c.packed().capacity(); }
         }
-        const bool ram_room = !to_disk && conversations->make_room(estimate, held);
+        size_t held = target.image ? target.image->bytes() : 0;
+        bool ram_room = !to_disk && conversations->make_room(estimate, held);
+        auto* exchange = target.exclusive ? target.image : nullptr;
+        basalt::model::CellExchangeSession* swap = nullptr;
+        size_t growth = 0;
+        // The two complete snapshots can each fit, but not side by side. Pay
+        // for both checkpoint chains, the common KV once and its growth only.
+        if (!to_disk && !ram_room && exchange && !disk.enabled()) {
+            const size_t metadata = estimate - (retained ? peak : cells) - keys +
+                                    live.capacity() * sizeof(int32_t) + live_imgs.capacity() * sizeof(ImgKey);
+            auto* candidate = dynamic_cast<basalt::model::CellExchangeSession*>(&session());
+            if (candidate) {
+                const auto extra = candidate->exchange_growth(exchange->kv, (int64_t) exchange->live.ids.size(), positions);
+                if (extra && *extra <= SIZE_MAX - metadata && exchange_room(target, metadata + *extra, held)) {
+                    swap = candidate;
+                    growth = *extra;
+                    ram_room = true;
+                    reuse = {};
+                }
+            }
+        }
         if (!to_disk && !ram_room && disk_wants) to_disk = true;
         if (to_disk && !disk.fits(estimate)) return true;   // a full disk: no copy off the card that the writer drops
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20,
@@ -576,7 +659,8 @@ public:
         if (to_disk && disk.queued_bytes() + estimate > kDiskQueueCap) return true;
         basalt::core::SavedConversation image;
         const size_t prepaid = basalt::core::claim_checkpoint(image.live.state_a, state) ? state : 0;
-        const size_t need = (move_chain ? fresh : estimate - shared) - retained - prepaid;
+        const size_t need = swap ? state - prepaid + growth
+                                 : (move_chain ? fresh : estimate - shared) - retained - prepaid;
         if (!admit_parking(need, floor, "parking", live.size(), estimate)) return true;
         const auto start = Clock::now();
         image.kv = std::move(reuse.kv);
@@ -584,14 +668,30 @@ public:
         image.returns = reuse.returns;
         size_t reused = 0;
         const std::vector<ConvCheckpoint> none;
-        if (!capture(image, live, live_imgs, move_chain ? none : checks, cvec_cached, err, reuse.unchanged_tokens, &reused)) {
+        if (swap) {
+            const auto saved = save_running_now(image.live.state_a, positions);
+            if (!saved.ok()) { err = saved.message; return false; }
+            const auto result = swap->exchange_cells(exchange->kv, (int64_t) exchange->live.ids.size(), positions);
+            if (result.status == basalt::model::Status::Refused) {
+                basalt::log::warn("basalt serve", "%s; skipping parking", result.message.c_str());
+                return true;
+            }
+            if (!result.ok()) { err = result.message; return false; }
+            target.mounted = true;
+            image.live.ids = std::move(live);
+            image.live.imgs = std::move(live_imgs);
+            image.kv = std::move(exchange->kv);
+            image.cvec = cvec_cached;
+            held = exchange->bytes();
+            basalt::log::info("basalt serve", "conversation cache: exchanged KV in place, %zu KiB growth budget", growth >> 10);
+        } else if (!capture(image, live, live_imgs, move_chain ? none : checks, cvec_cached, err, reuse.unchanged_tokens, &reused)) {
             if (!state_refused) return false;
             // not a failure of the request: the conversation is read again if it comes back
             note_state_refused("parking a conversation", err);
             err.clear();
             return true;
         }
-        if (!admit_parking(0, floor, "post-capture", live.size(), estimate)) return true;
+        if (!admit_parking(0, floor, "post-capture", (size_t) positions, estimate)) return true;
         basalt::log::info("basalt serve", "conversation cache: allocation %zu KiB, pinned reuse %zu KiB, unchanged KV %zu KiB, shared state %zu KiB",
                           need >> 10, prepaid >> 10, reused >> 10, shared >> 10);
         if (move_chain) image.checkpoints = std::move(checks);
@@ -619,10 +719,8 @@ public:
 
     /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache.
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const int32_t* prompt) {
-        // a session with no running state (running_bytes() == 0, adapter.hpp) has nothing to checkpoint;
-        // skip it the way reserve_checkpoints() already does, instead of failing the request with the
-        // adapter's "this model keeps no checkpoint"
-        if (o.prompt_cache <= 0 || to < 1 || session().running_bytes() == 0) return true;
+        // No state to capture, or no room for a save. Live continuations still work without snapshots.
+        if (!check_pool || to < 1) return true;
         ckd_finish();   // the save before this one lands first; one that failed has left the chain
         if (touch_check(to, source)) return true;
         ConvCheckpoint c;
@@ -674,52 +772,26 @@ public:
         return session().running_restored(pos, from.data());
     }
 
-    /// The pool every chain's checkpoints share (page-locked host blocks, their pages written: what --checkpoint-pool-mib
-    /// fits and the RAM left for the load) and the device buffer a save is snapshotted into, held before the models' RAM
-    /// and VRAM tiers are sized so they plan beside them.  False when the device or the asked pool fails the load.
+    /// The host pool is shared across slots. The device spare and split-card transfers are separate.
     bool reserve_checkpoints() {
         if (o.prompt_cache <= 0) return true;
-        const size_t bytes = session().running_bytes();
-        check_bytes = bytes;
-        if (bytes == 0) return true;
-        const size_t asked = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
-                                                                           o.prompt_cache, o.batch);
-        check_pool = asked;
-        if (asked == 0) {
-            basalt::log::error("basalt serve", "--checkpoint-pool-mib %lld fits fewer than two checkpoints of this model "
-                               "(%zu MiB each): raise it, or turn checkpoints off with --prompt-cache 0",
-                               (long long) o.checkpoint_pool_mib, (bytes + (1u << 20) - 1) >> 20);
+        check_bytes = session().running_bytes();
+        if (!check_bytes) return true;
+        // An early block may include additional stages. It pays for one state, not several partial states.
+        const size_t bytes = std::max<size_t>(check_bytes, o.checkpoint_block_bytes);
+        const auto pool = reserve_checkpoint_pool(o, bytes, err);
+        if (!pool) {
+            basalt::log::error("basalt serve", "%s", err.c_str());
             return false;
         }
-        // The pool is pinned before the models' tiers are sized: cap it by the host RAM that exists, less what a request
-        // and a deferred save still need after it.
-        bool known = false;
-        const uint64_t budget = basalt::platform::ram_budget(&known);
-        const uint64_t reserve_ram = basalt::platform::ram_reserve();
-        const uint64_t free_ram = known ? budget + reserve_ram : 0;
-        const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
-        const size_t held = basalt::core::CheckpointBytes::allocator_type::free_reserved(bytes);
-        size_t pool = asked;
-        if (known) {
-            const uint64_t allowed = budget > headroom ? budget - headroom : 0;
-            const uint64_t fit = held + allowed / bytes;   // pre-reserved pages already reduced the available RAM
-            pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
-        }
-        size_t pinned = 0;
-        if (pool < 2) {
-            basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
-                               "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
-                               "fewer than two with the load's headroom",
-                               (unsigned long long) (free_ram >> 20), (double) bytes / 1048576.0,
-                               (unsigned long long) (reserve_ram >> 20), (long long) o.checkpoint_pool_mib);
-            check_pool = 0;
-            check_bytes = 0;
-        } else if (held < pool + 1 && !basalt::core::CheckpointBytes::allocator_type::reserve(
-                       bytes, pool + 1 - held, &basalt::core::kCheckpointPin)) {
-            basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
+        check_pool = *pool;
+        const size_t pinned = core::CheckpointBytes::allocator_type::locked_bytes();
+        if (!check_pool) {
+            basalt::log::warn("basalt serve", "checkpoint pool off: no room for a retained state and a save (%.1f MiB each, "
+                              "--checkpoint-pool-mib %s%lld, RAM reserve %llu MiB)", (double) bytes / 1048576.0,
+                              o.checkpoint_pool_auto ? "auto:" : "", (long long) o.checkpoint_pool_mib,
+                              (unsigned long long) (platform::ram_reserve() >> 20));
         } else {
-            check_pool = pool;
-            pinned = basalt::core::CheckpointBytes::allocator_type::locked_bytes();
             basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
                               check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
         }
@@ -747,7 +819,7 @@ public:
             basalt::log::error("basalt serve", "startup: the GPU reported %s after the checkpoint pool "
                                "(%llu MiB page-locked, %llu MiB of host RAM free)",
                                cudaGetErrorString(e), (unsigned long long) (pinned >> 20),
-                               (unsigned long long) (free_ram >> 20));
+                               (unsigned long long) (platform::available_memory() >> 20));
             return false;
         }
         return true;
@@ -834,6 +906,12 @@ public:
         basalt::model::ModelSession& s = *sessions_[(size_t) b];
         const bool yielded = pool_yield(b, positions, solo);
         basalt::model::Result r = s.kv_back(positions);
+        if (r.status == basalt::model::Status::Refused && conversations->retained_bytes()) {
+            // Optional incremental-save buffers must not crowd out authoritative KV.
+            conversations->limit_reuse(0);
+            report_conversations();
+            r = s.kv_back(positions);
+        }
         if (r.ok() && yielded) s.kv_room_take();
         if (r.status != basalt::model::Status::Refused) return r;
         bool noted = false;
@@ -1263,16 +1341,21 @@ private:
         sl.sfx->sync(runtime_.live.data(), runtime_.live.size());
         sl.sfx->append(x);
     }
-    Flow restore_image() override {
-        runtime_.conversations->limit_reuse(0);
-        const int64_t positions = (int64_t) incoming->live.ids.size();
-        // a conversation stored by a build whose running state had another layout is read again, not mounted
+    void validate_incoming() override {
+        if (!incoming) return;
         const auto fits = [&](const ConvCheckpoint& c) {
             return c.packed().size() == rt_.session().running_bytes_at((int64_t) c.ids.size());
         };
-        const bool sized = fits(incoming->live) && std::all_of(incoming->checkpoints.begin(), incoming->checkpoints.end(), fits);
-        basalt::model::Result r = sized ? rt_.session().restore_cells(incoming->kv, positions)
-                                        : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
+        if (!fits(incoming->live) || !std::all_of(incoming->checkpoints.begin(), incoming->checkpoints.end(), fits)) {
+            basalt::log::warn("basalt serve", "conversation cache: its running state has another size; ignoring the image");
+            incoming.reset();
+        }
+    }
+    Flow restore_image() override {
+        runtime_.conversations->limit_reuse(0);
+        const int64_t positions = (int64_t) incoming->live.ids.size();
+        basalt::model::Result r;
+        if (!cells_mounted) r = rt_.session().restore_cells(incoming->kv, positions);
         // A rewind mounts its own running state below; do not upload the discarded leaf first.
         if (r.ok() && in_live) r = rt_.restore_running_from(incoming->live.packed(), positions);
         if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), in_tokens);

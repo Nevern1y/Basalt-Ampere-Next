@@ -118,6 +118,27 @@ class Lifecycle(unittest.TestCase):
             data = response.read().decode()
             return response.status, data if "event-stream" in response.headers.get("Content-Type", "") else json.loads(data)
 
+    def test_inactive_engine_cannot_claim_other_apps_memory(self):
+        self.engine.info = {"expert_slots": 1286, "cards": "0:1:0.0/1286/-/2570/754", "ram_experts_mib": 4500,
+                            "spill_experts": 6681, "spill_total": 10240, "spill_bytes": 13 << 30,
+                            "vram": {"expert_slots": 1286}, "elastic_kv_ceiling": 12345}
+        self.engine.conversation = {"parked": 1, "bytes": 2800 << 20}
+        self.engine.loaded = True
+        self.assertEqual(self.svc.metrics()["engine"]["expert_slots"], 1286)
+        for loaded, loading, asleep in [(False, False, False), (True, True, False), (True, False, True)]:
+            self.engine.loaded, self.svc.loading, self.engine.asleep = loaded, loading, asleep
+            m = self.svc.metrics(include_slots=True)
+            self.assertNotIn("expert_slots", m["engine"])
+            self.assertNotIn("ram_experts_mib", m["engine"])
+            self.assertIsNone(m["engine"]["spill"])
+            self.assertEqual((m["conversation"], m["slots"], m["experts_map"]), ({}, [], None))
+            status = self.svc.v1_status()
+            self.assertIsNone(status["actual"])
+            self.assertIsNone(status["context"]["elastic_kv_ceiling"])
+            self.assertNotIn("expert_slots", status["vram"])
+        self.engine.asleep = False
+        self.assertEqual(self.svc.metrics()["engine"]["spill"]["experts"], 6681)
+
     def test_discover_chat_unload_and_stream_reload(self):
         self.assertEqual(self.request("/api/health")[1]["service"], "basalt")
         self.assertFalse(self.request("/v1/status")[1]["loaded"])

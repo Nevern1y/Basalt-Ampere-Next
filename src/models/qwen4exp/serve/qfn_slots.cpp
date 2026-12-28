@@ -105,6 +105,7 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
         const int64_t need_k = cells_needed(st_u, positions);
         const int64_t host_have = basalt::core::session_host_kv_cells(st_u);
         if (host_have >= 0 && need_k > host_have) {
+            const core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
             std::string he;
             if (!basalt::core::session_host_kv_map(st_u, need_k, he))
                 return {Status::Refused, "host KV: " + he};
@@ -174,11 +175,6 @@ core::PhaseBudget QfnEngine::kv_room(uint64_t headroom) const {
     size_t free_b = 0;
     core::gpu_spendable_mem_info(&free_b);
     return {free_b, reserve_bytes() + headroom};
-}
-
-int64_t QfnEngine::slot_kv_bytes(int b) {
-    basalt::core::SessionState& u = slot_state(b);
-    return (int64_t) (basalt::core::session_kv_mapped_bytes(u) + basalt::core::session_kv_bytes_for(u, 0));
 }
 
 std::string QfnEngine::kv_line(int b) {

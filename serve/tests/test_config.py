@@ -118,15 +118,29 @@ class ScenarioTest(unittest.TestCase):
         self.assertEqual(flag_value(file + cli, '--checkpoint-pool-mib'), '640')
         self.assertNotIn('--conversation-cache-mib', file)
 
+    def test_pool_mode_follows_the_last_explicit_setting_even_at_the_profile_base(self):
+        for scenario, cap in [('agent', 512), ('interactive', 512), ('low-ram', 384)]:
+            key = '--checkpoint-pool-mib'
+            args = ['--scenario', scenario]
+            _, _, file, cli = parse(args, {'engine': {'checkpoint-pool-mib': cap}})
+            self.assertEqual(flag_value(file + cli, key), str(cap))
+            _, _, file, cli = parse(args + [f'{key}={cap}'], {'engine': {'checkpoint-pool-mib': 'auto:16'}})
+            self.assertEqual(flag_value(file + cli, key), str(cap))
+            _, _, file, cli = parse(args + [key, 'auto:32'], {'engine': {'checkpoint-pool-mib': cap}})
+            self.assertEqual(flag_value(file + cli, key), 'auto:32')
+
     def test_scenarios_do_not_leak_between_models(self):
         entries = [{'model': name + '.basalt', 'scenario': name}
                    for name in ('agent', 'interactive', 'low-ram', 'benchmark')]
         opts = model_settings(build_parser(), ['--config', conf({'version': 2, 'models': entries})])
         flags = [f + c for _, _, f, c in opts]
+        self.assertEqual([flag_value(f, '--checkpoint-pool-mib') for f in flags],
+                         ['auto:512', 'auto:512', 'auto:384', '0'])
         self.assertLess(int(flag_value(flags[0], '--conversation-cache-min-tokens')),
                         int(flag_value(flags[1], '--conversation-cache-min-tokens')))
         self.assertEqual(flag_value(flags[2], '--conversation-cache-mib'), '0')
-        self.assertGreater(int(flag_value(flags[2], '--prompt-cache')), 0)
+        self.assertEqual(flag_value(flags[2], '--prompt-cache'), '2')
+        self.assertEqual(flag_value(flags[2], '--conversation-cache-slots'), '0')
         self.assertEqual(flag_value(flags[3], '--prompt-cache'), '0')
         self.assertEqual(flag_value(flags[3], '--conversation-cache-disk-mib'), '0')
 

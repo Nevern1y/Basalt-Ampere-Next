@@ -32,6 +32,8 @@ void product(const Mat& m, const void* q, float* y, int rows, cudaStream_t st) {
 }  // namespace
 
 void native_product(const Mat& m, const void* act, float* y, int rows, const bk::wgemm::Workspace& ws, cudaStream_t st) {
+    if (atx::supported(m.type))
+        return atx::product(m.type, m.w, act, true, (int) m.K, (int) m.rows, rows, y, (int) m.rows, m.rotary_rows, ws.partial, st);
     product(m, pack(act, m.K, rows, ws.partial, st), y, rows, st);
 }
 
@@ -39,9 +41,16 @@ void native_swiglu(const Mat& gate, const Mat& up, const void* act, void* bf16, 
                    const bk::wgemm::Workspace& ws, cudaStream_t st) {
     float* g = ws.partial;
     float* u = g + gate.rows * rows;
-    const void* q = pack(act, gate.K, rows, u + gate.rows * rows, st);
-    product(gate, q, g, rows, st);
-    product(up, q, u, rows, st);
+    auto scratch = ws;
+    scratch.partial = u + gate.rows * rows;
+    if (atx::supported(gate.type) || atx::supported(up.type)) {
+        native_product(gate, act, g, rows, scratch, st);
+        native_product(up, act, u, rows, scratch, st);
+    } else {
+        const void* q = pack(act, gate.K, rows, scratch.partial, st);
+        product(gate, q, g, rows, st);
+        product(up, q, u, rows, st);
+    }
     if (bf16) bk::swiglu_bf16(g, u, bf16, rows, gate.rows, gate.rows, st);
     else bk::swiglu_scaled(g, u, nullptr, nullptr, y, rows, gate.rows, gate.rows, st);
 }

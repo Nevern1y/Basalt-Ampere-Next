@@ -91,6 +91,24 @@ vision tensor of the release is in the pack. A pack with the drafter takes `--dr
 everything agrees. `tools/convert/test_checkpoint_museglimmer.py` converts and verifies a small synthetic release and shows
 that a flipped byte is refused.
 
+## ATX Compact GGUF
+
+The [10 GB Compact release](https://huggingface.co/jakeatx/Muse-Glimmer-1.5-30B-ATX-10GB-Compact-GGUF)
+needs a one-time native import. Do not select the raw file in the generic llama.cpp backend. In the directory
+containing the three downloaded files, verify the publisher's `SHA256SUMS.txt` and pass the main file only:
+
+```sh
+python tools/convert/convert.py --gguf Muse-Glimmer-1.5-30B-ATX-10GB-Compact.gguf --out Compact.basalt
+python tools/convert/convert.py --gguf Muse-Glimmer-1.5-30B-ATX-10GB-Compact.gguf --verify Compact.basalt
+python launch.py --model Compact.basalt --max-running 1 --vision off --spec 0 --max-context 32768
+```
+
+The native text path keeps the Q8_0 embedding and the AIT2/3/4_U2_512, AI65NL, AIF25_V3 and AIF35_V3
+slabs as stored. Basalt applies the signed H256 transform to the input, uses FP16 tensor-core operands with FP32
+accumulation, and preserves the learned per-channel Q/K gains. The [source formats](https://github.com/JakeATX/llamAmpere/tree/v0.9.4/ggml)
+are not standard llama.cpp quantizers. The separate ATX draft and LSA map are not used. Basalt runs its own
+sliding-window and full attention, so the author's LSA memory and speed figures do not apply.
+
 ## STQ packs
 
 A dense STQ-Trellis (`PAIR1`) pack replaces any or all of the 52 layers' five dense projections (`attn_qgkv`,

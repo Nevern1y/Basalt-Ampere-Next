@@ -302,8 +302,11 @@ def parse_cards(words) -> dict[str, dict]:
         if len(f) != 5:
             continue
         try:
-            out[norm_bus(f[0])] = {"expert_slots": int(f[1]), "h2d_gbps": None if f[2] == "-" else float(f[2]),
-                                   "experts": int(f[3]) << 20, "kv": None if f[4] == "-" else int(f[4]) << 20}
+            bus = norm_bus(f[0])
+            if not bus or not all(v.isdecimal() for v in (f[1], f[3])) or (f[4] != "-" and not f[4].isdecimal()):
+                continue
+            out[bus] = {"expert_slots": int(f[1]), "h2d_gbps": None if f[2] == "-" else float(f[2]),
+                        "experts": int(f[3]) << 20, "kv": None if f[4] == "-" else int(f[4]) << 20}
         except ValueError:
             continue
     return out
@@ -343,6 +346,11 @@ def engine_facts(info: dict) -> tuple[dict, list[list[int]]]:
     """Takes the per-card and CPU words out of the engine's INFO facts; with cards, the engine's expert slots are
     their sum, the one count every view shows."""
     cards = parse_cards(info.pop("cards", None))
+    for entry in str(info.pop("local_mib", None) or "").split(";"):
+        address, _, value = entry.partition("/")
+        card = cards.get(norm_bus(address))
+        if card and value.isdecimal():
+            card["local"] = int(value) << 20
     for bus, slots in parse_peer_slots(info.pop("peer_slots", None)).items():
         if bus in cards:
             cards[bus]["peer_slots"] = slots
@@ -353,9 +361,9 @@ def engine_facts(info: dict) -> tuple[dict, list[list[int]]]:
 
 
 def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[list[int]]) -> dict:
-    """The sampler's reading with what needs the engine: each card's experts, measured link and VRAM split (the expert
-    slots, the KV cache when the engine says, and the rest of what is in use: weights, workspaces, other processes), the
-    load of each L3 group of processors (a CCD), and RAM split into the engine's expert tier, the page cache and the rest."""
+    """Join engine allocations to machine telemetry by PCI address, not device order.
+    NVML and the placement reports are asynchronous. Omit impossible breakdowns
+    rather than making up a smaller allocation or a negative remainder."""
     hw = dict(now)
     bus = {g.get("index"): norm_bus(g.get("bus")) for g in static.get("gpus") or []}
     gpus = []
@@ -363,8 +371,14 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
         c = cards.get(bus.get(g.get("index")), {})
         used, parts = g.get("mem_used"), None
         if c and isinstance(used, int):
-            kv = c["kv"] or 0
-            parts = {"experts": c["experts"], "kv": c["kv"], "other": max(0, used - c["experts"] - kv)}
+            known = c["experts"] + (c["kv"] or 0)
+            local = c.get("local")
+            if not known <= used <= (g.get("mem_total") or used):
+                c = {}
+            else:
+                parts = {"experts": c["experts"], "kv": c["kv"], "other": used - known}
+                if local is not None and known <= local <= used:
+                    parts.update(engine=local - known, other=used - local)
         gpu = {**g, "expert_slots": c.get("expert_slots"), "h2d_gbps": c.get("h2d_gbps"), "vram_parts": parts}
         if "peer_slots" in c:
             gpu["peer_slots"] = c["peer_slots"]
@@ -377,7 +391,11 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
         hw["cpu_ccd"] = [round(sum(v) / len(v), 1) if v else None for v in loads]
     cached, used = hw.pop("ram_cached", None), hw.get("ram_used")
     hw["ram_parts"] = None
-    if isinstance(cached, int) and isinstance(used, int):
-        experts = min(used, int(info.get("ram_experts_mib") or 0) << 20)
-        hw["ram_parts"] = {"experts": experts, "page_cache": cached, "other": used - experts}
+    if isinstance(used, int) and (isinstance(cached, int) or "ram_experts_mib" in info or "ram_kv_mib" in info):
+        experts = int(info.get("ram_experts_mib") or 0) << 20
+        kv = int(info.get("ram_kv_mib") or 0) << 20
+        if min(experts, kv) >= 0 and experts + kv <= used:
+            hw["ram_parts"] = {"experts": experts, "page_cache": cached, "other": used - experts - kv}
+            if "ram_kv_mib" in info:
+                hw["ram_parts"]["kv"] = kv
     return hw

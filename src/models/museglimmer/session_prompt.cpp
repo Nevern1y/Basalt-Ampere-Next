@@ -41,6 +41,8 @@ model::Result Session::prefill(const model::PrefillRequest& r, const int32_t* ta
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
+    if (sh_->split && split_pipeline(m_.cut().cards(), sh_->split->peer) && !tail &&
+        pipeline_chunks(r.pos, r.n_tokens, prompt_chunk(g_))) return split_prefill(r);
     int windows = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
@@ -58,12 +60,12 @@ model::Result Session::prefill(const model::PrefillRequest& r, const int32_t* ta
                     prepared = true;
                 } else if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                m_.streamer().profile_stage(core::DenseStage::commit, ps);
+                if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
+                m_.streamer().profile_stage(core::DenseStage::idle, ps);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
-            m_.streamer().profile_stage(core::DenseStage::commit, ps);
-            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
-            m_.streamer().profile_stage(core::DenseStage::idle, ps);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             m_.streamer().profile_collect();
@@ -100,7 +102,8 @@ model::Result Session::prefill(const model::PrefillRequest& r, const int32_t* ta
             r.progress(t0);
         }
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    if (!drain_split([&] { return split_sync(); }, [&] { return cudaStreamSynchronize(stream_) == cudaSuccess; }))
+        return {model::Status::Error, "museglimmer: the prompt failed"};
     m_.streamer().profile_collect();
     stale_ = false;
     return {};

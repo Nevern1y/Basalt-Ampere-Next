@@ -15,6 +15,14 @@
 
 namespace basalt::platform {
 
+// Scattered 4 KiB table reads. On Windows the whole window can hit the system
+// drive at once via IOCP; keep room for other I/O. Linux uses a bounded worker pool.
+#if defined(_WIN32)
+inline constexpr int kDefaultTableReadDepth = 16;
+#else
+inline constexpr int kDefaultTableReadDepth = 256;
+#endif
+
 struct Completion {
     uint64_t tag = 0;      ///< the caller's tag from `submit`
     uint32_t bytes = 0;    ///< bytes transferred (short only at end of file)

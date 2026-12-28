@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include <cuda_runtime.h>
@@ -113,6 +114,48 @@ struct Fixture {
 };
 bool equal(const ConversationKv& a,const ConversationKv& b) {
     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
+}
+
+// The parked and active branches have different partial pages. A bad last
+// layer must not change the first layer or publish a half-exchanged snapshot.
+void exchange_branches(int fmt, int mode) {
+    Fixture first(fmt, mode), last(fmt, mode);
+    ModelGeometry g = first.g;
+    g.n_layers = 2 * g.qsa_interval;
+    std::array<QsaState, 2> layers{first.state, last.state};
+    SessionState s;
+    s.qsa_states = layers.data();
+    s.qsa_alloc = 2;
+    std::string error;
+    const auto snapshot = [&](int64_t length) {
+        std::vector<ConversationKv> v(2);
+        for (size_t j = 0; j < layers.size(); ++j)
+            check(conversation_kv_save(v[j], layers[j], g, length, true, error), "capture exchange reference");
+        return v;
+    };
+    first.fill(7); last.fill(11);
+    const auto a = snapshot(17);
+    first.fill(83); last.fill(27);
+    const auto b = snapshot(91);
+    auto parked = a;
+    parked.back().v.pop_back();
+    check(conversation_exchange_cells(parked, s, g, 17, 91, error) == ConversationRestore::invalid &&
+          equal(parked.front(), a.front()) && equal(snapshot(91).front(), b.front()), "validate late layer before exchange");
+    parked = a;
+    for (int step = 0; step < 16; ++step) {
+        const int64_t in = step % 2 ? 91 : 17, out = step % 2 ? 17 : 91;
+        const auto growth = conversation_exchange_growth(parked, s, g, in, out);
+        const auto before = parked[0].bytes() + parked[1].bytes();
+        check(growth && conversation_exchange_cells(parked, s, g, in, out, error) == ConversationRestore::restored,
+              "exchange unequal branches");
+        check(parked[0].bytes() + parked[1].bytes() <= before + *growth, "exchange stays within admission");
+        const auto live = snapshot(in);
+        for (size_t j = 0; j < layers.size(); ++j) {
+            check(conversation_kv_validate(parked[j], layers[j], g, out, true, error) &&
+                  equal(parked[j], (step % 2 ? a : b)[j]) && equal(live[j], (step % 2 ? b : a)[j]),
+                  "KV, scales and indexer survive repeated A/B exchange");
+        }
+    }
 }
 
 void full_session(int fmt, int mode, int experts) {
@@ -297,6 +340,7 @@ int main() {
     elastic_backing();
     for (int fmt : std::array<int,5>{kKvF16,kKvInt8,kKvQ4,3,5}) for (int mode : {0,1,2}) {
         if ((fmt==3 || fmt==5) && mode!=0) continue;
+        if (mode != 2) exchange_branches(fmt, mode);
         Fixture f(fmt,mode);
         if (fmt==3 || fmt==5) {
             std::string err;
@@ -477,6 +521,26 @@ int main() {
         check(conversation_kv_restore(snap_a, st, g, upto, true, err), "host KV arena restore A");
         check(conversation_kv_save(snap_restored, st, g, upto, true, err), "host KV arena read back restored A");
         check(equal(snap_a, snap_restored), "host KV arena direct memcpy round-trip byte-exact");
+        SessionState session;
+        session.qsa_alloc = 1;
+        session.qsa_states = &st;
+        g.n_layers = g.qsa_interval;
+        if (backed_cells < max_cells) {
+            const auto floor = basalt::platform::ram_reserve();
+            basalt::platform::set_ram_reserve(UINT64_MAX);
+            const auto before = ha.mapped_bytes();
+            check(session_host_kv_map(session, upto, err), "prepaid cells stay available below floor");
+            check(!session_host_kv_map(session, max_cells, err) && err.find("reserve") != std::string::npos &&
+                  ha.mapped_bytes() == before, "shortage rejected before first pin");
+            basalt::platform::set_ram_reserve(floor);
+        }
+        std::vector<ConversationKv> parked{snap_a};
+        fill_host(63);
+        ConversationKv other, live;
+        check(conversation_kv_save(other, st, g, 57, true, err), "save unequal streamed branch");
+        check(conversation_exchange_cells(parked, session, g, upto, 57, err) == ConversationRestore::restored &&
+              equal(parked.front(), other) && conversation_kv_save(live, st, g, upto, true, err) && equal(live, snap_a),
+              "host VMM and device indexer exchange byte-exact");
         st.host_kv_arena = nullptr;
         ha.close();
         cudaFree(d_idx); cudaFree(d_pt); cudaFree(d_sb); cudaFree(d_ss);

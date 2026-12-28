@@ -29,6 +29,29 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
+    for (int chunk : {256, kChunk}) {
+        const int width = 6656;
+        const size_t plane = (size_t) chunk * width * sizeof(float);
+        const size_t hand = 2 * plane + (size_t) chunk * sizeof(float);
+        check(prompt_staging(2, false, 0, chunk, width).bytes() == 2 * hand,
+              "no pinned tap buffers when the pack has no active remote drafter");
+        check(prompt_staging(2, false, 3, chunk, width).bytes() == 2 * hand + 3 * plane,
+              "only remote taps occupy parity slots; serial tap aliases one");
+        check(prompt_staging(3, false, 3, chunk, width).bytes() == hand + plane / 2,
+              "a serial split stages one hand and reuses one BF16 tap");
+        check(prompt_staging(2, true, 3, chunk, width).bytes() == 0, "P2P takes no pinned hand-off");
+        check(pipeline_acc_bytes(2, false, true, chunk, width) == plane && !pipeline_acc_bytes(1, false, true, chunk, width) &&
+                  !pipeline_acc_bytes(2, true, true, chunk, width) && !pipeline_acc_bytes(2, false, false, chunk, width) &&
+                  !pipeline_acc_bytes(3, false, true, chunk, width), "only a pipelined drafter buys one extra sum");
+        check(!pipeline_chunks(0, chunk, chunk) && !pipeline_chunks(0, chunk + kRows, chunk) &&
+                  pipeline_chunks(0, chunk + kRows + 1, chunk) && pipeline_chunks(chunk - 1, chunk + 1, chunk) &&
+                  !pipeline_chunks(chunk - 1, chunk + 2, chunk), "a partial or offset tail in the decode window stays serial");
+    }
+    for (int bits = 0; bits != 4; ++bits) {
+        int drains = 0;
+        const bool ok = drain_split([&] { ++drains; return (bits & 1) != 0; }, [&] { ++drains; return (bits & 2) != 0; });
+        check(drains == 2 && ok == (bits == 3), "a failed stream never skips the other drain or commits the prompt");
+    }
     // Fail each hand-off in turn. No consumer may run after a failed launch or wait.
     for (int n = 2; n <= kSplitCards; ++n) {
         bool ordered = true;

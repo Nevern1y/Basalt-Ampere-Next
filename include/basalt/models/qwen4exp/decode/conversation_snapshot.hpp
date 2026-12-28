@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -87,6 +88,13 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState& draft, std::string& error);
 enum class ConversationRestore { restored, invalid, transfer_failed };
+// A complete main-stack image, no draft layer or split. Validate every layer and
+// admit only the growth over existing storage before exchanging any payload.
+std::optional<size_t> conversation_exchange_growth(const std::vector<ConversationKv>& kv, const SessionState& session,
+                                                    const ModelGeometry& g, int64_t incoming, int64_t outgoing);
+ConversationRestore conversation_exchange_cells(std::vector<ConversationKv>& kv, const SessionState& session,
+                                                  const ModelGeometry& g, int64_t incoming, int64_t outgoing,
+                                                  std::string& error);
 // Invalid images are rejected before any CUDA call/write. Transfer failure may
 // leave partial state: caller MUST NOT continue inference from that session.
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,

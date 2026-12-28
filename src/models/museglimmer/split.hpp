@@ -31,6 +31,12 @@ struct CardCut {
     int device_of(int card) const { return devices[(size_t) card]; }
 };
 
+// The two-card host hand-off can overlap chunks. A partial P2P mesh cannot serve all boundaries and return taps.
+inline bool split_pipeline(int cards, bool peer) { return cards == 2 && !peer; }
+inline uint64_t pipeline_acc_bytes(int cards, bool peer, bool draft, int rows, int width) {
+    return draft && split_pipeline(cards, peer) ? (uint64_t) rows * width * sizeof(float) : 0;
+}
+
 /// What a split divides (model::SplitSpec) for `cards`: per layer its pack bytes (every blk.N tensor) plus its cells at
 /// `context` (a global layer) or a window and a chunk (a window layer) for one conversation; per card what it holds
 /// whatever its layers: the main card `main_fixed` (embedding, head, the fixed region, the shared scratch and anything

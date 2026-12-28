@@ -11,6 +11,7 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/program/conv_cache.hpp"
 #include "basalt/program/gpu_select.hpp"
 
 namespace basalt::program {
@@ -158,7 +159,9 @@ struct CommonOptions {
     int prompt_cache = 6;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
-    int64_t checkpoint_pool_mib = 4096;
+    int64_t checkpoint_pool_mib = conv_cache::kDefaultPoolMiB;
+    bool checkpoint_pool_auto = false;      ///< auto:N: N is a starting budget, not a user cap
+    size_t checkpoint_block_bytes = 0;      ///< block size budgeted before placing experts, including all stages
     int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;

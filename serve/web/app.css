@@ -337,11 +337,11 @@ table.mini td.r, table.mini th.r { padding-right: 0; }
 table.mini td { padding: 4px 8px 4px 0; font-size: 12px; line-height: 16px; border-top: 1px solid var(--line-soft); }
 
 /* Hardware: the GPU columns, then the system list */
-/* labelled stacked bar: names and values under each segment's start */
 .lbar { display: flex; flex-direction: column; gap: 6px; }
-.lb { position: relative; height: 30px; }
-.lb span { position: absolute; top: 0; display: flex; flex-direction: column; gap: 3px; padding-left: 1px; font: 400 11px/1.1 var(--font-mono); white-space: nowrap; }
-.lb em { font-style: normal; color: var(--fg-3); }
+.lb { display: flex; flex-wrap: wrap; gap: 6px 12px; justify-content: space-between; }
+.lb span { display: flex; flex-direction: column; gap: 3px; font: 400 11px/1.1 var(--font-mono); white-space: nowrap; }
+.lb em { font-style: normal; color: var(--fg-2); }
+.lb em::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 2px; background: var(--part); margin-right: 5px; }
 .lb b { color: var(--fg); font-weight: 500; font-size: 12px; }
 /* stat cells: label above value, four to a row */
 .cells { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 20px; margin: 0; }

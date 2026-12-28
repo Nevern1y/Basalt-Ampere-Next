@@ -43,8 +43,9 @@ Placement plan_placement(const Pack& pack, const model::LoadRequest& req, int64_
             p.pool = std::max(p.pool, slots * each);
         }
         p.scratch = attach_bytes(pack, context, kv, slots, draft, p.rows, streamed);
-        const uint64_t ancillary = g.native && slots == 1 && !draft ? 0 : kCardSlack + slots * kSessionOwn;
-        budget.vram_required = fixed + p.pool + p.scratch + ancillary;
+        // Native solo sessions also load CUDA modules and create streams. The WDDM
+        // working-set probe touches one allocation, not those lazy driver costs.
+        budget.vram_required = fixed + p.pool + p.scratch + kCardSlack + slots * kSessionOwn;
         p.weights = core::plan_dense_offload(descs, budget);
         // A whole staging slot bounds the largest promotion. Reclaim at approximately this
         // granularity instead of evicting all temporary weights on the first KV growth.

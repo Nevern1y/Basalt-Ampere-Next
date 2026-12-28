@@ -169,7 +169,15 @@ public:
     void parking_admitted();
     /// capture_admit, then refuse_parking or parking_admitted by its verdict.
     bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes);
-    virtual bool park_current(size_t held, int64_t kept) = 0;
+    // An exclusive incoming image may trade its cells for the outgoing ones.
+    // A lent prefix must return to the cache intact and is never exchangeable.
+    struct ParkTarget {
+        core::SavedConversation* image;
+        bool exclusive;
+        bool rewind;
+        bool mounted = false;
+    };
+    virtual bool park_current(int64_t kept, ParkTarget& target) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.
@@ -209,16 +217,12 @@ public:
     /// Per card (CUDA ordinal): the experts it holds and the VRAM their slots take, the KV cache's VRAM (-1: not known), and
     /// the host-to-device bandwidth as the start measured it (0: not measured). Sent as
     /// `INFO cards=<bus id>/<expert slots>/<GB/s or ->/<expert MiB>/<KV MiB or ->;...` whenever it changes.
-    struct CardFacts {
-        int device = 0;
-        int64_t expert_slots = 0;
-        double h2d_gbps = 0;
-        uint64_t expert_bytes = 0;
-        int64_t kv_bytes = -1;
-    };
+    using CardFacts = basalt::model::ModelSession::CardExperts;
     virtual std::vector<CardFacts> card_facts() { return {}; }
     virtual void stats_peer_slots() {}
     std::string cards_sent_{};
+    std::string host_sent_{};
+    void append_placement(std::string& out);
     /// A decode window of `slot` (see ConsoleStats::window); around a window or a batch round, its lookups.
     void stats_window(int slot, int offered, int accepted, int tokens) {
         stats.window(slot, offered, accepted, tokens);

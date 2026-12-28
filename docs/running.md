@@ -22,7 +22,7 @@ fixed at start: no slot waits for room or parks, at N times the KV.
 GLM and ERNIE run one slot and take no slot flag. Every slot can reach the whole `--max-context`; a request longer than that is refused
 with a 400 that names the length.
 
-Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
+With room in the [shared checkpoint pool](configuration/index.md#conversation-cache), a slot keeps the end of the system prompt and the last turn, so requests that share a long system prompt can skip reading it again.
 
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
 slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
@@ -58,7 +58,7 @@ Each request ends with one `done` line:
 - `pp=<prompt tokens>/<cached>c`: the rate counts newly read tokens only.
 - `acc`: drafts accepted over drafts offered. `dl`: tokens per window, from the engine's own window count over the whole request (its solo and batch runs and every pass). With several slots a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. Both are absent when the request did not draft.
 - `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
-- `hit`: expert cache hit rate. `pcie`: share of routed experts read over PCIe.
+- `hit`: expert cache hit rate. `pcie`: share of routed experts read over PCIe. `ssd`: file-backed expert lookups during decode, not physical disk reads. Windows can serve them from its file cache.
 
 ### Request timing fields
 
@@ -116,11 +116,15 @@ The engine's own figures, which the server asks for with `STATS` once the engine
   decode window, a sample a second over 60 s); for a model with routed experts `hit`: its windows' lookups split `vram`, `peer`
   (a bus copy or another card) and `cpu`, with `lookups_s`, `peer_s` and `ram_s` a second. A batch window several slots share
   counts its lookups for each of them; a model whose slots run through the stages of `gpu-mode split` counts none per slot.
-- `/metrics` `engine`: `commit` (the build's), and `expert_slots`, the experts every card holds now (fewer while asleep).
+- `/metrics` `engine`: `commit` (the build's), and `expert_slots`, the current allocation across cards. Placement is omitted
+  during loading, sleep and unload. A disconnected console clears its live readings until it receives a new frame.
 - `/metrics` `hardware`: each card's `sm_clock` and `mem_clock` (MHz), `throttle` (what holds the clocks down, empty for nothing),
   `expert_slots` and `h2d_gbps` (the host-to-device link as the start measured it; Flash-Next measures it, the other models
   leave it out); `cpu_ccd` (the load of each group of cores that share an L3 cache), `ram_parts` (`experts` the engine holds in
-  RAM, `page_cache`, `other`; Linux only) and `disk_hist` (the read rate's last 60 s).
+  RAM, optional `kv` for pinned KV, `other` used RAM, `page_cache` where known) and `disk_hist` (the read rate's last 60 s).
+  `vram_parts` separates the mapped expert cache and device KV + state. On Windows, when DXGI and card readings agree,
+  `engine` is the rest of Basalt's local allocation at placement (including weights, drafts and workspaces); `other` is the
+  remaining card usage. Without DXGI, `other` includes both. If allocations exceed sampled usage, only card totals are shown.
 - A Flash-Next peer card's `hardware.gpus[].peer_slots` reports allocated, mapped, in-flight and loaned expert slots at the
   last request boundary. An eviction can still be mapped, and a refill can own a slot before its mapping is published.
   `unaccounted` subtracts the union of mapped and transferring slots and the loaned slots from the allocation. The cumulative
@@ -130,6 +134,10 @@ The engine's own figures, which the server asks for with `STATS` once the engine
 The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) while exactly one request runs. The conversation cache
 figures come from the engine's `conversation cache:` lines and clear when the engine unloads, sleeps or restarts; a model that prints
 no line when it parks (DeepSeek) shows them after its first restore, without evictions.
+
+When switching between long chats in RAM, a single-card session can exchange a parked chat's KV with the active one
+if two snapshots would exceed the budget. The exchange counts towards both parking and restoration time; do not add
+them together. Under pressure the engine may keep only the most recent turn boundary. The RAM floor still applies.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
@@ -207,8 +215,9 @@ Basalt refuses settings that would leave the machine without memory, and never s
   for RAM to return; when it stays low through a whole wait, the next requests start without waiting until it is back above
   the reserve. A running request stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller,
   or below the reserve under memory pressure). `--ram-reserve-mib 0` turns the guard off.
-- Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
-  repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
+- The SSD warning gives the file-backed expert weights at load, not free RAM. The percentages above the map are the last
+  request's **decode lookups**, not placement, prompt reads or physical I/O. The OS can serve file reads from its cache.
+  If a worker does not report file lookups, the page shows a combined CPU + file share instead of assuming zero.
 - The disk tier keeps its floor a GiB above the reserve.
 - `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of

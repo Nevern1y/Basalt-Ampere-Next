@@ -98,6 +98,8 @@ windows). Up to 64 slots run at once with no setting (`--max-running` caps them)
 
 The 31B's weights do not fit a 16 GB card.
 
+For a [community run on a 12 GiB RTX 3060](../compatibility.md#gemma-4-on-rtx-3060), see the 26B-A4B NVFP4-F8 report. Its FP16 sliding windows take 200 MiB per checkpoint (25 layers × 1,024 positions × 8 KV heads × 256 elements × K and V × 2 bytes). Three retained checkpoints and a save need 800 MiB of host memory, separate from the KV pool and parked chats. See [checkpoint sizing](../configuration/index.md#conversation-cache).
+
 With `--vision dynamic` the image encoder keeps no card memory beside the caches: its kernels' few MiB come out of the
 card's spare, and vision on or off give the same context.
 

@@ -24,6 +24,8 @@ GGML_TYPES: dict[int, str] = {
     28: "F64", 29: "IQ1_M", 30: "BF16", 31: "Q4_0_4_4", 32: "Q4_0_4_8", 33: "Q4_0_8_8",
     34: "TQ1_0", 35: "TQ2_0", 36: "IQ4_NL_4_4", 37: "IQ4_NL_4_8", 38: "IQ4_NL_8_8",
     39: "MXFP4", 40: "NVFP4", 41: "Q1_0", 42: "Q2_0", 43: "F8_E4M3_RAW", 44: "F8_E4M3", 45: "NVFP4_PLANES", 46: "MXFP8",
+    128: "AIT2_U2_512", 129: "AIT3_U2_512", 130: "AIT4_U2_512", 131: "AI65NL",
+    155: "AIF25_V3", 157: "AIF35_V3",
     # FITQ 1.0 native matrices (200..207) and lookup-table rows (210..217), expanded INT8+FP32 (218)
     200: "FITQ_T2", 201: "FITQ_T2P5", 202: "FITQ_T3", 203: "FITQ_T3P5",
     204: "FITQ_T4", 205: "FITQ_T5", 206: "FITQ_T6", 207: "FITQ_PLAIN8",
@@ -50,6 +52,9 @@ BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {
     "IQ4_NL": (32, 18), "IQ3_S": (256, 110), "IQ2_S": (256, 82), "IQ4_XS": (256, 136),
     "IQ1_M": (256, 56), "Q2_0": (64, 18), "MXFP4": (32, 17), "NVFP4": (64, 36), "F8_E4M3": (1, 1), "F8_E4M3_RAW": (1, 1),
     "NVFP4_PLANES": (64, 36), "MXFP8": (128, 132), "I8_F32": (32, 36),
+    # AmpInteger slabs interleave 16 rows. These sizes are the per-row shares.
+    "AIT2_U2_512": (512, 130), "AIT3_U2_512": (512, 194), "AIT4_U2_512": (512, 258),
+    "AI65NL": (128, 106), "AIF25_V3": (256, 82), "AIF35_V3": (256, 114),
 }
 
 

@@ -237,7 +237,11 @@ private:
     void split_card_body(int card, int rows, int64_t full_keys);
     void split_main_body(int rows, int64_t full_keys);
     void split_head_body(int rows, int head, float* logits);
-    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0);
+    /// [split] Serial by default. Slots 0/1 alternate for a pipelined text prompt.
+    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, int slot = -1);
+    model::Result split_prefill(const model::PrefillRequest& r);
+    /// [split] A pipelined chunk's deferred drafter work on the main card: its taps from the last card, and its commit.
+    void split_drain_taps(int slot, int rows, int64_t pos);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold

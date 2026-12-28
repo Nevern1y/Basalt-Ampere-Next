@@ -421,7 +421,13 @@ class SpillAndTelemetry(unittest.TestCase):
         self.assertIn('basalt_ram_part_bytes{part="experts"} 4000', text)
         self.assertIn('basalt_ram_part_bytes{part="page_cache"} 2000', text)
         self.assertIn('basalt_ram_part_bytes{part="other"} 6000', text)
-        # Missing ram_parts (e.g. Windows) omits basalt_ram_part_bytes cleanly
+        loaded_b["hardware"]["gpus"][0]["vram_parts"].update(engine=750, other=250)
+        loaded_b["hardware"]["ram_parts"].update(kv=1500, page_cache=None, other=4500)
+        text = render_prometheus([(loaded_b, p)])
+        self.assertIn('basalt_gpu_memory_part_bytes{model_name="ModelB",gpu="0",name="RTX 5080",part="engine"} 750', text)
+        self.assertIn('basalt_ram_part_bytes{part="kv"} 1500', text)
+        self.assertNotIn('basalt_ram_part_bytes{part="page_cache"}', text)
+        # Missing ram_parts omits basalt_ram_part_bytes cleanly
         loaded_b["hardware"]["ram_parts"] = None
         t_win = render_prometheus([(loaded_b, p)])
         assert_valid_prometheus(self, t_win)

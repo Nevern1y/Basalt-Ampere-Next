@@ -1,6 +1,7 @@
 #include "help.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/program/options.hpp"
 
 namespace basalt::program::cli {
@@ -29,7 +30,7 @@ void usage() {
                  "  --ple-io direct|ram  n-gram table reads. direct (default): 4 KiB SSD\n"
                  "                       reads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start\n"
                  "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
-                 "  --ple-inflight N     outstanding SSD reads (default 256)\n"
+                 "  --ple-inflight N     outstanding SSD reads (default %d)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --kv fp16|int8       KV storage: int8 codes + fp16 scale per 64 values, half the\n"
                  "                       VRAM; default fp16\n"
@@ -96,10 +97,10 @@ void usage() {
                  "                       (GENI requests)\n"
                  "  --no-prompt-skip     a model that stops far prompt rows short runs them through every layer: slower\n"
                  "                       reads, the same math from the last prompt token on, another batch shape's rounding\n"
-                 "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
-                 "                       of RAM each; 0 = read every prompt from the start)\n"
-                 "  --checkpoint-pool-mib N  --serve: page-locked RAM every slot's checkpoints share, held from the start\n"
-                 "                       (default 4096); past it the least recently used checkpoint leaves\n"
+                 "  --prompt-cache N     --serve: checkpoints per conversation (default 6; 0 = read every prompt anew)\n"
+                 "  --checkpoint-pool-mib N|auto:N  --serve: shared host RAM including one save block (default 4096)\n"
+                 "                       N is a cap; auto:N can grow for --prompt-cache states up to 4096 MiB. Both\n"
+                 "                       respect available RAM and the reserve. Parked conversations are separate.\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default 0 = off)\n"
                  "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
                  "  --conversation-cache-min-free-mib N  --serve: physical RAM floor when parking (default 2560)\n"
@@ -253,7 +254,8 @@ void usage() {
                  "  --resident-budget-gib N  the resident mode with at most N GiB of experts in RAM (hottest first;\n"
                  "                       auto when not set: what fits);\n"
                  "                       a budget that would leave less than the RAM floor free is refused, naming\n"
-                 "                       the largest safe value.\n", (long long) basalt::program::kDefaultContext);
+                 "                       the largest safe value.\n", platform::kDefaultTableReadDepth,
+                 (long long) basalt::program::kDefaultContext);
 }
 
 }  // namespace basalt::program::cli

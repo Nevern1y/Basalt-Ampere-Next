@@ -127,7 +127,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     // one-time: events, the stager, the host buffers (for the largest chunk), the identity page table
     for (int i = 0; i < RING_MAX; ++i) {
         if (cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
-        if (cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
+        if (cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) ok = false;
     }
     if (!m.stager && !g.dense()) {   // (a dense model streams no expert blobs)
         m.stager = std::make_unique<Stager>();

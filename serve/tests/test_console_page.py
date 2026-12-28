@@ -171,7 +171,7 @@ class MissingFieldsHide(unittest.TestCase):
 
     def test_an_idle_slot_shows_its_last_request(self):
         out = self.draw(self.slot, self.gpu)["idle"]                     # the live shape of an idle slot in a 4-slot server
-        for shown in ("209.7", "18,005", "100%", "18.2K", "70%", "2.5", "108"):
+        for shown in ("209.7", "18,005", "99.9%", "18.2K", "70%", "2.5", "108"):
             self.assertIn(shown, out)
 
     def test_a_prompt_read_needs_real_reading_for_the_headline_and_the_best(self):
@@ -352,6 +352,20 @@ vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFile
   out.unloadIdleAsleep = unloadView(idleAsleep, asleep);
   drawModels(idleAsleep, "A");
   out.idleAsleepRowCls = $("#models").querySelector(".pop").children[0].className;
+  const mib = 1024 ** 2;
+  const sample = {live: idle, engine: {model: "B", expert_slots: 1286, expert_total: 10240,
+    spill: {experts: 6681, bytes: 13 * 1024 * mib}}, requests: [{hit_rate: .607, pcie_share: .169}],
+    hardware: {ram_used: 24000*mib, ram_total: 32000*mib, ram_parts: {experts: 4500*mib, kv: 2200*mib, other: 17300*mib},
+      gpus: [{index: 0, mem_used: 9000*mib, mem_total: 10240*mib, expert_slots: 1286,
+        vram_parts: {experts: 2570*mib, kv: 754*mib, engine: 4476*mib, other: 1200*mib}}]}};
+  M = sample; setTab("hw");
+  out.active = [$("#p-hw").innerHTML, $("#exp-key").innerHTML, $("#exp-leg").innerHTML];
+  sample.requests[0].ssd_share = .0002; draw();
+  out.tiny = $("#exp-leg").innerHTML;
+  connectionState("offline"); setTab("logs"); setTab("hw");
+  out.lost = [$("#state").textContent, $("#p-hw").innerHTML, $("#unload").hidden, SS.on];
+  M = sample; draw();
+  out.reconnected = $("#p-hw").innerHTML;
   globalThis.out = out;`, Object.assign(ctx, { posts }));
 process.stdout.write(JSON.stringify(ctx.out));
 """
@@ -379,6 +393,19 @@ process.stdout.write(JSON.stringify(ctx.out));
         self.assertEqual((o["unloadIdleAsleep"]["hidden"], o["unloadIdleAsleep"]["id"], o["unloadIdleAsleep"]["disabled"]),
                          (False, "A", False))
         self.assertEqual(o["idleAsleepRowCls"], "opt go")
+        hw, key, legend = o["active"]
+        self.assertIn("1,286", hw)
+        self.assertIn("KV + state", hw)
+        self.assertIn("Basalt other", hw)
+        self.assertIn("Available", hw)
+        self.assertIn("13.0 GiB at load", key)
+        self.assertNotIn("free 13.0", key)
+        self.assertIn("CPU + file", legend)
+        self.assertIn("&lt;0.1%", o["tiny"])
+        self.assertEqual(o["lost"][0], "Offline")
+        self.assertNotIn("1,286", o["lost"][1])
+        self.assertEqual(o["lost"][2:], [True, False])
+        self.assertIn("1,286", o["reconnected"])
 
 
 class LogStreamAndLevels(unittest.TestCase):
