@@ -1,6 +1,6 @@
 """Pack Muse Glimmer 1.5 GGUFs. Keep the text and draft projections in their source block formats."""
-import hashlib
 import json
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +11,8 @@ import model_sections as S
 from gguf_reader import GGUFFile
 from model_file import ModelFile, Stream
 
-TEXT = {6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 40, 42}
+ATX = {128, 129, 130, 131, 155, 157}
+TEXT = {6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 40, 42} | ATX
 DRAFT = {2, 8, 12, 13, 14, 30}
 A = "museglimmer."
 
@@ -34,9 +35,15 @@ class Source:
         check(self.kv.get("general.architecture") == arch and len(self.ts) == len(g.tensors),
               f"{path}: expected {arch} with unique tensor names")
         size = self.path.stat().st_size
-        for t in g.tensors:
+        end = 0
+        for t in sorted(g.tensors, key=lambda t: t.offset):
             n = t.expected_bytes()
-            check(n and self.start + t.offset + n <= size, f"{path}: unsupported or truncated {t.name}")
+            check(n and self.start + t.offset + n <= size, f"{path}: unsupported or truncated {t.name} ({t.type_name})")
+            check(t.offset >= end, f"{path}: overlapping tensor {t.name}")
+            end = t.offset + n
+            if t.type_id in ATX:
+                check(len(t.shape) == 2 and t.shape[1] % 16 == 0 and t.shape[0] % 256 == 0,
+                      f"{path}: {t.name} needs whole ATX slabs and H256 groups")
 
     def need(self, name, *shape):
         t = self.ts.get(name)
@@ -79,7 +86,7 @@ class Plan:
         kv.update({"general.architecture": "museglimmer", "general.name": name, "tokenizer.ggml.pre": "museglimmer",
                    A+"vocab_size": V, A+"output_multiplier": kv[A+"logit_scale"], A+"attention.post_norm_epsilon": 1e-8,
                    A+"image_token_id": tokens.index("<|patch|>"), A+"video_token_id": tokens.index("<|video|>"),
-                   A+"native_gguf": True})
+                   A+"native_gguf": True, A+"attention.q_scale": 1.0, A+"attention.channel_norm": True})
         for key in ("token_embd", "output"):
             self.matrix(src, key+".weight", E, V)
         self.norm(src, "output_norm.weight", E)
@@ -92,10 +99,14 @@ class Plan:
                                   ("ffn_up", E, F), ("ffn_down", F, E)):
                 self.matrix(src, b+k+".weight", cols, rows, rotary=k in ("attn_q", "attn_k"))
             for k in ("q", "k"):
-                t = src.need(b+"attn_"+k+"_norm.weight", 128)
-                x = src.values(t)
-                scale = kv.setdefault(A+"attention.q_scale", float(x[0])) if k == "q" else 1.
-                check(scale > 0 and np.isfinite(scale) and np.all(x == scale), f"{t.name}: expected uniform Q/K scales")
+                self.head_norm(src, b+"attn_"+k+"_norm.weight")
+
+    def head_norm(self, src, key):
+        # The healed layers have nonuniform factors. Follow the same rotary pairs as Q and K.
+        x = src.values(src.need(key, 128))
+        check(np.all(np.isfinite(x)), f"{key}: nonfinite attention norm")
+        data = neox(x, 128).astype('<f4', copy=False).tobytes()
+        self.add(key, "F32", 0, [128], len(data), lambda: data, "rotary_rows")
 
     def add(self, name, ty, tid, shape, size, read, how):
         def chunks():
@@ -111,6 +122,17 @@ class Plan:
         t = src.need(key, cols if part is None else cols*5, rows)
         check(t.type_id in (DRAFT if draft else TEXT), f"{key}: unsupported {t.type_name}")
         n = t.expected_bytes() // (5 if part is not None else 1)
+        # A trellis can cross a row boundary. Never permute encoded rows: the kernel
+        # scatters Q/K products into rotate-half order instead. Stream even the large embedding.
+        check(t.type_id not in ATX or key != "token_embd.weight", "ATX slabs do not support embedding lookup")
+        if not draft and t.type_id != 40 and (not rotary or t.type_id in ATX):
+            def blocks():
+                raw = src.raw(t)
+                step = 8 << 20
+                for offset in range(0, n, step):
+                    yield memoryview(raw[offset:offset + step])
+            self.items.append((key, t.type_name, t.type_id, [cols, rows], n, lambda: Stream(n, blocks()), "as_stored"))
+            return
 
         def read():
             x = src.raw(t).reshape(rows, -1)
@@ -219,9 +241,14 @@ class Plan:
 
 def verify(path, plan):
     """Regenerate every planned tensor from its sources, including optional companions."""
+    import tokenizer
     m = ModelFile(path)
     for section in m.names():
         check(m.verify(section), f"{section}: section checksum mismatch")
+    with tempfile.TemporaryDirectory() as tmp:
+        tokenizer.extract_metadata(plan.kv, Path(tmp))
+        for f in (Path(tmp) / 'tokenizer').iterdir():
+            check(m.read('tokenizer/'+f.name) == f.read_bytes(), f"{f.name}: tokenizer differs from GGUF")
     meta = json.loads(m.read("meta"))
     kv = meta["gguf_kv"]
     check(meta["arch"] == "museglimmer" and dict(kv, **{"general.name": plan.kv["general.name"]}) == plan.kv,
@@ -235,10 +262,11 @@ def verify(path, plan):
             check((t["type"], t["type_id"], t["shape"], t["bytes"]) == (ty, tid, shape, size)
                   and 0 <= t["offset"] <= length - size, f"{name}: invalid tensor descriptor")
             f.seek(base+t["offset"])
-            h = hashlib.sha256()
+            remaining = size
             for chunk in fn().chunks:
-                h.update(chunk)
-            check(hashlib.sha256(f.read(size)).digest() == h.digest(), f"{name}: differs from source GGUF")
+                check(f.read(len(chunk)) == chunk, f"{name}: differs from source GGUF")
+                remaining -= len(chunk)
+            check(not remaining, f"{name}: tensor size mismatch")
     print(f"verified {len(tensors)} tensors and {len(m.names())} section checksums")
 
 

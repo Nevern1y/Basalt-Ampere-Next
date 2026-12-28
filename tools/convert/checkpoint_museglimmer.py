@@ -405,7 +405,6 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None, vck: Checkpoint | 
 
 
 def build(a, Job, fingerprint, die) -> None:
-    import tokenizer
     out = pathlib.Path(a.out)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
@@ -419,37 +418,12 @@ def build(a, Job, fingerprint, die) -> None:
         kv = model_kv(ck, g, name, plan.dg, vck)
     except S.ConvertError as e:
         die(str(e))
-    partial, w = S.stage_pack(out)
-    job = Job(w)
-    ok = False
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            tokenizer.extract_metadata(kv, pathlib.Path(tmp))
-            print("writing sections:", flush=True)
-            for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
-                job.file(f"tokenizer/{p.name}", p)
-            t = time.time()
-            offs = w.add_parts("gguf", [plan.tensor_bytes(it) for it in plan.items], TENSOR_ALIGN)
-            job._report("gguf", w.entries[-1][2], time.time() - t)
-            tens = {}
-            for (name_, type_name, ne, _, how, _), off in zip(plan.items, offs):
-                tens[name_] = {"type": type_name, "type_id": TYPE_ID[type_name], "shape": [int(x) for x in ne],
-                               "bytes": Plan.type_bytes(type_name, ne), "offset": off, "how": how}
-            meta = meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck)
-            job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        w.close()
-        ok = True
-    except S.ConvertError as e:
-        die(str(e))
-    finally:
-        if not ok:
-            try:
-                w.f.close()
-            except OSError:
-                pass
-            partial.unlink(missing_ok=True)
-    S.publish_pack(partial, out, a.force)
-    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+    items = []
+    for it in plan.items:
+        key, ty, shape, _, how, _ = it
+        items.append((key, ty, TYPE_ID[ty], list(map(int, shape)), Plan.type_bytes(ty, shape),
+                      lambda it=it: plan.tensor_bytes(it), how))
+    write_pack(a, Job, die, kv, items, lambda tens: meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck))
 
 
 def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, dck=None, mx8=False, vck=None) -> dict:
@@ -500,28 +474,23 @@ def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, d
     return meta
 
 
-
 def write_pack(a, Job, die, kv, items, meta_fn) -> None:
-    """Write a pack from a GGUF-source plan (tools/convert/museglimmer_gguf.py).
-
-    items: (name, type_name, type_id, shape, size, read, how) where read() returns the tensor bytes or a
-    Stream; meta_fn(tensors) returns the meta dict. Same writer as build() above.
-    """
+    """Publish a checkpoint or GGUF plan, consuming one tensor (bytes or Stream) at a time."""
     import tokenizer
     out = pathlib.Path(a.out)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     partial, w = S.stage_pack(out)
-    job = Job(w)
     ok = False
     try:
+        job = Job(w)
         with tempfile.TemporaryDirectory() as tmp:
             tokenizer.extract_metadata(kv, pathlib.Path(tmp))
             print("writing sections:", flush=True)
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
                 job.file(f"tokenizer/{p.name}", p)
             t = time.time()
-            offs = w.add_parts("gguf", [it[5]() for it in items], TENSOR_ALIGN)
+            offs = w.add_parts("gguf", (read() for _, _, _, _, _, read, _ in items), TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tens = {}
             for (name_, type_name, type_id, shape_, size_, _read, how), off in zip(items, offs):
