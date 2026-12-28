@@ -182,9 +182,16 @@ with its time in the prompt, each 2 x 2 square of its patches averaged as the re
 `--gpu 0,1 --gpu-mode split` (up to 8 cards) divides the layers in order: each card holds its layers' weights and their
 cells, the main card also the embedding, the head, sampling and the drafter. Without `--gpu-share` the main card takes every layer it has
 room for at the context and the later cards the rest, so a model that nearly fits one card keeps its decode speed there;
-`--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise those of one card, at every
-`--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
-with fp16 cells), or two 16 GB cards for the pack.
+`--gpu-share` divides by the shares instead. See [several GPUs](../architecture/multi-gpu.md) for placement options.
+
+With two cards without peer access, the first GPU can start the next prompt chunk while the second finishes the previous one.
+Short prompts, image rows and prompts ending inside a decode window use serial hand-offs. Both cards must have room for their
+own weights and caches. This mode does not turn a single card into a split or speed up single-token generation.
+
+To check a converted pack on two GPUs without P2P, build `museglimmer_split_pipeline_test` with `BUILD_TESTING=ON`, set
+`BASALT_MUSEGLIMMER_PACK` to the `.basalt` path, and run `ctest --test-dir build -R '^museglimmer_split_pipeline$' -V`.
+The test compares greedy tokens and logits against serial chunks at the same cut, cancels a read, then reuses a prefix.
+It runs without speculation and also with DFlash 2 if bundled. A skip is not a two-card validation.
 
 ## Chat
 
