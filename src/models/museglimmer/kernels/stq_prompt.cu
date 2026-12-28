@@ -454,7 +454,13 @@ void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
     switch (a.n) {
         case 40: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<40>, ACC_F16>, grd, blk, 0, st, a); break;
         case 48: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<48>, ACC_F16>, grd, blk, 0, st, a); break;
+        case 50: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<50>, ACC_F16>, grd, blk, 0, st, a); break;
+        case 52: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<52>, ACC_F16>, grd, blk, 0, st, a); break;
+        case 54: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<54>, ACC_F16>, grd, blk, 0, st, a); break;
         case 56: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<56>, ACC_F16>, grd, blk, 0, st, a); break;
+        case 58: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<58>, ACC_F16>, grd, blk, 0, st, a); break;
+        case 60: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<60>, ACC_F16>, grd, blk, 0, st, a); break;
+        case 62: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<62>, ACC_F16>, grd, blk, 0, st, a); break;
         case 64: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<64>, ACC_F16>, grd, blk, 0, st, a); break;
         default:
             if (a.n <= 42) bk::launch_pdl(stq_prompt_gemm_kernel<DynPromptPolicy<1>, ACC_F16>, grd, blk, 0, st, a);
