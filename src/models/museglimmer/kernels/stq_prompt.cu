@@ -548,6 +548,10 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
         stq_prompt_mxfp8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
         return;
     }
+    if (mode == StqPromptMode::Fp16 && sc.q8_scratch) {
+        stq_prompt_q8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
+        return;
+    }
     const bool use_wide = m.K > sc.max_e;
     if (use_wide && m.K > sc.max_f) throw std::invalid_argument("stq_prompt_gemm: K exceeds scratch");
     __half* hi = reinterpret_cast<__half*>(use_wide ? sc.hi_down : sc.hi_in);
@@ -612,6 +616,10 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (stq_prompt_mode() != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
+        return;
+    }
+    if (sc.q8_scratch) {
+        stq_prompt_q8_norm_mlp(gate, up, down, x, norm_w, eps, y, ld_y, M, sc, st);
         return;
     }
     stq_prompt_prepare_down(gate, up, down, x, norm_w, eps, M, sc, st);

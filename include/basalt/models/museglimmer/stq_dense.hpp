@@ -31,11 +31,13 @@ struct StqDecodeScratch {
 /// Carved device scratch for dense STQ prompt calls of up to C rows (kChunk).
 struct StqPromptScratch {
     static constexpr int kStripRows = 2048;   ///< FFN gate/up strip width (multiple of 128, L2-friendly)
+    static constexpr int kQ8StripRows = 4096; ///< gate/up strip width for the int8 prompt prototype (kQ8StripRows % 128 == 0)
     uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool)
     float* inv_in = nullptr;       ///< [2][C][max(E, qd) / 128] fp32
     uint16_t* hi_down = nullptr;   ///< [C][F] fp16 (SwiGLU transformed down activations)
     float* inv_down = nullptr;     ///< [C][F / 128] fp32
     float* u_gu = nullptr;         ///< [2][C][kStripRows] fp32 (gate+up strip outputs)
+    void* q8_scratch = nullptr;    ///< optional int8 prompt path scratch (stq_prompt_q8.cu, BASALT_STQ_PROMPT_Q8=1)
     int max_rows = 0;
     int64_t max_e = 0;
     int64_t max_f = 0;
@@ -127,5 +129,11 @@ void stq_prompt_down(const StqDenseMat& down, float* y, int64_t ld_y, int M, con
 void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
                          const float* norm_w, float eps, float* y, int64_t ld_y, int M, const StqPromptScratch& sc,
                          void* stream);
+
+/// Opt-in Ampere int8 prompt path (BASALT_STQ_PROMPT_Q8=1): STQ_PAIR1 weights decode once per strip into Q8_0-style
+/// int8 codes + fp16 block-32 scales and run through prefill::q8::gemm; activations are Hadamard-128/suh transformed
+/// and quantised per 32-block. Scratch bytes are added to StqPromptScratch when enabled.
+bool stq_prompt_q8_enabled();
+size_t stq_prompt_q8_scratch_bytes(int rows, int64_t max_e, int64_t max_f);
 
 }  // namespace basalt::models::museglimmer

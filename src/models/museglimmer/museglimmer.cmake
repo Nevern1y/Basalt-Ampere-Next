@@ -7,10 +7,10 @@ add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu sr
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
   src/models/museglimmer/kernels/atx.cu
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
-  src/models/museglimmer/kernels/stq_prompt.cu)
+  src/models/museglimmer/kernels/stq_prompt.cu src/models/museglimmer/kernels/stq_prompt_q8.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCHS_A}")   # packed E2M1 KV decode (guarded)
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 ${_gpu_runtime_target})
+target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 prefill_q8 ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/placement.cpp
   src/models/museglimmer/native.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
