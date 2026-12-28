@@ -145,6 +145,8 @@ public:
     const CardCut& cut() const { return cut_; }
     int card_of(int l) const { return cut_.card_of(l); }
     int device_of(int card) const { return cut_.device_of(card); }
+    /// [split] Peer access between the cards is enabled (P2P); without it the hand-offs go through host RAM.
+    bool split_peer_ok() const { return split_peer_ok_; }
     /// Card `card`'s KV pool: the cells of its layers (and on the main card the sessions' fixed regions).
     core::SharedKvPool& kv_pool(int card = 0) { return *pools_[(size_t) card]; }
     const core::SharedKvPool& kv_pool(int card = 0) const { return *pools_[(size_t) card]; }
@@ -190,6 +192,7 @@ private:
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
     int64_t split_want_ = 0;
     uint64_t split_vision_ = 0;
+    bool split_peer_ok_ = false;
 
     Pack pack_;
     model::ModelDesc desc_;

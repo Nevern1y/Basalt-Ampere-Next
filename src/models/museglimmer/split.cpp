@@ -103,7 +103,7 @@ bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector
     kernels::wgemm::plan_device(devices[0]);
     core::plan_sms_device(devices[0]);
     int tried = 0;
-    core::enable_peer_access((int) flags_.gpus.cards.size(), tried);
+    split_peer_ok_ = core::enable_peer_access((int) flags_.gpus.cards.size(), tried) > 0;
     return true;
 }
 

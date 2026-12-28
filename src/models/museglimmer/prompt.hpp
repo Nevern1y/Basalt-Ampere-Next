@@ -71,8 +71,23 @@ public:
     void drafter_tap(int j, const float* x, int rows, cudaStream_t st);
     /// [split] A later card's taps: into the main card's activation buffer on `main_st`.
     void taps_to(PromptPath* main, cudaStream_t main_st) { main_ = main, main_st_ = main_st; }
+    /// [split] Stage a later card's tap through page-locked host memory instead of a peer copy (no peer access).
+    void stage_tap_host(float* p) { tap_host_ = p; }
+    /// [split] Pipelined taps: host slots per chunk parity and tap j (the last card fills, the main card drains).
+    void stage_tap_pipe(float* base, int64_t slot_elems, int64_t tap_elems) {
+        ptap_host_ = base, ptap_slot_elems_ = slot_elems, ptap_tap_elems_ = tap_elems;
+    }
+    void set_tap_pipe(bool on) { tap_pipe_ = on; }
+    void set_tap_slot(int s) { tap_slot_ = s; }
+    float* ptap_slot(int s, int j) const {
+        return ptap_host_ + (size_t) s * (size_t) ptap_slot_elems_ + (size_t) j * (size_t) ptap_tap_elems_;
+    }
+    cudaEvent_t ptap_sent_ev(int s, int j) const { return ptap_sent_[s][j]; }
+    cudaEvent_t ptap_used_ev(int s, int j) const { return ptap_used_[s][j]; }
+    void* tap_act() const { return dact_; }
+    void tap_project(int j, int rows, cudaStream_t st, int slot) { project_tap(j, rows, st, slot); }
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
-    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
+    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, int slot = -1);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input
@@ -90,7 +105,8 @@ private:
     void embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     void attend(int l, int rows, int64_t pos0, const int32_t* pos, const SegKv& kv, cudaStream_t st);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
-    void project_tap(int j, int rows, cudaStream_t st);
+    void project_tap(int j, int rows, cudaStream_t st, int slot = -1);
+    float* dacc_at(int slot) const { return dacc_ + (size_t) (slot < 0 ? tap_slot_ : slot) * (size_t) dacc_stride_; }
     size_t stage_bytes_ = 0;
     size_t loan_bytes_ = 0;   // ephemeral buffers only: the cached MX plan and cuBLAS scalars stay intact
     struct Carve;
@@ -127,10 +143,19 @@ private:
     std::unique_ptr<MainCardBlas> main_bits_;                   // [split] on a later card: the main card's algorithms
     PromptPath* main_ = nullptr;                                // [split] on a later card: the main card's path, its taps' home
     cudaStream_t main_st_ = nullptr;
+    float* tap_host_ = nullptr;                                 // [split] host staging for the tap's bf16 rows
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
+    float* ptap_host_ = nullptr;                                // [split] pipelined taps: host slots [2][kTaps]
+    int64_t ptap_slot_elems_ = 0, ptap_tap_elems_ = 0;
+    cudaEvent_t ptap_sent_[2][5] = {};                          // this card: the slot holds the tap's rows
+    cudaEvent_t ptap_used_[2][5] = {};                          // the main card: the tap is projected, the slot free
+    bool ptap_used_flag_[2][5] = {};
+    bool tap_pipe_ = false;
+    int tap_slot_ = 0;
     void* blas_ws_ = nullptr;
     float* zero_ = nullptr;                                     // [beta=0, native alpha=1] outside the loan
-    float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
+    float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [2][C][E] (parity)
+    int64_t dacc_stride_ = 0;                                   // one chunk's [C][E] floats
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)
     int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)

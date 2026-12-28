@@ -107,7 +107,8 @@ void PromptPath::layout_live(Carve& c, const Geometry& g, bool drafter, bool has
         dact_ = tap.take<uint16_t>(C * E);
         cpos_ = tap.take<int32_t>(C * 3);
         c.at = std::max(c.at, tap.at);
-        dacc_ = c.take<float>(C * E);
+        dacc_ = c.take<float>(2 * C * E);   // two chunk parities for the pipelined taps
+        dacc_stride_ = (int64_t) C * E;
     }
 }
 
@@ -136,6 +137,12 @@ PromptPath::~PromptPath() {
     if (staged_) cudaEventDestroy(staged_);
     for (cudaEvent_t e : {tap_sent_, tap_used_})
         if (e) cudaEventDestroy(e);
+    for (int s = 0; s < 2; ++s)
+        for (int j = 0; j < kTaps; ++j) {
+            if (ptap_sent_[s][j]) cudaEventDestroy(ptap_sent_[s][j]);
+            if (ptap_used_[s][j]) cudaEventDestroy(ptap_used_[s][j]);
+        }
+    cudaGetLastError();
     if (io_h_) cudaFreeHost(io_h_);
     if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
@@ -184,8 +191,14 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
             main_bits_ = std::make_unique<MainCardBlas>();
             if (!main_bits_->init(m.device(), err)) return false;
             bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
+            for (int s2 = 0; s2 < 2 && ok; ++s2)
+                for (int j = 0; j < kTaps && ok; ++j)
+                    ok = cudaEventCreateWithFlags(&ptap_sent_[s2][j], cudaEventDisableTiming) == cudaSuccess;
             const core::OnDevice on(m.device());
             ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
+            for (int s2 = 0; s2 < 2 && ok; ++s2)
+                for (int j = 0; j < kTaps && ok; ++j)
+                    ok = ok && cudaEventCreateWithFlags(&ptap_used_[s2][j], cudaEventDisableTiming) == cudaSuccess;
             if (!ok) {
                 cudaGetLastError();
                 err = "cannot create the prompt path's tap events";

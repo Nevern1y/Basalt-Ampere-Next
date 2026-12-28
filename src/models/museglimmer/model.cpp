@@ -490,7 +490,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cut_.n_layers = g.n_layers;
     cut_.devices = {device_};
     if (split) {
-        if (g.native) return {model::Status::Error, "museglimmer: native GGUF packs require a single card"};
+        // native GGUF packs run on a split too: the split path is layer-cut and type-agnostic (its prompt and decode
+        // steps use the same native kernels as a single card)
         split_want_ = want;
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
         if (!split_open(req.gpus, err)) return {model::Status::Error, err};
