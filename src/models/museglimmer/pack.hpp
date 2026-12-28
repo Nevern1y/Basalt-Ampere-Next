@@ -24,6 +24,8 @@ struct DraftGeometry {
 
 struct Geometry {
     bool native = false;   // native GGUF blocks with folded norms and separate attention projections
+    bool channel_norm = false;   // per-layer Q/K gain vectors rather than scalar Q and unit K
+    bool atx = false;            // prompt scratch for H256 activations
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv = 0, hd = 0, window = 0;
     float rms_eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.f, rope_base = 5e5f, out_mult = 1.f, softcap = 0.f;

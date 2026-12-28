@@ -1,12 +1,13 @@
 // src/models/museglimmer/split_run.hpp - what a split's sessions share on the cards (split.hpp): each later card's forward
 // scratch, prompt path and stream, and the hand-off between the cards. Each graph runs after the
 // preceding card's event. The main card runs the head after the last card returns its rows.
-// A prompt chunk or picture crosses the split by a peer copy (staged by the driver without peer access).
+// Without peer access, prompt chunks cross through mapped host slots, one per in-flight chunk.
 #pragma once
 
 #include "basalt/core/cuda_error.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/model/batch_window.hpp"
+#include "models/museglimmer/model.hpp"
 
 #include <cuda_runtime.h>
 
@@ -30,8 +31,35 @@ bool launch_split(int cards, Launch launch, Wait wait) {
     return launch(cards);   // optional head and drafter taps back on the main card
 }
 
-class MuseGlimmerModel;
 struct Shared;
+
+struct SplitTap {
+    float* host = nullptr;   // BF16 pairs, used only for a tap on the second card
+};
+
+struct PromptStaging {
+    size_t slots, plane, scales, tap_bytes, taps;
+    size_t bytes() const { return slots * (2 * plane + scales + taps * tap_bytes); }
+};
+
+inline PromptStaging prompt_staging(int cards, bool peer, int remote_taps, int rows, int width) {
+    const bool pipe = split_pipeline(cards, peer);
+    const size_t slots = peer || cards < 2 ? 0 : pipe ? 2 : 1;
+    const size_t plane = (size_t) rows * width * sizeof(float);
+    return {slots, plane, (size_t) rows * sizeof(float), plane / 2, (size_t) (pipe ? remote_taps : (remote_taps > 0))};
+}
+
+// Every interior chunk reaches the canonical boundary. Only the final chunk can need a decode window.
+inline bool pipeline_chunks(int64_t pos, int rows, int chunk) {
+    return rows > chunk - pos % chunk && (pos + rows - 1) % chunk >= kRows;
+}
+
+// Both streams must be drained even if the first reports a deferred error.
+template<class Others, class Main>
+bool drain_split(Others others, Main main) {
+    const bool ok = others();
+    return main() && ok;
+}
 
 struct SplitShared {
     struct Card {
@@ -58,14 +86,8 @@ struct SplitShared {
     float* host_x[2] = {nullptr, nullptr};   ///< [chunk][n_embd] fp32: the residual rows (two slots: chunk pipeline)
     float* host_aux[2] = {nullptr, nullptr}; ///< [chunk][n_embd] fp32: the normed rows, or the fp4 activation plane
     float* host_gs[2] = {nullptr, nullptr};  ///< [chunk]: the fp4 token scales
-    float* host_tap = nullptr;             ///< [chunk][n_embd] bf16: a later card's drafter tap
-    float* host_tap_pipe = nullptr;        ///< [2][kTaps][chunk][n_embd] bf16: pipelined taps from the last card
-    int64_t host_tap_tap_elems = 0;        ///< one tap slot in floats (chunk * n_embd / 2)
-    int64_t host_tap_slot_elems = 0;       ///< one chunk parity's slots in floats (kTaps of them)
-    /// Chunk pipeline across two cards: slot i is refilled by card 0 only after the last card has read it.
-    cudaEvent_t pipe_done[2] = {nullptr, nullptr};   ///< card 0 filled the slot (its stream)
-    cudaEvent_t pipe_free[2] = {nullptr, nullptr};   ///< the last card read the slot (its stream)
-    bool pipe_used[2] = {false, false};
+    float* host_tap = nullptr;             ///< serial chunks reuse the first remote tap slot
+    SplitTap deferred[2][kTaps]{};
     /// One graph per card plus the main card's optional final graph.
     model::GraphLru<std::vector<core::CapturedGraph>> batch{128};
 

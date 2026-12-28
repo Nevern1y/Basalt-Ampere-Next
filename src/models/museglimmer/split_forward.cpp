@@ -13,10 +13,6 @@ namespace basalt::models::museglimmer {
 SplitShared::~SplitShared() {
     sync();
     batch.clear();
-    for (int i = 0; i < 2; ++i) {
-        if (pipe_done[i]) cudaEventDestroy(pipe_done[i]);
-        if (pipe_free[i]) cudaEventDestroy(pipe_free[i]);
-    }
     for (Card& c : cards) {
         const core::OnDevice on(c.dev);
         c.sh.reset();
@@ -50,22 +46,6 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             err = "cannot create an event on CUDA" + std::to_string(cd.dev);
             return false;
         }
-        if (c == 0 && !peer) {   // pipe_done lives on the main card: recorded on its stream
-            for (int i = 0; i < 2; ++i)
-                if (cudaEventCreateWithFlags(&pipe_done[i], cudaEventDisableTiming) != cudaSuccess) {
-                    cudaGetLastError();
-                    err = "cannot create the split's pipeline events";
-                    return false;
-                }
-        }
-        if (c == 1 && !peer) {   // pipe_free lives on the last card: recorded on its stream
-            for (int i = 0; i < 2; ++i)
-                if (cudaEventCreateWithFlags(&pipe_free[i], cudaEventDisableTiming) != cudaSuccess) {
-                    cudaGetLastError();
-                    err = "cannot create the split's pipeline events";
-                    return false;
-                }
-        }
         if (c == 0) continue;
         if (cudaStreamCreateWithFlags(&cd.stream, cudaStreamNonBlocking) != cudaSuccess) {
             cudaGetLastError();
@@ -73,7 +53,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
         cd.sh = std::make_unique<Shared>();
-        if (!cd.sh->init(m, rows, false, err, false) || !cd.sh->prompt.init(m, err)) {
+        if (!cd.sh->init(m, rows, false, err, false) || !cd.sh->prompt.init(m, err, true)) {
             err = "CUDA" + std::to_string(cd.dev) + ": " + err;
             return false;
         }
@@ -113,36 +93,33 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             tap[(size_t) j] = reinterpret_cast<float*>(at);
             at += x;
         }
-    if (!peer) {
-        // the prompt hand-off stages through page-locked host memory (a prompt chunk is prompt_chunk() rows); two slots
-        // for the chunk pipeline: card 0 fills one while the last card reads the other
-        const size_t chunk = (size_t) prompt_chunk(m.geo());
-        const size_t pxb = chunk * E * 4;
-        const size_t slotb = 2 * pxb + chunk * 4;
-        const size_t tapb = (size_t) kTaps * chunk * E * 2;   // one chunk parity's pipelined tap slots
-        void* hp = nullptr;
-        if (cudaHostAlloc(&hp, 2 * slotb + chunk * E * 2 + 2 * tapb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-            cudaGetLastError();
-            err = "out of page-locked memory for the split's prompt staging";
-            return false;
-        }
-        host.push_back(hp);
-        void* hd = nullptr;
-        if (cudaHostGetDevicePointer(&hd, hp, 0) != cudaSuccess) {
-            cudaGetLastError();
-            err = "the split's prompt staging is not mapped";
-            return false;
-        }
-        uint8_t* q = static_cast<uint8_t*>(hd);
-        for (int i = 0; i < 2; ++i) {
-            host_x[i] = reinterpret_cast<float*>(q);   q += pxb;
-            host_aux[i] = reinterpret_cast<float*>(q); q += pxb;
-            host_gs[i] = reinterpret_cast<float*>(q);  q += chunk * 4;
-        }
-        host_tap = reinterpret_cast<float*>(q); q += chunk * E * 2;
-        host_tap_pipe = reinterpret_cast<float*>(q);
-        host_tap_tap_elems = (int64_t) (chunk * E / 2);
-        host_tap_slot_elems = (int64_t) kTaps * host_tap_tap_elems;
+    const auto staging = prompt_staging(n, peer, taps, prompt_chunk(m.geo()), m.geo().n_embd);
+    if (!staging.slots) return true;
+    void* hp = nullptr;
+    if (cudaHostAlloc(&hp, staging.bytes(), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        cudaGetLastError();
+        err = "out of page-locked memory for the split's prompt staging";
+        return false;
+    }
+    host.push_back(hp);
+    void* hd = nullptr;
+    if (cudaHostGetDevicePointer(&hd, hp, 0) != cudaSuccess) {
+        cudaGetLastError();
+        err = "the split's prompt staging is not mapped";
+        return false;
+    }
+    auto* q = static_cast<uint8_t*>(hd);
+    for (size_t i = 0; i < staging.slots; ++i) {
+        host_x[i] = reinterpret_cast<float*>(q);   q += staging.plane;
+        host_aux[i] = reinterpret_cast<float*>(q); q += staging.plane;
+        host_gs[i] = reinterpret_cast<float*>(q);  q += staging.scales;
+        if (i == 0 && taps) host_tap = reinterpret_cast<float*>(q);
+        if (staging.slots == 2)
+            for (int j = 0; j < kTaps; ++j)
+                if (tap[(size_t) j]) {
+                    deferred[i][j].host = reinterpret_cast<float*>(q);
+                    q += staging.tap_bytes;
+                }
     }
     return true;
 }
@@ -151,9 +128,6 @@ bool Session::split_init(std::string& err) {
     if (sh_->split) return true;
     auto sp = std::make_unique<SplitShared>();
     if (!sp->init(m_, sh_->R, err)) return false;
-    for (size_t c = 1; c < sp->cards.size(); ++c) sp->cards[c].sh->prompt.stage_tap_host(sp->host_tap);
-    if (sp->cards.size() > 1 && sp->host_tap_pipe)
-        sp->cards[1].sh->prompt.stage_tap_pipe(sp->host_tap_pipe, sp->host_tap_slot_elems, sp->host_tap_tap_elems);
     sh_->split = std::move(sp);
     return true;
 }
@@ -227,7 +201,7 @@ void Session::split_card_body(int card, int rows, int64_t full_keys) {
 bool Session::split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err) {
     SplitShared& sp = *sh_->split;
     const int n = m_.cut().cards();
-    if (cudaStreamSynchronize(stream_) != cudaSuccess || !sp.sync()) {
+    if (!drain_split([&] { return sp.sync(); }, [&] { return cudaStreamSynchronize(stream_) == cudaSuccess; })) {
         err = "a card's stream failed";
         return false;
     }
@@ -287,13 +261,52 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
     return launch_split(n, launch, wait);
 }
 
+// One chunk in flight on each card. The return wait for k follows submission of k+1, before the main card
+// consumes k's draft taps or touches slot k again. Cancellation has no k+1, so it needs the explicit final wait.
+model::Result Session::split_prefill(const model::PrefillRequest& r) {
+    const int chunk = prompt_chunk(g_);
+    int submitted = 0, pending = 0, slot = 0;
+    const auto finish = [&] {
+        split_drain_taps(slot ^ 1, pending, r.pos + submitted - pending);
+        if (r.progress) {
+            split_check(cudaStreamSynchronize(stream_), "completing a split chunk");
+            r.progress(submitted);
+        }
+    };
+    std::string err;
+    try {
+        while (submitted < r.n_tokens && !(r.stop && r.stop())) {
+            const int64_t pos = r.pos + submitted;
+            const int rows = (int) std::min<int64_t>(r.n_tokens - submitted, chunk - pos % chunk);
+            split_prompt(r.tokens + submitted, nullptr, rows, pos, slot);
+            if (pending) finish();
+            submitted += rows;
+            pending = rows;
+            slot ^= 1;
+        }
+        if (pending) {
+            split_check(cudaStreamWaitEvent(stream_, sh_->split->cards.back().done, 0), "waiting for the final split chunk");
+            finish();
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+    }
+    const bool drained = drain_split([&] { return split_sync(); }, [&] { return cudaStreamSynchronize(stream_) == cudaSuccess; });
+    if (!err.empty() || !check(err)) return {model::Status::Error, "museglimmer: split prompt: " + err};
+    if (!drained) return {model::Status::Error, "museglimmer: a split prompt stream failed"};
+    hist_.insert(hist_.end(), r.tokens, r.tokens + submitted);
+    head_rows_ = 0;
+    stale_ = false;
+    return {};
+}
+
 // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input
-// copied to the next card (no rounding at the cut); the main card's stream waits for the last card.
-void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, int slot, bool last) {
+// copied to the next card (no rounding at the cut). A pipeline delays the return wait by exactly one hand-off.
+void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, int slot) {
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
-    const bool pipe = slot >= 0 && !sp.peer && m_.cut().cards() == 2;
-    const int s = pipe ? (slot & 1) : 0;
+    const bool pipe = slot >= 0;
+    const int s = pipe ? slot : 0;
     sh_->prompt.set_tap_slot(s);
     if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0));
     else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0));
@@ -304,31 +317,29 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         SplitShared::Card& cd = sp.cards[(size_t) c];
         const bool xn = m_.pack().mx8 || g_.native || m_.layer(m_.cut().begin(c)).stq_qgkv.blob;   // the next layer's input as fp32 normed rows
         const size_t xb = (size_t) n * E * 4;
-        const size_t a4b = basalt::prefill::fp4_dense::act_bytes(n, E);
-        if (!sp.peer) {   // no peer access: the previous card writes the rows to page-locked host memory
-            if (pipe && sp.pipe_used[s])   // the last card has yet to read this slot (the chunk two back)
-                split_check(cudaStreamWaitEvent(stream_, sp.pipe_free[s], 0), "cudaStreamWaitEvent");
+        const size_t a4b = xn ? 0 : basalt::prefill::fp4_dense::act_bytes(n, E);
+        // Both activation buffers have whole-chunk capacity. Mapped copies require whole float4s even on odd tails.
+        const int scales = (n + 3) & ~3;
+        if (!sp.peer) {
             const core::OnDevice on(before.dev);
             bk::copy_from_mapped(sp.host_x[s], prev->x_rows(), (int64_t) n * E, prev_st);
             if (xn) bk::copy_from_mapped(sp.host_aux[s], prev->xn_rows(), (int64_t) n * E, prev_st);
             else {
                 bk::copy_from_mapped(sp.host_aux[s], static_cast<const float*>(prev->a4_rows()), (int64_t) (a4b / 4), prev_st);
-                bk::copy_from_mapped(sp.host_gs[s], prev->gs_rows(), n, prev_st);
+                bk::copy_from_mapped(sp.host_gs[s], prev->gs_rows(), scales, prev_st);
             }
         }
-        if (pipe) {
+        {
             const core::OnDevice on(before.dev);
-            split_check(cudaEventRecord(sp.pipe_done[s], prev_st), "cudaEventRecord");
-        } else {
-            const core::OnDevice on(before.dev);
-            split_check(cudaEventRecord(before.done, prev_st), "cudaEventRecord");
+            split_check(cudaEventRecord(before.done, prev_st), "publishing prompt rows");
+            // Wait snapshots the *previous* record of cd.done. Chunk k+1 can cross while k finishes;
+            // k's taps are consumed on this stream before k+2 can overwrite either slot.
+            if (pipe) split_check(cudaStreamWaitEvent(prev_st, cd.done, 0), "waiting for the previous prompt chunk");
         }
         const core::OnDevice on(cd.dev);
         PromptPath& p = cd.sh->prompt;
-        p.taps_to(&sh_->prompt, stream_);
-        p.set_tap_slot(s);
-        p.set_tap_pipe(pipe && m_.has_drafter());
-        split_check(cudaStreamWaitEvent(cd.stream, pipe ? sp.pipe_done[s] : before.done, 0), "cudaStreamWaitEvent");
+        p.taps_to(&sh_->prompt, stream_, sp.host_tap, pipe ? sp.deferred[s] : nullptr);
+        split_check(cudaStreamWaitEvent(cd.stream, before.done, 0), "cudaStreamWaitEvent");
         const int32_t* pos = p.positions(n, pos0, cd.stream);
         if (sp.peer) {
             split_check(cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, xb, cd.stream), "cudaMemcpyPeerAsync");
@@ -343,46 +354,29 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
             if (xn) bk::copy_from_mapped(p.xn_rows(), sp.host_aux[s], (int64_t) n * E, cd.stream);
             else {
                 bk::copy_from_mapped(static_cast<float*>(p.a4_rows()), sp.host_aux[s], (int64_t) (a4b / 4), cd.stream);
-                bk::copy_from_mapped(p.gs_rows(), sp.host_gs[s], n, cd.stream);
-            }
-            if (pipe) {   // the slot is free for card 0's write of the chunk two ahead
-                split_check(cudaEventRecord(sp.pipe_free[s], cd.stream), "cudaEventRecord");
-                sp.pipe_used[s] = true;
+                bk::copy_from_mapped(p.gs_rows(), sp.host_gs[s], scales, cd.stream);
             }
         }
         p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false);
         prev = &p;
         prev_st = cd.stream;
     }
-    if (pipe && !last) return;   // the last card is still on this chunk: the main card moves on to the next one
     const SplitShared::Card& lastc = sp.cards.back();
     {
         const core::OnDevice on(lastc.dev);
         split_check(cudaEventRecord(lastc.done, prev_st), "cudaEventRecord");
     }
-    split_check(cudaStreamWaitEvent(stream_, lastc.done, 0), "cudaStreamWaitEvent");
+    if (!pipe) split_check(cudaStreamWaitEvent(stream_, lastc.done, 0), "cudaStreamWaitEvent");
 }
 
-// [split] A pipelined chunk's deferred drafter work on the main card: the last card's taps are in the host slots (their
-// events on its stream); project them into the chunk's tap sum and commit the chunk, in j order. Called after the next
-// chunk is queued, so it falls in the gap the main card has before the one after it.
+// The main stream already waits on the last card's completion record for this slot.
 void Session::split_drain_taps(int slot, int rows, int64_t pos) {
-    SplitShared& sp = *sh_->split;
-    if (m_.cut().cards() < 2 || !m_.has_drafter()) return;
-    const int E = g_.n_embd;
-    PromptPath& mainp = sh_->prompt;
-    PromptPath& cp = sp.cards[1].sh->prompt;
-    const int l0 = m_.cut().begin(1);
-    const core::OnDevice on(m_.device());
-    for (int j = 0; j < kTaps; ++j) {
-        if (kTapLayers[j] < l0) continue;   // that tap ran on the main card: already in the chunk's sum
-        const int64_t half = (int64_t) rows * E / 2;
-        split_check(cudaStreamWaitEvent(stream_, cp.ptap_sent_ev(slot, j), 0), "cudaStreamWaitEvent");
-        bk::copy_from_mapped(reinterpret_cast<float*>(mainp.tap_act()), cp.ptap_slot(slot, j), half, stream_);
-        mainp.tap_project(j, rows, stream_, slot);
-        split_check(cudaEventRecord(cp.ptap_used_ev(slot, j), stream_), "cudaEventRecord");
-    }
-    if (ds_) mainp.draft_commit(*ds_, rows, pos, stream_, slot);
+    if (!ds_) return;
+    PromptPath& main = sh_->prompt;
+    const auto& taps = sh_->split->deferred[slot];
+    for (int j = 0; j < kTaps; ++j)
+        if (taps[j].host) main.consume_tap(taps[j], j, rows, stream_, slot);
+    main.draft_commit(*ds_, rows, pos, stream_, slot);
 }
 
 }  // namespace basalt::models::museglimmer

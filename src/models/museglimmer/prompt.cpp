@@ -68,7 +68,8 @@ void PromptPath::layout_live(Carve& c, const Geometry& g, bool drafter, bool has
         h16_ = c.take<uint16_t>(C * F);
     } else if (g.native) {
         gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
-        q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
+        const size_t max_k = std::max({F, E, qd});
+        q8_ = c.take<uint8_t>(std::max(prefill::mmq::q8_bytes(C, max_k), g.atx ? C * max_k * sizeof(uint16_t) : 0));
     } else {
         a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
@@ -107,8 +108,7 @@ void PromptPath::layout_live(Carve& c, const Geometry& g, bool drafter, bool has
         dact_ = tap.take<uint16_t>(C * E);
         cpos_ = tap.take<int32_t>(C * 3);
         c.at = std::max(c.at, tap.at);
-        dacc_ = c.take<float>(2 * C * E);   // two chunk parities for the pipelined taps
-        dacc_stride_ = (int64_t) C * E;
+        dacc_ = c.take<float>(C * E);
     }
 }
 
@@ -137,14 +137,7 @@ PromptPath::~PromptPath() {
     if (staged_) cudaEventDestroy(staged_);
     for (cudaEvent_t e : {tap_sent_, tap_used_})
         if (e) cudaEventDestroy(e);
-    for (int s = 0; s < 2; ++s)
-        for (int j = 0; j < kTaps; ++j) {
-            if (ptap_sent_[s][j]) cudaEventDestroy(ptap_sent_[s][j]);
-            if (ptap_used_[s][j]) cudaEventDestroy(ptap_used_[s][j]);
-        }
-    cudaGetLastError();
     if (io_h_) cudaFreeHost(io_h_);
-    if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (base_ && !m_->shared_region()) {
         m_->streamer().drop_cache();
@@ -152,11 +145,10 @@ PromptPath::~PromptPath() {
     }
 }
 
-bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
+bool PromptPath::init(const MuseGlimmerModel& m, std::string& err, bool later) {
     m_ = &m;
     const bool use_draft = m.has_drafter();
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
-        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
@@ -185,20 +177,12 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
             return false;
         }
         blas_ = h;
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
+        if (later) {   // also for two logical parts on one device (--diag-gpu-same)
             main_bits_ = std::make_unique<MainCardBlas>();
             if (!main_bits_->init(m.device(), err)) return false;
             bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
-            for (int s2 = 0; s2 < 2 && ok; ++s2)
-                for (int j = 0; j < kTaps && ok; ++j)
-                    ok = cudaEventCreateWithFlags(&ptap_sent_[s2][j], cudaEventDisableTiming) == cudaSuccess;
             const core::OnDevice on(m.device());
             ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
-            for (int s2 = 0; s2 < 2 && ok; ++s2)
-                for (int j = 0; j < kTaps && ok; ++j)
-                    ok = ok && cudaEventCreateWithFlags(&ptap_used_[s2][j], cudaEventDisableTiming) == cudaSuccess;
             if (!ok) {
                 cudaGetLastError();
                 err = "cannot create the prompt path's tap events";
@@ -433,6 +417,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const auto mul = [&](const Mat& mat, float* x, float* y, int64_t ld) {
         core::ScopedStreamWeight gm;
         const Mat am = bind_m(mat, gm);
+        if (atx::supported(am.type))
+            return atx::product(am.type, am.w, x, false, (int) am.K, (int) am.rows, rows, y, (int) ld, am.rotary_rows, q8_, st);
         // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
         const bool packed = am.type == 30 || am.gguf_scale != 1.0f;
         float* dst = packed && ld != am.rows ? gate_ : y;
@@ -564,6 +550,7 @@ void PromptPath::attend(int l, int rows, int64_t pos0, const int32_t* pos, const
     Prep p;
     p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
     p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
+    p.q_norm = w.q_norm, p.k_norm = w.k_norm;
     p.q_out = qp_;
     p.kv.c[0] = kv;
     attn_prep(p, rows, st);

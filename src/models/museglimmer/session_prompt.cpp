@@ -41,28 +41,14 @@ model::Result Session::prefill(const model::PrefillRequest& r, const int32_t* ta
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
+    if (sh_->split && split_pipeline(m_.cut().cards(), sh_->split->peer) && !tail &&
+        pipeline_chunks(r.pos, r.n_tokens, prompt_chunk(g_))) return split_prefill(r);
     int windows = 0;
-    int pipe_slot = 0;   // the chunk pipeline's staging slot
-    int pend_n = 0, pend_slot = 0;   // a pipelined chunk whose drafter taps and commit are still to be drained
-    int64_t pend_pos = 0;
-    bool pend_valid = false;
-    // The chunk pipeline needs two cards without peer access (the staging slots double-buffer through host memory) and
-    // every chunk of this prompt on the prompt path: a decode-window chunk or the tail's 1-row body would run beside
-    // the last card's chunk.
-    bool pipe_all = m_.cut().split() && m_.cut().cards() == 2 && !sh_->split->peer && !r.beside && !m_.streamer().active();
-    if (pipe_all)
-        for (int t0 = 0; t0 < r.n_tokens;) {
-            const int64_t at = r.pos + t0;
-            const int n = (int) std::min<int64_t>(r.n_tokens - t0, prompt_chunk(g_) - at % prompt_chunk(g_));
-            if ((at + n - 1) % prompt_chunk(g_) < kRows || (tail && t0 + n == r.n_tokens)) { pipe_all = false; break; }
-            t0 += n;
-        }
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, prompt_chunk(g_) - at % prompt_chunk(g_));
         if ((at + n - 1) % prompt_chunk(g_) >= kRows) {   // the prompt path
-            bool deferred = false;   // a pipelined chunk: the last card is still running, no sync here
             try {
                 if (tail && t0 + n == r.n_tokens) {
                     const PromptPath::Prefix prefix{n, at};
@@ -72,31 +58,16 @@ model::Result Session::prefill(const model::PrefillRequest& r, const int32_t* ta
                     tail_pos_ = at + n;
                     tail_token_ = *tail;
                     prepared = true;
-                } else if (m_.cut().split()) {
-                    // the chunk pipeline (decided above for the whole prompt): card 0 reads chunk k+1 while the last card
-                    // finishes chunk k
-                    const bool last_chunk = t0 + n == r.n_tokens;
-                    split_prompt(r.tokens + t0, nullptr, n, at, pipe_all ? pipe_slot : -1, last_chunk);
-                    if (pipe_all) {
-                        if (m_.has_drafter()) {
-                            // the previous chunk's taps and commit, after this chunk is queued on the main stream
-                            if (pend_valid) split_drain_taps(pend_slot, pend_n, pend_pos);
-                            pend_valid = true, pend_slot = pipe_slot, pend_n = n, pend_pos = at;
-                        }
-                        pipe_slot ^= 1;
-                        deferred = !last_chunk;
-                    }
-                } else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                } else if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                m_.streamer().profile_stage(core::DenseStage::commit, ps);
+                if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
+                m_.streamer().profile_stage(core::DenseStage::idle, ps);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
-            m_.streamer().profile_stage(core::DenseStage::commit, ps);
-            if (ds_ && !(pipe_all && m_.has_drafter()))   // pipelined: drained after the next chunk is queued
-                sh_->prompt.draft_commit(*ds_, n, at, ps);
-            m_.streamer().profile_stage(core::DenseStage::idle, ps);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
-            if (!deferred && cudaStreamSynchronize(ps) != cudaSuccess)
-                return {model::Status::Error, "museglimmer: the prompt failed"};
+            if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             m_.streamer().profile_collect();
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = 0;     // no logits for these rows
@@ -131,9 +102,8 @@ model::Result Session::prefill(const model::PrefillRequest& r, const int32_t* ta
             r.progress(t0);
         }
     }
-    if (pend_valid) split_drain_taps(pend_slot, pend_n, pend_pos);   // the last pipelined chunk's commit
-    (void) split_sync();   // a pipelined prompt: the last card may still be on its chunk (cancel, or the final one)
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    if (!drain_split([&] { return split_sync(); }, [&] { return cudaStreamSynchronize(stream_) == cudaSuccess; }))
+        return {model::Status::Error, "museglimmer: the prompt failed"};
     m_.streamer().profile_collect();
     stale_ = false;
     return {};

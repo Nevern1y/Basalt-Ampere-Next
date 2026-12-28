@@ -3,7 +3,7 @@
 
 #include "models/museglimmer/model.hpp"
 
-#include "basalt/core/card_link.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
@@ -90,11 +90,18 @@ uint64_t main_reserve(const model::LoadRequest& req) {
 model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
     const int n = std::max(flags_.sessions, 1);
     const bool draft = flags_.draft && pack_.geo.draft.layers > 0;
-    return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, kv_, n, flags_.vision, draft),
-                         card_fixed_bytes(pack_.geo, split_want_, n, draft, pack_.has_stq, pack_.mx8), main_reserve(flags_));
+    const Geometry& g = pack_.geo;
+    const uint64_t extra = pipeline_acc_bytes((int) c.cards.size(), split_peer_ok_, draft, prompt_chunk(g), g.n_embd);
+    auto spec = split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, kv_, n, flags_.vision, draft),
+                              card_fixed_bytes(g, split_want_, n, draft, pack_.has_stq, pack_.mx8), main_reserve(flags_));
+    if (extra) spec.fixed[0] += core::cuda_malloc_bytes(extra);
+    if (g.native)
+        for (size_t i = 1; i < c.cards.size(); ++i)
+            spec.fixed[i] += native_prompt_bytes(c.diag_same ? c.cards.front().device : c.cards[i].device);
+    return spec;
 }
 
-bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string&) {
+bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {
     cut_.first = cut.first;
     cut_.devices = devices;
     cut_.n_layers = pack_.geo.n_layers;
@@ -102,8 +109,14 @@ bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector
     // products' K slices, any kernel planned by the SM count)
     kernels::wgemm::plan_device(devices[0]);
     core::plan_sms_device(devices[0]);
-    int tried = 0;
-    split_peer_ok_ = core::enable_peer_access((int) flags_.gpus.cards.size(), tried) > 0;
+    // Allocated before split_fit measures the remaining room; never charge this to a serial prompt or a later card.
+    const auto& g = pack_.geo;
+    const uint64_t bytes = pipeline_acc_bytes(cut_.cards(), split_peer_ok_, flags_.draft && g.draft.layers > 0,
+                                              prompt_chunk(g), g.n_embd);
+    if (bytes && !(split_accumulator_ = static_cast<float*>(device_buf(bytes)))) {
+        err = "insufficient VRAM for the split prompt's second draft accumulator";
+        return false;
+    }
     return true;
 }
 
@@ -127,6 +140,11 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
     const auto conv_for = [&](int card) {
         return pool_bytes(g, kv_, want, has_drafter(), kRows, gran, cut_.begin(card), cut_.end(card));
     };
+    const auto scratch = [&](int card) {
+        if (!card) return shared_bytes(pack_, kStageCells, kv_, n_sess, has_drafter()) + kSessionOwn;
+        return later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8) + kCardSlack +
+               (g.native ? native_prompt_bytes(device_of(card)) : 0);
+    };
     for (int c = 0; c < cut_.cards(); ++c) {
         size_t free_b = 0, total_b = 0;
         {
@@ -136,14 +154,8 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
         const uint64_t spare = c == 0 ? reserve + vision_extra : kSplitMargin;
         uint64_t taken = 0;
         for (int k = 0; k < c; ++k)
-            if (device_of(k) == device_of(c))
-                taken += conv_for(k) +
-                         (k == 0 ? shared_bytes(pack_, kStageCells, kv_, n_sess, has_drafter())
-                                 : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8));
-        const uint64_t own =
-            c == 0 ? shared_bytes(pack_, kStageCells, kv_, n_sess, has_drafter()) + kSessionOwn
-                   : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8) + kCardSlack;
-        const uint64_t need = own + spare + conv_for(c) + taken;
+            if (device_of(k) == device_of(c)) taken += conv_for(k) + scratch(k);
+        const uint64_t need = scratch(c) + spare + conv_for(c) + taken;
         if (need > free_b) {
             const std::string& label = flags_.gpus.cards[(size_t) c].label;
             return {model::Status::Error,
@@ -156,7 +168,8 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
     ctx_ = want;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s over %d cards; context %lld x %d sessions",
                       (double) weight_bytes_ / (double) (1ull << 30),
-                      pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", cut_.cards(),
+                      g.atx ? "ATX GGUF" : g.native ? "GGUF" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4",
+                      cut_.cards(),
                       (long long) ctx_, n_sess);
     return {};
 }

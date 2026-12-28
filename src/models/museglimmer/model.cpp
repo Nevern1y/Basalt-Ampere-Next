@@ -5,6 +5,7 @@
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/phase_budget.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
@@ -228,10 +229,11 @@ float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::strin
     return p;
 }
 
-float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err) {
+float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err, int count) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeF32 || t->bytes != 4) {
-        err = name + (t ? " is not one F32" : " is missing");
+    if (!t || t->type != kTypeF32 || t->bytes != sizeof(float) * count ||
+        (count > 1 && (t->shape.size() != 1 || t->shape[0] != (uint64_t) count))) {
+        err = name + (t ? " has invalid F32 geometry" : " is missing");
         return nullptr;
     }
     void* p = device_buf(t->bytes);
@@ -275,14 +277,17 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
                 return false;
             }
         }
+        const bool slab = atx::supported(ty);
+        m.rotary_rows = slab && (name.ends_with(".attn_q") || name.ends_with(".attn_k"));
         const bool ok = draft_ffn ? (ty == 2 || bk::native_mmvq_supported(ty) || bk::iq_supported(ty) || ty == kTypeBF16)
                         : draft   ? (ty == kTypeBF16 || bk::dequant_bf16_supported(ty))
                                   : ((ty >= 6 && ty <= 8) || (ty >= 10 && ty <= 14) || (ty >= 16 && ty <= 23) ||
-                                     ty == 29 || ty == kTypeBF16 || ty == 40 || ty == kTypeQ2_0);
-        const uint64_t rb = ty == 2 ? bk::native_mmvq_weight_bytes(ty, (int) K, 1) : bk::iq_row_bytes(ty, K);
+                                     ty == 29 || ty == kTypeBF16 || ty == 40 || ty == kTypeQ2_0 || (slab && !embed));
+        const uint64_t rb = slab ? atx::row_bytes(ty, (int) K) :
+                            ty == 2 ? bk::native_mmvq_weight_bytes(ty, (int) K, 1) : bk::iq_row_bytes(ty, K);
         if (!ok || K <= 0 || K % 256 || rows <= 0 || !rb || t->bytes != rb * rows || t->shape.size() != 2 ||
             t->shape[0] != (uint64_t) K || t->shape[1] != (uint64_t) rows ||
-            (!draft && !embed && name != "output" && ty != kTypeBF16 && !prefill::mmq::fits(ty, rows))) {
+            (!slab && !draft && !embed && name != "output" && ty != kTypeBF16 && !prefill::mmq::fits(ty, rows))) {
             err = "missing, invalid or unsupported GGUF matrix " + name;
             return false;
         }
@@ -490,8 +495,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cut_.n_layers = g.n_layers;
     cut_.devices = {device_};
     if (split) {
-        // native GGUF packs run on a split too: the split path is layer-cut and type-agnostic (its prompt and decode
-        // steps use the same native kernels as a single card)
+        const int cards = (int) req.gpus.cards.size();
+        int tried = 0;
+        split_peer_ok_ = !req.gpus.diag_same && core::enable_peer_access(cards, tried) == cards * (cards - 1);
         split_want_ = want;
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
         if (!split_open(req.gpus, err)) return {model::Status::Error, err};
@@ -713,6 +719,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
         const uint64_t before = weight_bytes_;
         if (g.native) {
+            if (g.channel_norm && (!(w.q_norm = small_f32(b + "attn_q_norm.weight", reads, file, err, g.hd)) ||
+                                   !(w.k_norm = small_f32(b + "attn_k_norm.weight", reads, file, err, g.hd))))
+                return fail(err);
             if (!mat(b + "attn_q", qd, E, reads, file, w.q, err) || !mat(b + "attn_gate", qd, E, reads, file, w.attn_gate, err) ||
                 !mat(b + "attn_k", kd, E, reads, file, w.k, err) || !mat(b + "attn_v", kd, E, reads, file, w.v, err))
                 return fail(err);
@@ -810,7 +819,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     ctx_ = want;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (%.2f GiB host streamed, %.2f GiB mapped embd); context %lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB,
-                      g.native ? "GGUF" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them",
+                      g.atx ? "ATX GGUF" : g.native ? "GGUF" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them",
                       (double) host_weight_bytes_ / (double) kGiB, (double) host_embd_bytes_ / (double) kGiB,
                       (long long) ctx_, (unsigned long long) sessions(), kv_name(kv_));
     return {};

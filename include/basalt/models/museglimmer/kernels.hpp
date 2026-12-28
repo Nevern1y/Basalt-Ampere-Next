@@ -24,6 +24,9 @@ constexpr int kHeadDim = 128;      ///< every layer's head width
 constexpr int kMaxHeads = 32;      ///< query heads a layer may have
 constexpr int kMaxGroup = 16;      ///< query heads per key/value head
 
+/// Sequential [rows][3] DFlash positions written directly on the consuming stream.
+void draft_positions(int32_t* out, int rows, int64_t first, void* stream);
+
 /// One attention layer's shape as the kernels see it.
 struct LayerShape {
     int n_head = 0, n_kv = 0, hd = kHeadDim;
@@ -114,7 +117,7 @@ inline int64_t tree_cell(const int32_t* t, int64_t key) {
     return t && key >= t[0] ? (int64_t) t[1 + (key - t[0])] : key;
 }
 
-/// The attention's preparation: per row and head, q and k normed without a weight (q then times q_scale), both rotated
+/// The attention's preparation: per row and head, q and k normed with optional gains (q then times q_scale), both rotated
 /// at the row's position, v as projected; k and v written to the row's cache cell.
 struct Prep {
     const float* q = nullptr;            ///< projection outputs: row r's heads at q + r * ldq (likewise k, v)
@@ -123,6 +126,7 @@ struct Prep {
     int64_t ldq = 0, ldk = 0, ldv = 0;
     const int32_t* pos = nullptr;        ///< each row's position [rows]
     float q_scale = 1.f;                 ///< the queries' factor after their norm (the model's and the softmax's scale)
+    const float *q_norm = nullptr, *k_norm = nullptr;   ///< [hd] per-channel gains before RoPE
     RopeTab rope;
     float eps = 1e-5f;
     LayerShape sh;

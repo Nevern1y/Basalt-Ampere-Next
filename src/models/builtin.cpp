@@ -12,6 +12,7 @@
 #include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/museglimmer/atx.hpp"
 
 #ifdef BASALT_MODEL_QWEN4EXP
 #include "basalt/models/qwen4exp/options.hpp"
@@ -93,7 +94,7 @@ constexpr Policy policies[] = {
     {"ernie55", "fp8 fp16", "Q8_0 BF16 F32", false, false},
     {"gemma4", "fp16 fp8", "F8_E4M3 NVFP4_PLANES", true, false},
     {"glm5next", "", "F32", false, true},
-    {"museglimmer", "fp16 fp8 int8 nvfp4", "NVFP4_PLANES F8_E4M3 MXFP8 BF16 F32 STQ_PAIR1", true, false},
+    {"museglimmer", "fp16 fp8 int8 nvfp4", "NVFP4_PLANES F8_E4M3 MXFP8 BF16 F32 STQ_PAIR1 Q8_0", true, false},
 };
 
 const Policy* policy(std::string_view id) {
@@ -144,6 +145,10 @@ std::string model_json(const program::ModelShape& shape, const program::ModelSha
         dense = id == "qwen4exp" ? "F16 BF16 F32 I8_F32" : "F32";
         for (int t = 1; t <= 46; ++t)
             if (kernels::native_mmvq_supported(t)) dense += std::string(" ") + ggml_type_name((uint32_t) t);
+    }
+    if (id == "museglimmer") {
+        for (int t = museglimmer::atx::ait2; t <= museglimmer::atx::aif35; ++t)
+            if (const auto* name = museglimmer::atx::name(t)) dense += std::string(" ") + name;
     }
     const std::string experts = p ? expert_formats(*p) : "";
     std::string rows;
@@ -371,7 +376,8 @@ bool tensors(PackCheck& p, const GgufFile& g, const Json& table) {
         return refuse(p, "output.weight and token_embd.weight disagree");
     if (head && ((p.arch == "qwen4exp" && !kernels::native_mmvq_supported((int) head->type)) ||
                  ((p.arch == "inkling2" || p.arch == "hy4flash") && head->type != 30) || (gemma && head->type != 44) ||
-                 (muse && head->type != 30 && head->type != 45 && head->type != 46 && !(muse_native && kernels::native_mmvq_supported((int) head->type)))))
+                 (muse && head->type != 30 && head->type != 45 && head->type != 46 &&
+                  !(muse_native && (kernels::native_mmvq_supported((int) head->type) || museglimmer::atx::supported((int) head->type))))))
         return refuse(p, "unsupported output.weight type", "unsupported_quant");
     std::vector<std::tuple<uint32_t, uint64_t, uint64_t>> ranges, stq_ranges;
     ranges.reserve(g.tensors().size());
@@ -381,11 +387,17 @@ bool tensors(PackCheck& p, const GgufFile& g, const Json& table) {
         const Json* label = item.get("type");
         const bool raw = (p.arch == "hy4flash" || p.arch == "deepseek41") && t.type == 43 && t.name == "per_layer_token_embd.weight";
         const bool muse_stq = muse && t.type >= 192 && t.type <= 212;
-        const std::string_view type = raw ? "F8_E4M3_RAW" : muse_stq ? "STQ_PAIR1" : ggml_type_name(t.type);
+        const char* atx = muse_native ? museglimmer::atx::name((int) t.type) : nullptr;
+        const std::string_view type = raw ? "F8_E4M3_RAW" : muse_stq ? "STQ_PAIR1" : atx ? atx : ggml_type_name(t.type);
         if (type == "?" || (label && (!label->is_string() || label->s != type)))
             return refuse(p, "unknown or conflicting tensor type for " + t.name, "unsupported_quant");
         uint64_t bytes = tensor_payload_bytes(t);
-        if (raw && t.shape.size() == 2 && t.shape[0] && t.shape[1] <= UINT64_MAX / t.shape[0]) {
+        if (atx) {
+            if ((&t != head && !t.name.starts_with("blk.")) || t.shape.size() != 2 || t.shape[0] > (1u << 20) ||
+                t.shape[1] > (1u << 20) || t.shape[1] % 16)
+                return refuse(p, "invalid ATX projection for " + t.name);
+            bytes = t.shape[1] * museglimmer::atx::row_bytes((int) t.type, (int) t.shape[0]);
+        } else if (raw && t.shape.size() == 2 && t.shape[0] && t.shape[1] <= UINT64_MAX / t.shape[0]) {
             // The same historical id denotes bare E4M3 codes for one Engram reader and scaled 32-value blocks for the other.
             bytes = t.shape[0] * t.shape[1];
             if (p.arch == "deepseek41") bytes = t.shape[0] % 32 || bytes / 32 > UINT64_MAX / 33 ? 0 : bytes / 32 * 33;

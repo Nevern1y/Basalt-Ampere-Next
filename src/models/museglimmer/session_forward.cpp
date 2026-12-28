@@ -234,6 +234,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         }
         p.pos = pos;
         p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
+        p.q_norm = w.q_norm, p.k_norm = w.k_norm;
         p.sh = s;
         p.kv_type = m_.layer_kv_type(l);
         p.q_out = x.qp;

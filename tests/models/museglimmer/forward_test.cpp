@@ -138,6 +138,19 @@ int main(int argc, char** argv) {
                   mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false) ==
                       mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true),
               "packs without a drafter match regardless of the drafter flag");
+        // A single mandatory head cannot be streamed to make room for lazy driver
+        // allocations. A plan short by one byte must fail before the model is loaded.
+        g.native = true;
+        g.atx = true;
+        request.draft = false;
+        projections.resize(1);
+        projections[0].must_resident = true;
+        const auto native = place(1, false);
+        budget.vram_free = budget.vram_required + native.pool + native.scratch + projections[0].vram_bytes +
+                           mg::kCardSlack + mg::kSessionOwn;
+        check(place(1, false).weights.fits, "native solo fits at the complete working-set boundary");
+        --budget.vram_free;
+        check(!place(1, false).weights.fits, "native solo never pays loader overhead out of the user's VRAM reserve");
     }
     const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
     bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the frozen tokens' NVFP4

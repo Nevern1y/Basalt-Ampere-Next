@@ -5,6 +5,7 @@ target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(museglimmer_stq_mxfp8 PUBLIC ${_gpu_runtime_target})
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
+  src/models/museglimmer/kernels/atx.cu
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
   src/models/museglimmer/kernels/stq_prompt.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCHS_A}")   # packed E2M1 KV decode (guarded)
@@ -71,6 +72,10 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME museglimmer_attn_parity COMMAND museglimmer_attn_parity)
   set_tests_properties(museglimmer_forward museglimmer_draft museglimmer_batch_draft museglimmer_kv_state
     museglimmer_attn_w4a4 museglimmer_attn_parity PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(museglimmer_atx_parity tests/models/museglimmer/atx_parity.cu)
+  target_link_libraries(museglimmer_atx_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_atx_parity COMMAND museglimmer_atx_parity)
+  set_tests_properties(museglimmer_atx_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   # the glue kernels and the decode attention's merge against plain references: the same bits (GPU, synthetic)
   add_executable(museglimmer_glue_parity tests/models/museglimmer/glue_parity.cu)
   target_link_libraries(museglimmer_glue_parity PRIVATE museglimmer_kernels window_gemm ${_gpu_runtime_target})

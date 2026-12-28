@@ -51,17 +51,12 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     // Pack where the residual lives. Only the BF16 input to the projection crosses the split.
     wg::pack(x, E, E, rows, dact_, st);
     if (main_) {
-        if (tap_pipe_ && ptap_host_) {   // pipelined: into this chunk parity's host slot, drained later on the main card
-            const int64_t half = (int64_t) rows * E / 2;
-            const int s = tap_slot_;
-            if (ptap_used_flag_[s][j])
-                split_check(cudaStreamWaitEvent(st, ptap_used_[s][j], 0), "cudaStreamWaitEvent");
-            bk::copy_from_mapped(ptap_slot(s, j), reinterpret_cast<const float*>(dact_), half, st);
-            split_check(cudaEventRecord(ptap_sent_[s][j], st), "cudaEventRecord");
-            ptap_used_flag_[s][j] = true;
+        const int64_t half = (int64_t) rows * E / 2;   // bf16 pairs in a float-sized word
+        if (deferred_) {
+            const SplitTap& tap = deferred_[j];
+            bk::copy_from_mapped(tap.host, reinterpret_cast<const float*>(dact_), half, st);
             return;
         }
-        const int64_t half = (int64_t) rows * E / 2;   // the bf16 rows as float4 units
         if (tap_host_) {
             bk::copy_from_mapped(tap_host_, reinterpret_cast<const float*>(dact_), half, st);
         } else {
@@ -81,6 +76,15 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
         return;
     }
     project_tap(j, rows, st);
+}
+
+float* PromptPath::dacc_at(int slot) const {
+    return (slot < 0 ? tap_slot_ : slot) == 0 ? dacc_ : m_->split_accumulator();
+}
+
+void PromptPath::consume_tap(const SplitTap& tap, int j, int rows, cudaStream_t st, int slot) {
+    bk::copy_from_mapped(static_cast<float*>(dact_), tap.host, (int64_t) rows * m_->geo().n_embd / 2, st);
+    project_tap(j, rows, st, slot);
 }
 
 void PromptPath::project_tap(int j, int rows, cudaStream_t st, int slot) {
@@ -111,7 +115,8 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
     };
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
     Ops ops{*this, w, kd, st};
-    upload_positions(cpos_h_, cpos_, rows, pos0, st);
+    // A cancelled pipeline can queue two consecutive commits before the first has consumed its positions.
+    draft_positions(cpos_, rows, pos0, st);
     wg::norm_pack(dacc_at(slot), w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
                                   ds.dv.data(), pos0, ds.cells, st);

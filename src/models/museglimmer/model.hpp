@@ -12,6 +12,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/models/museglimmer/atx.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/pack.hpp"
@@ -57,6 +58,7 @@ struct Mat {
     int64_t rows = 0, K = 0;
     int type = 45;
     float gguf_scale = 1.0f;  // GGUF NVFP4 per-matrix multiplier, in addition to block scales
+    bool rotary_rows = false;  // ATX Q and K retain the source's interleaved row order
     bool native() const { return type != 45; }
     bool present() const noexcept { return w != nullptr || stream_id != core::kNoStreamId; }
 };
@@ -80,6 +82,7 @@ struct LayerWeights {
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32 (on a split attn_norm sits on the card
     /// of the layer before, whose ffn_end applies it)
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
+    const float *q_norm = nullptr, *k_norm = nullptr;  // learned head gains in rotate-half order
     Mat q, attn_gate, k, v;               ///< separate projections in a native pack
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
@@ -147,6 +150,7 @@ public:
     int device_of(int card) const { return cut_.device_of(card); }
     /// [split] Peer access between the cards is enabled (P2P); without it the hand-offs go through host RAM.
     bool split_peer_ok() const { return split_peer_ok_; }
+    float* split_accumulator() const { return split_accumulator_; }
     /// Card `card`'s KV pool: the cells of its layers (and on the main card the sessions' fixed regions).
     core::SharedKvPool& kv_pool(int card = 0) { return *pools_[(size_t) card]; }
     const core::SharedKvPool& kv_pool(int card = 0) const { return *pools_[(size_t) card]; }
@@ -169,7 +173,7 @@ private:
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
-    float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
+    float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err, int count = 1);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
@@ -193,6 +197,7 @@ private:
     int64_t split_want_ = 0;
     uint64_t split_vision_ = 0;
     bool split_peer_ok_ = false;
+    float* split_accumulator_ = nullptr;  // the main card's second tap sum, only with a pipelined drafter
 
     Pack pack_;
     model::ModelDesc desc_;
@@ -279,6 +284,8 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);
 /// The drafter's rings in a fixed region at `at` (its bytes past the logits): layer l's keys at [2 l], values at [2 l + 1].
 void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv);
+/// MMQ scratch belongs to the device whose prompt path launches the products.
+uint64_t native_prompt_bytes(int device);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false);
