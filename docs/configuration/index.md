@@ -164,7 +164,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 
 A checkpoint saves the model's running state at a prompt boundary. The shared host pool needs **one spare block for a save** before it can evict an old state. When the pool can hold only one full state per active conversation, the latest turn takes priority over its root. The conversation cache below is a separate budget for parking chats.
 
-In source builds, `agent` and `interactive` start at `auto:512` (three checkpoints), `low-ram` at `auto:384` (two, no parking). `benchmark` disables both. The launch plan's `phases.host.checkpoint_pool_mib` is the starting estimate when `checkpoint_pool_auto` is true. At load the engine can grow that estimate for one conversation, up to 4096 MiB, or keep fewer states to preserve the RAM reserve and startup headroom. With no RAM reading it does not grow the estimate. The `checkpoint pool:` line gives the actual capacity and page-locked bytes. A numeric config or CLI value stays a cap, even `384` or `512`.
+Since beta.4, `agent` and `interactive` start at `auto:512` (three checkpoints), `low-ram` at `auto:384` (two, no parking). `benchmark` disables both. The launch plan's `phases.host.checkpoint_pool_mib` is the starting estimate when `checkpoint_pool_auto` is true. At load the engine can grow that estimate for one conversation, up to 4096 MiB, or keep fewer states to preserve the RAM reserve and startup headroom. With no RAM reading it does not grow the estimate. The `checkpoint pool:` line gives the actual capacity and page-locked bytes. A numeric config or CLI value stays a cap, even `384` or `512`.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
