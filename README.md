@@ -11,7 +11,8 @@
   <a href="#quick-start">Quick start</a> &nbsp; · &nbsp;
   <a href="docs/compatibility.md">Supported models</a> &nbsp; · &nbsp;
   <a href="docs/building.md">Build from source</a> &nbsp; · &nbsp;
-  <a href="#contributors">Contributors</a>
+  <a href="#contributors">Contributors</a> &nbsp; · &nbsp;
+  <a href="#community-testers">Community Testers</a>
 </p>
 
 <p align="center">
@@ -57,7 +58,8 @@ Basalt Ampere Next builds **10 native CUDA adapters** (`BASALT_MODELS=all`). The
 | **Qwen3.8-Flash-Next** | `qwen4exp` | 262K+ YaRN, MTP, vision, MoE tiering | Compiled · Needs testing |
 | **Qwen3.6-35B-A3B** | `qwen35moe` | 262K, MTP, vision, resident MoE | Compiled · Needs testing |
 | **Qwen3.8-27B** | `qwen35` | 262K, DFlash2 / MTP, vision, dense | Compiled · Needs testing |
-| **Gemma 4** (12B / 26B-A4B / 31B) | `gemma4` | 262K, assistant drafter, F8 scales, vision (26B/31B) | Compiled · Needs testing |
+| **Gemma 4 26B-A4B NVFP4-F8** | `gemma4` | Text generation, FP16 KV, assistant drafter (`--spec 7`) on Windows beta.2 | [**Community verified — RTX 3060 12 GB**](docs/compatibility.md#gemma-4-on-rtx-3060) |
+| **Gemma 4** (12B / 31B) | `gemma4` | 262K, assistant drafter, F8 scales, vision (31B) | Compiled · Needs testing |
 | **DeepSeek-V4.1-Flash** | `deepseek41` | 1M, DSpark, Engram, DSML tools, vision | Compiled · Needs testing |
 | **Hy4-flash** | `hy4flash` | 1M, DFly2, MLA + sliding window, vision | Compiled · Needs testing |
 | **ERNIE-5.5-Flash** | `ernie55` | 1M, DSpark, HCA + MLA-DSA, XML tools | Compiled · Needs testing |
@@ -71,7 +73,7 @@ Basalt Ampere Next builds **10 native CUDA adapters** (`BASALT_MODELS=all`). The
 
 ### Compiled, not yet verified on full weights
 
-- **Qwen3.8-Flash-Next** (`qwen4exp`), **Qwen3.6-35B-A3B** (`qwen35moe`), **Qwen3.8-27B** (`qwen35`), **Gemma 4** 12B / 26B-A4B / 31B (`gemma4`), **DeepSeek-V4.1-Flash** (`deepseek41`), **Hy4-flash** (`hy4flash`), **ERNIE-5.5-Flash** (`ernie55`), and **GLM-5.3-Flash** (`glm5next`).
+- **Qwen3.8-Flash-Next** (`qwen4exp`), **Qwen3.6-35B-A3B** (`qwen35moe`), **Qwen3.8-27B** (`qwen35`), **Gemma 4** 12B / 31B (`gemma4`), **DeepSeek-V4.1-Flash** (`deepseek41`), **Hy4-flash** (`hy4flash`), **ERNIE-5.5-Flash** (`ernie55`), and **GLM-5.3-Flash** (`glm5next`).
 - These adapters compile cleanly and pass unit/header/index checks, but have **not** yet been verified end-to-end on full weights on our single RTX 3080 10 GB test bench.
 
 ### Planned (not yet native)
@@ -142,6 +144,10 @@ Thanks to the people who brought hardware we don't have on our test bench, share
 | [**@sacgsxr**](https://github.com/sacgsxr) | [Fixed the Linux build and tested peer and split modes](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) on two different Ampere GPUs. | Linux · RTX 3080 12 GB + RTX 3060 12 GB |
 
 **From Sergey's [original benchmark](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/4):** overlapping prompt chunks raised prefill from 1,346 to 2,195 tokens/s on a 15.8K-token prompt with `--spec 4`. Decode stayed at about 49 tokens/s. These figures describe that two-card configuration, not a single RTX 3080 or the ATX pack.
+
+## Community Testers
+
+Thank you, [**@bassi-corner**](https://github.com/bassi-corner), for [testing Gemma 4 26B-A4B NVFP4-F8 on an RTX 3060 12 GB](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/6) and sharing the expert placement, per-task timings and checkpoint warning. This Windows beta.2 report covers text generation on that machine. We have not run the full Gemma pack on our RTX 3080.
 
 ## Credits and license
 
