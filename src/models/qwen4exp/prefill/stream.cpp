@@ -75,7 +75,7 @@ bool Prefill::Run::Chunk::start_stream() {
                     if (!b) { err = "prefill: expert source has no blob"; return false; }
                     if (!m.src->pinned(l, e)) {
                         job = (int) js.size();
-                        js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_bytes(l)));
+                        js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_size(l, e)));
                     }
                 }
                 seq.push_back({(int32_t) l, e, b, job, nullptr});
@@ -93,12 +93,10 @@ bool Prefill::Run::Chunk::start_stream() {
             const core::OnDevice od(m.device);
             PinnedCopyDecision pinned_copy;
             for (size_t idx = 0; idx < seq.size(); ++idx) {
-                if (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
-                    (void) cudaStreamQuery(m.copy);
-                    while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
-                        if (a_stop.load(std::memory_order_acquire)) return;
-                        std::this_thread::yield();
-                    }
+                if (idx >= (size_t) m.ring) {
+                    const size_t need = idx - m.ring + 1;
+                    if (!a_consumed.reached(need)) (void) cudaStreamQuery(m.copy);
+                    if (!a_consumed.wait_for(need)) return;
                 }
                 const StreamEntry& en = seq[idx];
                 const int sl = (int) (idx % (size_t) m.ring);
@@ -110,7 +108,7 @@ bool Prefill::Run::Chunk::start_stream() {
                         if (cudaEventQuery(route_snapshot.ready[(size_t) layer]) != cudaSuccess) return nullptr;
                         return route_snapshot.counts + (size_t) layer * g.n_expert;
                     });
-                const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+                const size_t bytes = (size_t) lay0.blob_size(en.l, en.e);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                 if (!skip) {
                     if (en.pdev != nullptr) {
@@ -133,7 +131,7 @@ bool Prefill::Run::Chunk::start_stream() {
                 m.stage_live[sl] = true;
                 iss_ms += ms_since(th);
                 if (!skip) ++iss_streamed;
-                a_issued.store(idx + 1, std::memory_order_release);
+                a_issued.publish(idx + 1);
             }
         });
     }

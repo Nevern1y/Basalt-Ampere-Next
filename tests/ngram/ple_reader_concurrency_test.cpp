@@ -163,6 +163,23 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         }
     }
 
+    // Two interleaved requests larger than the real SSD window. The second must drain
+    // even when the first ticket has not yet been collected, including split rows.
+    {
+        ng::PleReader rd;
+        std::string err;
+        constexpr uint32_t depth = basalt::platform::kDefaultTableReadDepth;
+        CHECK(rd.open(path.string(), kHeader, kRows, depth, 0, err, rb), "open: %s", err.c_str());
+        auto first = window_rows(rng, depth + 1);
+        auto second = window_rows(rng, depth + 3);
+        std::vector<uint8_t> a(first.size() * rb), b(second.size() * rb);
+        auto x = rd.issue(first.data(), first.size(), a.data());
+        auto y = rd.issue(second.data(), second.size(), b.data());
+        CHECK(rd.collect(y, err) && rd.collect(x, err), "drain past the default window: %s", err.c_str());
+        rows_match(first, a.data(), rb, "older ticket");
+        rows_match(second, b.data(), rb, "newer ticket");
+        CHECK(rd.snapshot().reads > depth, "test did not cross a physical read window");
+    }
     // Concurrent callers, the worker and the keep-alive; then injected delays below and above the collect spin.
     std::set<uint32_t> ids;
     uint64_t total = 0;

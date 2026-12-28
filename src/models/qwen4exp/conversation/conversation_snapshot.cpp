@@ -16,6 +16,7 @@ struct Layout {
     int format;
     int64_t cells, pooled_rows, page_size;
     size_t data, scales, pooled, value_data, value_scales;
+    std::array<size_t, 5> sizes() const { return {data, value_data, scales, value_scales, pooled}; }
 };
 
 bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
@@ -190,7 +191,7 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
                                    int64_t upto, bool index, size_t& bytes, std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const auto sizes = l.sizes();
     const std::array<const ConversationBuffer*,5> buffers = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     bytes = 0;
     for (size_t i = 0; i < buffers.size(); ++i) {
@@ -228,7 +229,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
     const auto src = pools(st);
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const auto sizes = l.sizes();
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
@@ -259,7 +260,7 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const auto sizes = l.sizes();
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     if (image.format != l.format || image.cells != l.cells || image.heads != g.n_head_kv ||
         image.head_dim != g.head_dim || image.page_size != l.page_size || image.pooled_rows != l.pooled_rows ||
@@ -317,6 +318,110 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             })) return false;
     }
     return settle_resident(st, g, upto, error);
+}
+
+namespace {
+constexpr size_t kExchangeBlock = 64 * 1024;
+
+std::array<ConversationBuffer*, 5> planes(ConversationKv& image) {
+    return {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+}
+
+// The session must keep its addresses (captured graphs). Exchange the common
+// part in bounded blocks; the longer tail travels in one direction only.
+bool exchange_plane(ConversationBuffer& image, void* pool, bool host, size_t page, size_t stride,
+                    size_t incoming, size_t outgoing, std::string& error) {
+    std::array<uint8_t, kExchangeBlock> scratch;
+    return image.visit(0, std::max(incoming, outgoing), [&](uint8_t* p, size_t n, size_t at) {
+        while (n) {
+            const size_t take = std::min(n, scratch.size());
+            const size_t save = at < outgoing ? std::min(take, outgoing - at) : 0;
+            const size_t load = at < incoming ? std::min(take, incoming - at) : 0;
+            uint8_t* dst = load ? scratch.data() : p;
+            if (host) {
+                auto* ptr = static_cast<uint8_t*>(pool) + at;
+                if (save) std::memcpy(dst, ptr, save);
+                if (load) std::memcpy(ptr, p, load);
+            } else if (!paged_transfer(false, pool, page, stride, dst, save, at, error) ||
+                       !paged_transfer(true, pool, page, stride, p, load, at, error)) return false;
+            if (save && load) std::memcpy(p, dst, save);
+            n -= take;
+            at += take;
+            p += take;
+        }
+        return true;
+    });
+}
+}  // namespace
+
+std::optional<size_t> conversation_exchange_growth(const std::vector<ConversationKv>& kv, const SessionState& s,
+                                                    const ModelGeometry& g, int64_t incoming, int64_t outgoing) {
+    if (incoming <= 0 || outgoing <= 0 || !s.qsa_states || kv.empty() || s.qsa_ord0 != 0 ||
+        s.qsa_alloc != g.n_qsa_layers() || kv.size() != (size_t) s.qsa_alloc) return {};
+    size_t growth = kExchangeBlock;
+    std::string error;
+    for (size_t j = 0; j < kv.size(); ++j) {
+        const auto& st = s.qsa_states[j];
+        Layout largest{};
+        size_t peak = 0;
+        if (st.kv_mode == 2 || !conversation_kv_validate(kv[j], st, g, incoming, true, error) ||
+            !layout(st, g, std::max(incoming, outgoing), true, largest, error) || !backed(st, largest, error) ||
+            !conversation_kv_capture_bytes(kv[j], st, g, outgoing, true, peak, error) ||
+            !conversation_detail::add(growth, peak - kv[j].bytes())) return {};
+    }
+    return growth;
+}
+
+ConversationRestore conversation_exchange_cells(std::vector<ConversationKv>& kv, const SessionState& s,
+                                                  const ModelGeometry& g, int64_t incoming, int64_t outgoing,
+                                                  std::string& error) {
+    if (!conversation_exchange_growth(kv, s, g, incoming, outgoing)) {
+        error = "conversation exchange: incompatible or unbacked cells";
+        return ConversationRestore::invalid;
+    }
+    // Append before the first write. Segments never relocate their existing
+    // payloads, so a failed allocation can restore the original extents.
+    const auto resize = [&](int64_t tokens) {
+        for (size_t j = 0; j < kv.size(); ++j) {
+            Layout shape{};
+            layout(s.qsa_states[j], g, tokens, true, shape, error);  // prevalidated above
+            const auto lengths = shape.sizes();
+            auto buffers = planes(kv[j]);
+            for (size_t i = 0; i < buffers.size(); ++i) buffers[i]->resize_for_overwrite(lengths[i]);
+        }
+    };
+    if (outgoing > incoming) {
+        try { resize(outgoing); }
+        catch (const std::bad_alloc&) {
+            resize(incoming);
+            error = "conversation exchange: not enough RAM to grow the snapshot";
+            return ConversationRestore::invalid;
+        }
+    }
+    for (size_t j = 0; j < kv.size(); ++j) {
+        const auto& st = s.qsa_states[j];
+        Layout in{}, out{};
+        layout(st, g, incoming, true, in, error);
+        layout(st, g, outgoing, true, out, error);
+        const auto target = pools(st);
+        const auto src = in.sizes(), dst = out.sizes();
+        auto buffers = planes(kv[j]);
+        for (size_t i = 0; i < buffers.size(); ++i) {
+            size_t page = 0, stride = 0;
+            page_span(st, in, src[i], i, page, stride);
+            if (!exchange_plane(*buffers[i], target[i], st.host_kv_arena && i < 4, page, stride, src[i], dst[i], error))
+                return ConversationRestore::transfer_failed;
+            if (dst[i] < src[i]) buffers[i]->resize_for_overwrite(dst[i]);
+        }
+        kv[j].cells = out.cells;
+        kv[j].pooled_rows = out.pooled_rows;
+        if (!settle_resident(st, g, incoming, error)) return ConversationRestore::transfer_failed;
+    }
+    if (const auto rc = cudaDeviceSynchronize(); rc != cudaSuccess) {
+        error = std::string("conversation exchange: ") + cudaGetErrorString(rc);
+        return ConversationRestore::transfer_failed;
+    }
+    return ConversationRestore::restored;
 }
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, bool index,

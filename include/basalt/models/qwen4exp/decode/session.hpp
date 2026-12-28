@@ -37,6 +37,8 @@ struct SessionState {
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;
+    // Fixed sequence state at carve time, excluding scratch and the separately mapped arenas.
+    uint64_t fixed_state_bytes = 0;
     /// Elastic arenas of state that grows with the sequence but is not a QSA layer of this session (the MTP draft
     /// layer's K/V): `session_kv_*` below map and give back theirs with the layers'.  Not owned.
     std::vector<KvArena*> kv_extra;

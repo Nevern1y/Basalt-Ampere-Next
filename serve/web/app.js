@@ -167,8 +167,9 @@ function drawHero(live, hist, reqs, best, slots, total) {
   const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
   html($("#pre-chart"), miniChart(pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre));
   const lp = r && num(r.prompt_tokens) ? `${fmt(r.prompt_tokens)} tok${num(r.prompt_ms) ? ` in ${(r.prompt_ms / 1000).toFixed(2)} s` : ""}` : "";
-  const hit = r && r.prompt_tokens > 0 && num(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null;
+  const hit = r ? prefixHit(r) : null;
   text($("#pre-sub"), lp ? `last prompt ${lp}${hit != null ? ` · ${hit}% cached` : ""}` : "");
+  $("#pre-sub").title = hit != null ? `${fmt(r.reused)} reused · ${fmt(readOf(r))} read` : "";
   $("#pre-v").title = [lp ? `Last prompt ${lp}` : "", hit != null ? `Prefix cache hit ${hit}%` : "",
     bp ? `Best ${fmt(bp.tok_s)} tok/s (${bp.id}, ${fmt(bp.read_tokens)} tokens read)` : ""].filter(Boolean).join("\n");
 }
@@ -235,28 +236,28 @@ function drawExpertMap(map) {
   $("#exp-map").title = `Each cell is one expert: ${fmt(map.tier.length)} of ${fmt(map.total)} sampled. Colour: where it lives. Brightness: lookups in the last seconds. Ember edge: looked up from RAM in the last second.`;
 }
 new ResizeObserver(() => { mapKey = ""; if (M) draw(); }).observe($("#exp-map"));
-const legend = tiers => tiers.map(t => `<div style="--c:${t[1]}"><span>${t[0]}</span><b>${t[2] == null ? "-" : `${(t[2] * 100).toFixed(1)}%`}</b></div>`).join("");
+const shareText = v => v == null ? "-" : v > 0 && v < .001 ? "&lt;0.1%" : `${(v * 100).toFixed(1)}%`;
+const legend = tiers => tiers.map(t => `<div style="--c:${t[1]}"><span>${t[0]}</span><b>${shareText(t[2])}</b></div>`).join("");
 function drawExperts(eng, r, peers) {
   // a dense model has no experts: the column says where its weights live, and flags any that are off the GPU
   const dense = num(eng.host_weight_bytes);
-  text($("#exp-h"), dense ? "Weights" : "Experts");
+  text($("#exp-h"), dense ? "Weights" : "Expert lookups · decode");
   if (dense) return drawWeights(eng);
-  // the tier split of the last request's routed lookups; the peer tier shows only when the engine reports it, the SSD tier and
-  // the warning only while experts are read from the SSD. Every expert in VRAM: no lookup ledger exists, and the split is all VRAM
+  // Lookup shares describe decode. File placement at load is separate, even if no file was read this turn.
   const resident = !eng.spill && num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 && eng.expert_slots >= eng.expert_total;
   const peer = r && num(r.pcie_share) ? r.pcie_share : null, hit = resident ? 1 : r && num(r.hit_rate) ? r.hit_rate : null;
-  const spill = eng.spill, ssd = spill ? (r && num(r.ssd_share) ? r.ssd_share : hit == null ? null : 0) : 0;
+  const spill = eng.spill, ssd = spill ? (r && num(r.ssd_share) ? r.ssd_share : null) : 0;
   const tiers = [["VRAM", T_VRAM, hit == null ? null : hit * (1 - (peer || 0)), "t0"]];
   if (peer != null) tiers.push([peers > 1 ? `Peer cards ×${peers}` : peers === 1 ? "Peer card" : "Over PCIe", T_PEER, peer, "t1"]);
-  tiers.push(["CPU · RAM", T_CPU, hit == null ? null : Math.max(0, (1 - hit) * (1 - (peer || 0)) - (ssd || 0)), "t2"]);
+  tiers.push([ssd == null ? "CPU + file" : "CPU · RAM", T_CPU, hit == null ? null : Math.max(0, (1 - hit) * (1 - (peer || 0)) - (ssd || 0)), "t2"]);
   if (spill) tiers.push(["SSD", T_SSD, ssd, "t3"]);
   $(".exp").classList.toggle("spill", !!spill);
   const held = num(eng.expert_slots) && num(eng.expert_total) ? `${fmt(eng.expert_slots)} of ${fmt(eng.expert_total)} experts held in VRAM slots` : "";
-  $("#exp-leg").title = [spill ? "SSD in use" : resident ? "All in VRAM" : "Where the last request's expert lookups were served", held].filter(Boolean).join("\n");
+  $("#exp-leg").title = [resident ? "All in VRAM" : "Last request’s decode lookups, not memory use or prompt reads", held].filter(Boolean).join("\n");
   html($("#exp-leg"), legend(tiers));
   const map = M.experts_map;
   const gb = spill ? `${(spill.bytes / 1024 ** 3).toFixed(1)} GiB` : "";
-  html($("#exp-key"), spill ? `<span class="warn"><b>${spill.experts} experts on SSD (${gb})</b> · free ${gb} RAM</span>`
+  html($("#exp-key"), spill ? `<span class="warn" title="File-backed weights at load, not physical disk traffic or available RAM"><b>${fmt(spill.experts)} experts on SSD</b> · ${gb} at load</span>`
     : map ? `<span>${fmt(map.tier.length)} of ${fmt(map.total)} shown</span><span>Bright: recent · <i>Outline</i>: from RAM</span>`
     : `<span>${held ? `${fmt(eng.expert_slots)} of ${fmt(eng.expert_total)} in VRAM` : ""}</span><span>${resident ? "All in VRAM" : hit == null ? (r ? "no lookups reported" : "no request yet") : "last request's lookups"}</span>`);
   if (map) return drawExpertMap(map);
@@ -299,7 +300,7 @@ function drawTabs(live, reqs, slots, total, G) {
   const n = live.queued || 0, active = slots.filter(s => s.is_processing).length;
   // while a slot runs, busy over all; otherwise the slot count, in grey
   const T = [["req", "Requests", n ? `${n} queued` : reqs.length ? String(reqs.length) : "", n ? "hot" : ""],
-    ["slots", "Slots", active ? (total > 1 ? `${active} of ${total}` : "1 active") : total > 1 ? "" : "1 slot", active ? "hot" : ""],
+    ["slots", "Slots", active ? (total > 1 ? `${active} of ${total}` : "1 active") : total === 1 ? "1 slot" : "", active ? "hot" : ""],
     ["hw", "Hardware", G.length ? `${G.length} GPU${G.length === 1 ? "" : "s"}` : "", ""],
     ["logs", "Logs", warnCount ? `${warnCount} warn` : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""]];
   html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
@@ -321,7 +322,8 @@ const pctOf = (a, b) => b ? Math.round(a / b * 100) : 0;
 const slotWord = s => !s.is_processing ? "Idle" : s.state === "prefill" ? "Reading" : "Decoding";
 
 const accept = s => s.drafts_offered > 20 ? Math.round(s.drafts_accepted / s.drafts_offered * 100) : null;
-const prefixHit = s => num(s.reused) && s.prompt_tokens > 0 ? Math.round(s.reused / s.prompt_tokens * 100) : null;
+const cachePercent = (reused, total) => Math.min(reused < total ? 99.9 : 100, Math.round(reused / total * 1000) / 10);
+const prefixHit = s => num(s.reused) && s.prompt_tokens > 0 ? cachePercent(s.reused, s.prompt_tokens) : null;
 const ACC_NOTE = "Drafts accepted over offered, of the slot's current or last request";
 const drafts = s => num(s.drafts_offered) || num(s.draft_len);     // a model with no drafting has no figures to show
 // a slot's requests; a request the server did not place in a slot ran in the only one
@@ -515,7 +517,7 @@ function lastList(reqs, best) {
   const r = reqs[0], bd = best.decode, bp = bestRead(best, reqs);
   return `<h3>Last request</h3><dl class="kv">`
     + kv("Prompt", r && num(r.prompt_tokens) ? `${fmt(r.prompt_tokens)} tok${num(r.prompt_ms) ? ` in ${(r.prompt_ms / 1000).toFixed(2)} s` : ""}` : "-")
-    + kv("Prefix cache hit", r && r.prompt_tokens > 0 && num(r.reused) ? `${Math.round(r.reused / r.prompt_tokens * 100)}%` : "-")
+    + kv("Prefix cache hit", r && prefixHit(r) != null ? `${prefixHit(r)}%` : "-")
     + kv("Decode", r && num(r.decode_tok_s) ? `${r.decode_tok_s.toFixed(1)} tok/s` : "-") + `</dl>`
     + `<h3>Best since the server started</h3><dl class="kv">`
     + (bd ? `<div title="${esc(bd.id)}, ${fmt(bd.output_tokens)} tokens, ${clock(bd.time * 1000)}"><dt>Decode</dt><dd>${fmt(bd.tok_s, 1)} tok/s</dd></div>` : kv("Decode", "-"))
@@ -583,21 +585,22 @@ function sbTable(G, H, names) {
   return h + `</div><div class="gpu agg"><div class="gh"><span class="gn">All ${G.length} GPUs</span></div><div class="gch">`
     + sbLoad(series("util"), mean, "Mean load") + sbPower(series("power"), sum("power"), sum("power_limit") || null) + `</div></div>`;
 }
-// a labelled stacked bar: each segment's name and value sit under its start; one too narrow for its label keeps only a tooltip
-function labelledBar(parts, T, px) {
-  let at = 0, end = -1;
-  const segs = parts.map(p => { const w = p[2] / T * 100, c = { ...p, at, w }; at += w; return c; });
-  segs.forEach(c => { const need = (Math.max(c[0].length, 4) * 7 + 10) / px * 100; c.show = c.at >= end && c.at + need <= 101; c.right = !c.show && c.at + c.w >= 99.9 && 100 - need >= end; if (c.show) end = c.at + need; });
-  return `<div class="lbar"><div class="sbar">${segs.map(c => `<i style="width:${c.w.toFixed(2)}%;background:${c[1]}" title="${c[0]} ${gib(c[2])} GiB"></i>`).join("")}</div>`
-    + `<div class="lb">${segs.filter(c => c.show || c.right).map(c => `<span style="${c.right ? "right:0;align-items:flex-end" : `left:${c.at.toFixed(2)}%`}"><em>${c[0]}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
+// Keep even a small cache visible: labels form a colour key, not another width estimate.
+function labelledBar(parts, total) {
+  const shown = parts.filter(p => p[2] > 0);
+  return `<div class="lbar"><div class="sbar">${shown.map(([name, color, bytes]) =>
+    `<i style="width:${(bytes / total * 100).toFixed(2)}%;background:${color}" title="${name} ${gib(bytes)} GiB"></i>`).join("")}</div>`
+    + `<div class="lb">${shown.map(([name, color, bytes, tip]) => `<span style="--part:${color}" title="${tip || name}"><em>${name}</em><b>${gib(bytes)}</b></span>`).join("")}</div></div>`;
 }
-// the expert slots, the KV cache (when the engine says) and the rest in use: weights, workspaces, other processes
-const VP = [["experts", "Experts", "var(--t-vram)"], ["kv", "KV", "var(--t-peer)"], ["other", "Other", "var(--fg-2)"]];
-function vramSplit(g, px) {
-  const v = g.vram_parts, T = g.mem_total || 1;
-  if (!v) return bar(g.mem_used / T);
-  const parts = VP.filter(p => v[p[0]] > 0).map(p => [p[1], p[2], v[p[0]]]).concat([["Free", "var(--basalt-800)", Math.max(0, T - g.mem_used)]]);
-  return labelledBar(parts, T, px);
+function vramSplit(g) {
+  const v = g.vram_parts, total = g.mem_total;
+  if (!v || !total) return bar(total ? g.mem_used / total : 0);
+  return labelledBar([
+    ["Experts", T_VRAM, v.experts, "Mapped expert cache, including slots temporarily lent to prefill"],
+    ["KV + state", T_PEER, v.kv, "Device KV, indexer and recurrent state"],
+    ["Basalt other", "var(--accent)", v.engine, "Other Basalt GPU allocations, including weights, draft and workspaces (DXGI at placement)"],
+    [v.engine == null ? "Other" : "System + apps", "var(--fg-2)", v.other, v.engine == null ? "Remaining use, including Basalt weights, workspaces, desktop and other apps" : "Card use minus Basalt’s local DXGI usage at placement; includes desktop, driver and other apps"],
+    ["Free", "var(--basalt-800)", total - g.mem_used]], total);
 }
 const mb = v => num(v) ? v >= 1000 ? `${(v / 1000).toFixed(1)} GB/s` : `${Math.round(v)} MB/s` : "-";
 // stat cells: label above value, in a grid; a cell whose field is missing is left out
@@ -614,7 +617,7 @@ function gpuDetail(g) {
 function gpuRich(g, h, name, cls) {
   return `<div class="gpu ${cls}"><div class="gh"><span class="gn">${esc(name)}</span><span class="gm">${gpuMeta(g)}</span></div>`
     + `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
-    + `<section class="vb"><h4>VRAM <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, cls === "one" ? 960 : 455)}</section>${gpuDetail(g)}</div>`;
+    + `<section class="vb"><h4>VRAM <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g)}</section>${gpuDetail(g)}</div>`;
 }
 function gpuFoot(g) {
   const sm = g.sm_clock, h2d = g.h2d_gbps, held = g.expert_slots;
@@ -631,10 +634,12 @@ function drawHw(hw, st, hist, eng) {
     : `<div class="gpus n${G.length}">${G.map(g => sbGpu(g, H[g.index] || {}, title(g), named[g.index], gpuFoot(g))).join("")}</div>`;
   const R = hw.ram_parts, T = hw.ram_total || 1, dh = hw.disk_hist, bw = ahead(hw, "ram_bw_gbs"), commit = eng.commit;
   const ccd = (hw.cpu_ccd || []).map((v, i) => `<div class="ccd"><span>CCD ${i}</span>${bar(num(v) ? v / 100 : 0)}<b>${num(v) ? `${Math.round(v)}%` : "-"}</b></div>`).join("");
-  const ram = R ? labelledBar([["Experts", "var(--t-cpu)", R.experts], ["Cache", "var(--fg-3)", R.page_cache], ["Other", "var(--raised)", R.other],
-    ["Free", "var(--basalt-800)", Math.max(0, T - hw.ram_used - R.page_cache)]], T, 340) : bar(num(hw.ram_total) ? hw.ram_used / T : 0);
+  // The OS's available figure already includes reclaimable cache. Don't add it to used RAM.
+  const ram = R && hw.ram_total ? labelledBar([["Experts", T_CPU, R.experts, "Host expert cache including spare slots"],
+    ["KV", T_PEER, R.kv, "Pinned host KV backing"], ["Other", "var(--fg-2)", R.other, "Other Basalt memory, OS and applications"],
+    ["Available", "var(--basalt-800)", T - hw.ram_used, "Available RAM including reclaimable pages"]], T) : bar(num(hw.ram_total) ? hw.ram_used / T : 0);
   const disk = dh ? `<div class="dsk">${spark(tail(dh), nice(Math.max(10, ...dh.filter(num))))}</div>` : "<span></span>";
-  const held = num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 ? `${fmt(eng.expert_slots)} <span class="u">of ${fmt(eng.expert_total)}</span>` : null;
+  const held = G.some(g => num(g.expert_slots)) && num(eng.expert_slots) && eng.expert_total > 0 ? `${fmt(eng.expert_slots)} <span class="u">of ${fmt(eng.expert_total)}</span>` : null;
   // four blocks spread over the column's height, so a block without its pending rows leaves no hole
   const sys = `<div class="blk"><h4 title="${esc(st.cpu_name || "")}">${esc(shortCpu(st.cpu_name) || "CPU")} <span>${num(hw.cpu) ? `${Math.round(hw.cpu)}%` : ""}</span></h4>${ccd}</div>`
     + `<div class="blk"><h4>RAM <span>${gib(hw.ram_used)} / ${gib(hw.ram_total)} GiB</span></h4>${ram}</div>`
@@ -818,7 +823,7 @@ function draw() {
   const models = M.models || [];
   // the start-up checks run while the page is up: how far they are, and the models they refused
   const up = M.startup && M.startup.state === "starting" ? M.startup : null, refused = (M.startup && M.startup.failed) || [];
-  const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
+  const none = live.state === "unloaded" || (models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading"));
   const [sw, swTip] = stateWord(live, name);
   $("#state").title = refused.length ? refused.map(f => `${f.model}: ${f.error}`).join("\n") : swTip;
   if (failed && Date.now() > failed.until) failed = null;
@@ -836,10 +841,10 @@ function draw() {
   // no model: the screen saver takes the hero, with one line on how to load one
   $(".hero").classList.toggle("empty", none);
   $("#none").hidden = !none;
-  if (none && !$("#ss")) html($("#none"), `<canvas id="ss" aria-hidden="true"></canvas>`);
+  if (none) html($("#none"), `<canvas id="ss" aria-hidden="true"></canvas>`);
   saver(none);
   drawHero(live, hist, reqs, M.best || {}, slots, total);
-  if (!none) drawExperts(eng, reqs[0], Math.max(0, ((M.hardware || {}).gpus || []).length - 1));
+  if (!none) drawExperts(eng, ["loading", "asleep"].includes(live.state) ? null : reqs[0], Math.max(0, ((M.hardware || {}).gpus || []).length - 1));
   drawTabs(live, reqs, slots, total, (M.hardware || {}).gpus || []);
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, reqs, total);
@@ -933,14 +938,24 @@ function stream(path, receive, status) {
   window.addEventListener("pageshow", () => { if (stopped) { stopped = false; connect(); } });
   return connect;
 }
+function connectionState(state) {
+  if (state !== "locked" && state !== "offline") return;
+  const locked = state === "locked";
+  M = null; saver(false);
+  $("#auth").hidden = !locked;
+  setState("offline", locked ? "Locked" : "Offline");
+  $("#state").title = "";
+  for (const id of ["pct", "pbar", "unload", "models", "model"]) $(`#${id}`).hidden = true;
+  $(".hero").classList.add("empty");
+  $("#none").hidden = false;
+  const msg = locked ? "Connect to view live readings." : "Connection lost. Waiting for fresh readings…";
+  html($("#none"), `<div class="empty">${msg}</div>`);
+  for (const id of ["req", "slots", "hw"]) html($(`#p-${id}`), "");
+  drawTabs({}, [], [], 0, []);
+}
 const connectState = stream(() => "api/state/stream", data => {
   M = data; settle(M.models || [], true); $("#auth").hidden = true; draw();
-}, state => {
-  if (state === "locked" || state === "offline") {
-    $("#auth").hidden = state !== "locked"; M = null;
-    setState("offline", state === "locked" ? "Locked" : "Offline");
-  }
-});
+}, connectionState);
 let lastLog = null, logInstance = null;
 const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
   `?after=${lastLog}&instance=${encodeURIComponent(logInstance)}`), data => {

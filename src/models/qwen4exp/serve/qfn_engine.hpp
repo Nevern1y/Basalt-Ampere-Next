@@ -537,7 +537,6 @@ private:
         return (uint64_t) std::max<int64_t>(0, live_reserve_ < 0 ? o.vram_reserve_mib : live_reserve_) << 20;
     }
     core::PhaseBudget kv_room(uint64_t headroom) const;
-    int64_t slot_kv_bytes(int b);
     std::string kv_line(int b);
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);

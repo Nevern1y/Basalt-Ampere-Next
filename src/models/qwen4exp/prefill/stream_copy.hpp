@@ -1,8 +1,33 @@
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::prefill::detail {
+
+// Single publisher, ordered ring. Cancellation must change the word the reader
+// sleeps on: notifying an unchanged atomic does not unblock atomic::wait.
+class StreamProgress {
+public:
+    void reset() { count_.store(0, std::memory_order_relaxed); }  // after the previous readers have drained
+    void publish(size_t count) {
+        count_.store(count, std::memory_order_release);
+        count_.notify_all();  // staging workers may be waiting for different slots
+    }
+    void cancel() { publish(SIZE_MAX); }
+    bool cancelled() const { return count_.load(std::memory_order_acquire) == SIZE_MAX; }
+    bool reached(size_t count) const { return count_.load(std::memory_order_acquire) >= count; }
+    bool wait_for(size_t count) const {
+        for (;;) {
+            const size_t n = count_.load(std::memory_order_acquire);
+            if (n >= count) return n != SIZE_MAX;
+            count_.wait(n, std::memory_order_relaxed);
+        }
+    }
+private:
+    std::atomic<size_t> count_{0};
+};
 
 struct StreamEntry {
     int32_t l, e;

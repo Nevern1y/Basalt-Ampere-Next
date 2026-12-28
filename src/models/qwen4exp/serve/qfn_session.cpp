@@ -326,7 +326,10 @@ void QfnSession::kv_trim(int64_t positions) { e_.slot_kv_trim(b_, positions); }
 
 std::string QfnSession::kv_pool_line() const { return e_.kv_line(b_); }
 
-int64_t QfnSession::kv_bytes() const { return e_.slot_kv_bytes(b_); }
+QfnSession::HostMemory QfnSession::host_memory() const {
+    const auto ram = e_.srcp == &e_.src ? e_.src.host_storage_bytes() : basalt::kernels::cpu::expert_layout().total;
+    return {(int64_t) ram, (int64_t) core::qsa_kv_host_bytes()};
+}
 
 uint64_t QfnSession::kv_room_wanted(int64_t positions) { return e_.slot_room_wanted(b_, positions); }
 
@@ -349,6 +352,19 @@ Result QfnSession::running_restored(int64_t pos, const uint8_t* head) {
 }
 
 size_t QfnSession::cells_bytes(int64_t positions) const { return e_.slot_cells_bytes(b_, positions); }
+
+std::optional<size_t> QfnSession::exchange_growth(const std::vector<core::ConversationKv>& kv, int64_t in, int64_t out) const {
+    if (e_.multi_gpu || e_.draft_cells()) return {};
+    return core::conversation_exchange_growth(kv, e_.slot_state(b_), e_.g, in, out);
+}
+
+Result QfnSession::exchange_cells(std::vector<core::ConversationKv>& kv, int64_t in, int64_t out) {
+    // The outgoing running-state capture already settled the verifier and all streams.
+    std::string error;
+    const auto status = core::conversation_exchange_cells(kv, e_.slot_state(b_), e_.g, in, out, error);
+    if (status == core::ConversationRestore::restored) return {};
+    return {status == core::ConversationRestore::invalid ? Status::Refused : Status::Error, error};
+}
 
 size_t QfnSession::retained_peak(const basalt::core::ConversationKvReuse& reuse, int64_t positions) const {
     const auto& u = e_.slot_state(b_);

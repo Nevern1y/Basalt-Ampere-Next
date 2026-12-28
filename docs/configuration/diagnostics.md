@@ -60,8 +60,8 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 
 | Flag | Binary | Default | What it does |
 |---|---|---|---|
-| `--ple-io direct`, `ram` | engine | `direct` | Read the n-gram table unbuffered (`direct`) or lock it in RAM (`ram`). |
-| `--ple-row-cache`, `--ple-inflight`, `--ple-delay-us` | engine | 1048576 rows, 256, 0 | Row cache size, outstanding reads, and injected read delay for tests. |
+| `--ple-io direct`, `ram` | engine | `direct` | Fetch rows of the n-gram table as needed (`direct`, through the Windows file cache) or lock it in RAM (`ram`). |
+| `--ple-row-cache`, `--ple-inflight`, `--ple-delay-us` | engine | 1048576 rows, 16 on Windows / 256 on Linux, 0 | Row cache size, maximum outstanding 4 KiB reads, and injected delay for tests. Increasing the depth can stall other applications on a shared drive. |
 
 ## Quality suite, KLD gate and bench
 

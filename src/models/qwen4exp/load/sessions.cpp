@@ -342,6 +342,7 @@ int sessions(Context& context) {
                 basalt::core::qsa_set_kv_lazy(false);
                 if (lazy != nullptr) {
                     u.get_deleter().arena = lazy;
+                    u->fixed_state_bytes = 0;   // this state is charged through kv_extra, only once backed
                     u->kv_extra.push_back(lazy);
                     u->ple_prev[0] = u->ple_prev[1] = u->ple_token = -1;
                 } else {

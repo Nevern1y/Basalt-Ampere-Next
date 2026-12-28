@@ -290,6 +290,8 @@ public:
     int64_t blobs() const { return blobs_; }
     uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
     uint64_t resident_bytes() const { return complement_bytes_; }
+    /// Snapshot of allocated expert storage, including the top-up and resize homes.
+    uint64_t host_storage_bytes() const { return homes_start() + homes_bytes(); }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_allocation_pinned() const { return complement_allocation_.allocation_pinned(); }
     bool complement_ready() const { return complement_ready_; }

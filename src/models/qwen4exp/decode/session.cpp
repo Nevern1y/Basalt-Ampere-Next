@@ -2,6 +2,8 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/ram_load.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include <algorithm>
 
@@ -81,6 +83,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     };
 
     s.max_cells = max_cells;
+    s.fixed_state_bytes = slot_state_bytes(g, max_cells, layer_lo, layer_hi);
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
@@ -161,6 +164,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
         return r;
     };
     s.max_cells = max_cells;
+    s.fixed_state_bytes = slot_state_bytes(g, max_cells, layer_lo, layer_hi);
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
@@ -310,7 +314,48 @@ uint64_t session_host_kv_max_bytes(const SessionState& s) {
 }
 
 bool session_host_kv_map(SessionState& s, int64_t cells, std::string& err) {
+    // Admission precedes the first pin. The startup estimate cannot anticipate
+    // another application's allocations or a contracting WDDM budget.
+    uint64_t growth = 0;
+    for (int64_t j = 0; s.qsa_states && j < s.qsa_alloc; ++j) {
+        const auto* a = s.qsa_states[s.qsa_ord0 + j].host_kv_arena;
+        if (!a || cells <= a->cells()) continue;
+        const auto bytes = a->grow_bytes(cells);
+        if (bytes > UINT64_MAX - growth) { err = "host KV size overflow"; return false; }
+        growth += bytes;
+    }
+    if (!growth) return true;
+    const auto room = [] {
+        bool known = false;
+        const auto budget = platform::ram_budget(&known);
+        return known ? ram_tier_room(budget, 0, true) : uint64_t{0};
+    };
+    uint64_t available = room();
+    if (growth > available) {
+        const auto floor = platform::ram_reserve();
+        const auto tracking = pin_tracking_bytes(growth);
+        if (growth <= UINT64_MAX - tracking && growth + tracking <= UINT64_MAX - floor)
+            platform::reclaim_for_capture(floor + growth + tracking);
+        available = room();
+    }
+    if (growth > available) {
+        err = "growth needs " + std::to_string(growth) + " bytes; " + std::to_string(available) +
+              " available above the RAM reserve and driver tracking";
+        return false;
+    }
+    if constexpr (platform::kBoundHostRegistration) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        uint64_t limit = 0;
+        std::string note;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            platform::pin_budget(limit, note, prop.luid, prop.luidDeviceNodeMask) && growth > limit) {
+            err = "growth needs " + std::to_string(growth) + " bytes; " + note;
+            return false;
+        }
+    }
     std::vector<std::pair<int64_t, int64_t>> grown;
+    grown.reserve((size_t) s.qsa_alloc);
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         const int64_t idx = s.qsa_ord0 + j;
         QsaState& st = s.qsa_states[idx];

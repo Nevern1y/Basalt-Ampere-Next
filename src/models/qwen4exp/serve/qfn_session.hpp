@@ -6,7 +6,7 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-class QfnSession final : public basalt::model::BatchSession {
+class QfnSession final : public basalt::model::BatchSession, public basalt::model::CellExchangeSession {
 public:
     QfnSession(QfnEngine& e, int b) : e_(e), b_(b) {}
     int slot() const { return b_; }
@@ -40,7 +40,7 @@ public:
     basalt::model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
-    int64_t kv_bytes() const override;
+    HostMemory host_memory() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
     void kv_room_take() override;
     int64_t kv_ceiling() override;
@@ -48,6 +48,8 @@ public:
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override;
+    std::optional<size_t> exchange_growth(const std::vector<core::ConversationKv>& kv, int64_t in, int64_t out) const override;
+    basalt::model::Result exchange_cells(std::vector<core::ConversationKv>& kv, int64_t in, int64_t out) override;
     size_t retained_peak(const basalt::core::ConversationKvReuse& reuse, int64_t positions) const override;
     basalt::model::Result save_retained(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                                         int64_t unchanged, size_t& reused) override;

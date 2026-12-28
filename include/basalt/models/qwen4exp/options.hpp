@@ -2,13 +2,14 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/program/options.hpp"
 
 namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
-    int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
+    int ple_inflight = platform::kDefaultTableReadDepth;
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two

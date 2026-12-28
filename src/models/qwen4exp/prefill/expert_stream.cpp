@@ -45,7 +45,7 @@ bool Prefill::Run::Chunk::Experts::Group::start_staging() {
             job_of[j] = (int) js.size();
             const uint8_t* b = m.src->blob(l, e);
             if (!b) { err = "prefill: expert source has no blob"; return false; }
-            js.push_back(make_job(*m.src, l, e, b, (size_t) lay.blob_bytes(l)));
+            js.push_back(make_job(*m.src, l, e, b, (size_t) lay.blob_size(l, e)));
         }
         m.stager->start(std::move(js));
     }
@@ -70,20 +70,20 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
     if (via != nullptr) {
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, (size_t) lay.blob_bytes(l), m.copy);
+        if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, (size_t) lay.blob_size(l, e), m.copy);
         else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, remote_device,
-                                 (size_t) lay.blob_bytes(l), m.copy);
+                                 (size_t) lay.blob_size(l, e), m.copy);
         ++owner.stats_.experts_dma;
     } else if (pinned) {
         // DMA straight from the page-locked arena: the copy stream only waits for the slot
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+        cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_size(l, e), cudaMemcpyHostToDevice, m.copy);
         ++owner.stats_.experts_dma;
     } else {
         // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
         const uint8_t* hb = m.stager->wait(job_of[j]);
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+        cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_size(l, e), cudaMemcpyHostToDevice, m.copy);
         m.stager->issued_one(job_of[j], m.copy);
     }
     cudaEventRecord(m.copied[sl], m.copy);
@@ -124,6 +124,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         auto release_to = [&](int32_t e_stop) {
             while (k < kend && seq[k].e < e_stop) {
                 if (gg_nslots > 0) flush();   // the open group's slots get their event first
+                wait_issued(k);   // even a skipped route must not overwrite the issuer's previous used event
                 const int sl = (int) (k % (size_t) m.ring);
                 cudaEventRecord(m.used[sl], m.cs);
                 m.used_of[sl] = sl;

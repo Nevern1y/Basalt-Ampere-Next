@@ -12,6 +12,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
@@ -166,7 +167,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         // buffered expert reads cannot evict unlocked Engram pages from the OS page cache.
         if (ple_ram) {
             if (!engram_->open_ram(path_, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false)) return false;
-        } else if (!engram_->open(path_, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+        } else if (!engram_->open(path_, e.file_offset, e.rows, platform::kDefaultTableReadDepth, 1 << 20, err, e.row_bytes)) {
             return false;
         }
     }
