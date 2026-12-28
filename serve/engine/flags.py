@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 
+def checkpoint_base_mib(scenario: str) -> int:
+    """Host admission estimate. The native session sizes whole blocks once it knows the packed state."""
+    return 0 if scenario == 'benchmark' else 384 if scenario == 'low-ram' else 512
+
+
 def flag_index(words: list[str], flag: str) -> int | None:
     """The index of the last `flag` in `words` (the engine's parser lets a later one win), or None."""
     return next((i for i in range(len(words) - 1, -1, -1) if words[i] == flag), None)

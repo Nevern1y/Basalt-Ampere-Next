@@ -357,6 +357,7 @@ Flow Request::restore() {
         }
     }
     runtime_.park_keep = -1;
+    const bool imported = incoming || slot_source >= 0;
     if (incoming) {
         if (!cells_mounted) restore_t0 = Clock::now();
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
@@ -420,6 +421,9 @@ Flow Request::restore() {
             return Flow::error;
         }
     }
+    // A disk image or another slot can bring more states than this pool allows. Mount first: trimming
+    // before checkpoint_mount could evict the very state selected for this request.
+    if (imported && !runtime_.checks.empty()) runtime_.trim_check_pool();
     draft_begin();
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since

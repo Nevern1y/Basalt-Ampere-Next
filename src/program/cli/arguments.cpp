@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <sstream>
+#include <string_view>
 
 namespace basalt::program::cli {
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
@@ -198,13 +199,17 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
                  a == "--conversation-cache-min-tokens" || a == "--ram-reserve-mib" || a == "--checkpoint-pool-mib") {
-            const std::string value = next(a.c_str());
+            std::string_view value = next(a.c_str());
+            const bool automatic = a == "--checkpoint-pool-mib" && value.starts_with("auto:");
+            if (automatic) value.remove_prefix(5);
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
-            const int64_t limit = a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens"
+            const int64_t limit = automatic ? conv_cache::kDefaultPoolMiB
+                                  : a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens"
                                   ? INT32_MAX : INT64_MAX / (1024 * 1024);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
-                basalt::log::error("basalt", "%s needs a nonnegative integer within range", a.c_str());
+                if (automatic) basalt::log::error("basalt", "%s auto:N needs N in 0..%lld", a.c_str(), (long long) limit);
+                else basalt::log::error("basalt", "%s needs a nonnegative integer within range", a.c_str());
                 return 2;
             }
             if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
@@ -212,7 +217,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--conversation-cache-disk-mib") o.conversation_cache_disk_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = (int) number;
             else if (a == "--ram-reserve-mib") { o.ram_reserve_mib = number; ram_reserve_given = true; }
-            else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
+            else if (a == "--checkpoint-pool-mib") {
+                o.checkpoint_pool_mib = number;
+                o.checkpoint_pool_auto = automatic;
+            }
             else o.conversation_cache_slots = (int) number;
         }
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));

@@ -162,10 +162,14 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 
 ## Conversation cache
 
+A checkpoint saves the model's running state at a prompt boundary. The shared host pool needs **one spare block for a save** before it can evict an old state. When the pool can hold only one full state per active conversation, the latest turn takes priority over its root. The conversation cache below is a separate budget for parking chats.
+
+In source builds, `agent` and `interactive` start at `auto:512` (three checkpoints), `low-ram` at `auto:384` (two, no parking). `benchmark` disables both. The launch plan's `phases.host.checkpoint_pool_mib` is the starting estimate when `checkpoint_pool_auto` is true. At load the engine can grow that estimate for one conversation, up to 4096 MiB, or keep fewer states to preserve the RAM reserve and startup headroom. With no RAM reading it does not grow the estimate. The `checkpoint pool:` line gives the actual capacity and page-locked bytes. A numeric config or CLI value stays a cap, even `384` or `512`.
+
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `prompt-cache` | engine | integer | 6 | Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start. |
-| `checkpoint-pool-mib` | engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM available at start. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool. |
+| `checkpoint-pool-mib` | engine | `N` or `auto:N` (MiB, automatic base 0–4096) | 4096 without a scenario | Host RAM shared across slots, including the spare. A numeric cap smaller than two blocks stops startup when checkpoints are enabled. If RAM cannot fit two blocks, the engine warns and continues without new prompt checkpoints. |
 | `prompt-cache-every` | engine | tokens | 16384 (`0` = off) | Qwen4: keep one late chunk boundary after at least N fresh text tokens when there is room beside the turn checkpoint. Single-card exclusive reads only, not MTP. |
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | engine | token id | 248045 | The token that opens a chat turn; checkpoints go at the last one. |

@@ -2,6 +2,7 @@
 import os
 from math import ceil
 
+from serve.engine.flags import checkpoint_base_mib
 from serve.local import Problem
 from serve.models import ampere, chat_protocol, dialect_for
 from serve.models.ampere import MIB
@@ -176,7 +177,7 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
     if dense_stack:
         weights += experts
         tier = 0
-    host = (4096 + (0 if args.scenario == 'benchmark' else 384 if args.scenario == 'low-ram' else 512)) * MIB + embed
+    host = (4096 + checkpoint_base_mib(args.scenario)) * MIB + embed
     if not dense_stack and not spill_to_ram:
         host += min(1024 * MIB, experts)
     host += vision_bytes
@@ -330,7 +331,8 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
                              for i, (c, cost) in enumerate(zip(cards, costs))],
                     host=dict(
                         os_floor_mib=4096,
-                        checkpoint_pool_mib=0 if args.scenario == 'benchmark' else 384 if args.scenario == 'low-ram' else 512,
+                        checkpoint_pool_mib=checkpoint_base_mib(args.scenario),
+                        checkpoint_pool_auto=args.scenario != 'benchmark',
                         embed_mib=(meta.get('tensors', {}).get('token_embd.weight', {}).get('bytes', 0) + (1 << 20) - 1) >> 20,
                         vision_mib=ceil(vision_bytes / MIB),
                         total_mib=max(ram, (args.min_free_ram_gib or 0) * 1024),
