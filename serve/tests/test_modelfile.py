@@ -79,6 +79,17 @@ class Derivation(Tmp):
         self.assertNotEqual(first, log(True, "0"))
         self.assertNotEqual(first, log(False, "1"))
 
+    def test_parked_stq_prefix_cannot_cross_prefill_precision(self):
+        mf = ModelFile(self.build())
+        spec = modelfile.ModelSpec(mf.path)
+        def folder(value):
+            with mock.patch.dict('os.environ', BASALT_STQ_PROMPT_Q8=value):
+                return modelfile.cache_dir(mf, spec, str(self.engine_bin))
+        self.assertEqual(folder('0'), folder('1'))  # not STQ
+        mf.sections['stq'] = (0, 16, bytes(32))
+        self.assertNotEqual(folder('0'), folder('1'))
+        self.assertEqual(folder('false'), folder('0'))
+
     def test_corrupt_tokenizer_rejected_before_first_request(self):
         path = self.build()
         start, _ = ModelFile(path).section("tokenizer/vocab.json")

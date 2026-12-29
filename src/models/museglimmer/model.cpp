@@ -817,6 +817,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return fail("insufficient VRAM after placement: scratch, KV and reserve need " + std::to_string(need >> 20) +
                     " MiB, " + std::to_string(free_b >> 20) + " MiB available");
     ctx_ = want;
+    if (pack_.has_stq && stq_prompt_q8_enabled())
+        basalt::log::info("basalt museglimmer", "STQ prefill: experimental INT8 (BASALT_STQ_PROMPT_Q8=1); decode unchanged");
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (%.2f GiB host streamed, %.2f GiB mapped embd); context %lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB,
                       g.atx ? "ATX GGUF" : g.native ? "GGUF" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them",

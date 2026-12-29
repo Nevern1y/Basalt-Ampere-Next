@@ -100,6 +100,28 @@ class NativePlan(unittest.TestCase):
         result = budget(args, pack, meta, {}, [card], 32000, None, adapter, defaults)
         self.assertTrue(result['vision'])
 
+    def test_stq_opt_in_survives_worker_isolation_only_for_muse_stq(self):
+        from unittest.mock import patch
+        from launch import arguments
+        from serve.local import catalog, manager
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = arguments(['--engine-bin', __file__])
+            facts = dict(architecture='museglimmer', backend='basalt', artifact_id='model', version='release',
+                         dialect='museglimmer', gpu_mode='single', flags=[], vision=False, profile_digest='',
+                         devices=[], sections={'stq': 8192})
+            item = catalog.Selection(root, args, facts)
+            def worker(value):
+                with patch.dict('os.environ', BASALT_STQ_PROMPT_Q8=value, BASALT_WORKER_KEY='private'):
+                    env = manager._environment(item, root, root)
+                    self.assertNotIn('BASALT_WORKER_KEY', env)
+                    return env.get('BASALT_STQ_PROMPT_Q8')
+            self.assertEqual(worker('1'), '1')
+            for value in ('', '0', 'off', 'false', '10'):
+                self.assertIsNone(worker(value))
+            facts['sections'] = {'gguf': 8192}
+            self.assertIsNone(worker('1'))
+
     def test_dense_stq_spill_counts_indexed_projections_once_and_keeps_head_on_gpu(self):
         from launch import arguments
         args = arguments(['--spec', '16', '--max-context', '32768', '--vision', 'on'])

@@ -3,6 +3,8 @@
 // and prompt (M = 1..kChunk, row-invariant tensor-core GEMMs with zero persistent weight dequant buffer).
 #pragma once
 
+#include "basalt/prefill/q8_gemm.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -28,21 +30,44 @@ struct StqDecodeScratch {
     int64_t max_out = 0;
 };
 
+/// Only an explicit BASALT_STQ_PROMPT_Q8=1 enables approximate PAIR1 prompt products.
+bool stq_prompt_q8_enabled();
+
 /// Carved device scratch for dense STQ prompt calls of up to C rows (kChunk).
 struct StqPromptScratch {
     static constexpr int kStripRows = 2048;   ///< FFN gate/up strip width (multiple of 128, L2-friendly)
-    static constexpr int kQ8StripRows = 4096; ///< gate/up strip width for the int8 prompt prototype (kQ8StripRows % 128 == 0)
+    static constexpr int kQ8StripRows = 4096;
     uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool)
     float* inv_in = nullptr;       ///< [2][C][max(E, qd) / 128] fp32
     uint16_t* hi_down = nullptr;   ///< [C][F] fp16 (SwiGLU transformed down activations)
     float* inv_down = nullptr;     ///< [C][F / 128] fp32
-    float* u_gu = nullptr;         ///< [2][C][kStripRows] fp32 (gate+up strip outputs)
-    void* q8_scratch = nullptr;    ///< optional int8 prompt path scratch (stq_prompt_q8.cu, BASALT_STQ_PROMPT_Q8=1)
+    float* u_gu = nullptr;         ///< two fp32 gate/up outputs per strip
+    struct Q8 {
+        void* act0 = nullptr;
+        void* act1 = nullptr;
+        void* act_down = nullptr;
+        int8_t* w = nullptr;
+        uint16_t* ws = nullptr;
+    } q8;
     int max_rows = 0;
     int64_t max_e = 0;
     int64_t max_f = 0;
     size_t attn_pool_bytes = 0;    ///< contiguous bytes available at hi_in during single-matrix attention calls
     size_t mlp_pool_bytes = 0;     ///< contiguous bytes available at hi_in during MLP (gate+up+down) calls
+
+    // Shared by the attention-alias and standalone layouts, for both the size pass and the live carve.
+    template<class Carve>
+    void carve_products(Carve& c) {
+        const bool use_q8 = stq_prompt_q8_enabled();
+        u_gu = c.template take<float>(2u * (size_t) max_rows * (use_q8 ? kQ8StripRows : kStripRows));
+        if (!use_q8) return;
+        q8.act0 = c.template take<uint8_t>(prefill::q8::act_bytes(max_rows, max_e));
+        q8.act1 = c.template take<uint8_t>(prefill::q8::act_bytes(max_rows, max_e));
+        q8.act_down = c.template take<uint8_t>(prefill::q8::act_bytes(max_rows, max_f));
+        q8.w = c.template take<int8_t>((size_t) max_e * (size_t) max_f);
+        // K and output rows are multiples of 128, so neither orientation needs scale-plane padding.
+        q8.ws = c.template take<uint16_t>(prefill::q8::scale_plane_bytes(max_f, max_e) / sizeof(uint16_t));
+    }
 };
 
 /// Prompt precision mode for dense STQ-Trellis projections (decode T = 1..64 is always FP16).
@@ -52,7 +77,7 @@ enum class StqPromptMode {
     Mxfp8All = 2,   ///< MXFP8 (mxf8f6f4, f32 accum) for both Attention and MLP
 };
 
-/// Active prompt mode (defaults to Mxfp8All).
+/// Base prompt mode. Ampere/Ada default to Fp16; Q8 overrides only explicitly opted-in STQ products.
 StqPromptMode stq_prompt_mode();
 /// Overrides the active prompt mode (for parity tests).
 void stq_set_prompt_mode(StqPromptMode mode);
@@ -118,7 +143,7 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
 void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x, bool x_bf16,
                     float* y, int64_t ld_y, int M, const StqPromptScratch& sc, void* stream);
 
-/// FP16 prompt only. Once the last strip has consumed both output scales, gate and up can
+/// FP16 or opt-in Q8. Once the last strip has consumed both output scales, gate and up can
 /// be recycled. The down product then needs only its matrix and the prepared activations.
 void stq_prompt_prepare_down(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
                              const float* norm_w, float eps, int M, const StqPromptScratch& sc, void* stream);
@@ -129,11 +154,5 @@ void stq_prompt_down(const StqDenseMat& down, float* y, int64_t ld_y, int M, con
 void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
                          const float* norm_w, float eps, float* y, int64_t ld_y, int M, const StqPromptScratch& sc,
                          void* stream);
-
-/// Opt-in Ampere int8 prompt path (BASALT_STQ_PROMPT_Q8=1): STQ_PAIR1 weights decode once per strip into Q8_0-style
-/// int8 codes + fp16 block-32 scales and run through prefill::q8::gemm; activations are Hadamard-128/suh transformed
-/// and quantised per 32-block. Scratch bytes are added to StqPromptScratch when enabled.
-bool stq_prompt_q8_enabled();
-size_t stq_prompt_q8_scratch_bytes(int rows, int64_t max_e, int64_t max_f);
 
 }  // namespace basalt::models::museglimmer

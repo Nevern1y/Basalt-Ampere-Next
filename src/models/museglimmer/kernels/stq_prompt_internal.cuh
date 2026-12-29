@@ -28,11 +28,34 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
                           bool x_bf16, const float* norm_w, float eps, float* y, int64_t ld_y, int M,
                           const StqPromptScratch& sc, cudaStream_t st);
 
-/// Ampere int8 prompt prototype (stq_prompt_q8.cu, opt-in BASALT_STQ_PROMPT_Q8=1).
+/// INT8 prefill uses the same reduction order as the FP16 path.
+constexpr int kNormThreads = 1024;
+constexpr int kNormHeld = 8;
+
+__device__ __forceinline__ float block_sum_1024(float v) {
+    __shared__ float part[kNormThreads / 32];
+    __shared__ float total;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.f;
+        for (int i = 0; i < kNormThreads / 32; ++i) s += part[i];
+        total = s;
+    }
+    __syncthreads();
+    const float r = total;
+    __syncthreads();
+    return r;
+}
+
 void stq_prompt_q8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
                         const StqPromptScratch& sc, cudaStream_t st);
-void stq_prompt_q8_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
-                            const float* norm_w, float eps, float* y, int64_t ld_y, int M,
-                            const StqPromptScratch& sc, cudaStream_t st);
+void stq_prompt_q8_prepare_down(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down,
+                                const void* x, bool x_bf16, const float* norm_w, float eps, int M,
+                                const StqPromptScratch& sc, cudaStream_t st);
+void stq_prompt_q8_down(const StqDenseMat& down, float* y, int64_t ld_y, int M,
+                        const StqPromptScratch& sc, cudaStream_t st);
 
 }  // namespace basalt::models::museglimmer::stq_detail

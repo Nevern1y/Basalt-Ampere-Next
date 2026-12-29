@@ -42,6 +42,7 @@ A mixture-of-experts model uses only some of its experts for each token. We keep
 ## What's new in v0.3.0-beta.4
 
 - **Muse Glimmer:** run converted [ATX Compact GGUF packs](docs/model-file/museglimmer.md#atx-compact-gguf). The converter is in the source checkout. [Split inference](docs/models/museglimmer.md#several-cards) is experimental; testing this revision on two physical RTX 3090s is still pending.
+- **Muse STQ:** six more PAIR1 rates use specialized kernels. [Experimental INT8 prefill](docs/models/museglimmer.md#optional-int8-prefill) is off by default; it trades VRAM and some precision for faster prompt processing.
 - **Conversation reuse:** when you switch between chats, the engine can exchange parked and active states without keeping both copies in the parking budget.
 - **Host memory:** [checkpoint sizing](docs/configuration/index.md#conversation-cache) now accounts for the model's state size, available RAM and the in-flight save. A numeric limit stays a hard cap. A pool that fits only one state plus the save can still keep the latest turn.
 
@@ -139,7 +140,7 @@ Thanks to the people who brought hardware we don't have on our test bench, share
 
 | Contributor | Contribution | Test system |
 | :--- | :--- | :--- |
-| [**@Sergey-LIC**](https://github.com/Sergey-LIC) | [Pipelined Muse Glimmer prompts across two GPUs without P2P](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/4) and [fixed GGUF pack creation](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/5). Verified prefix reuse, vision and DFlash 2 on UD-Q6_K_XL. | Ubuntu 24.04 · 2 × RTX 3090 |
+| [**@Sergey-LIC**](https://github.com/Sergey-LIC) | [Pipelined Muse Glimmer across two GPUs](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/4), [fixed GGUF pack creation](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/5), [specialized STQ rates](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/8) and contributed [INT8 prefill](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/9). | Ubuntu 24.04 · 2 × RTX 3090 |
 | [**@sacgsxr**](https://github.com/sacgsxr) | [Fixed the Linux build and tested peer and split modes](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/1) on two different Ampere GPUs. | Linux · RTX 3080 12 GB + RTX 3060 12 GB |
 
 **From Sergey's [original benchmark](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/4):** overlapping prompt chunks raised prefill from 1,346 to 2,195 tokens/s on a 15.8K-token prompt with `--spec 4`. Decode stayed at about 49 tokens/s. These figures describe that two-card configuration, not a single RTX 3080 or the ATX pack.

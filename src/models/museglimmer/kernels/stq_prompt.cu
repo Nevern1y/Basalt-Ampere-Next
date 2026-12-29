@@ -36,27 +36,6 @@ std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Fp16)};
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
 
-constexpr int kNormThreads = 1024;
-constexpr int kNormHeld = 8;
-
-__device__ __forceinline__ float block_sum_1024(float v) {
-    __shared__ float part[kNormThreads / 32];
-    __shared__ float total;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float s = 0.f;
-        for (int i = 0; i < kNormThreads / 32; ++i) s += part[i];
-        total = s;
-    }
-    __syncthreads();
-    const float r = total;
-    __syncthreads();
-    return r;
-}
-
 __global__ void __launch_bounds__(kNormThreads) stq_rms_norm_f32_kernel(const float* x, const float* w, float eps,
                                                                         int width, float* out) {
     bk::pdl_launch_dependents();
@@ -554,12 +533,12 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
         stq_prompt_mxfp8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
         return;
     }
-    if (mode == StqPromptMode::Fp16 && sc.q8_scratch) {
+    const bool use_wide = m.K > sc.max_e;
+    if (use_wide && m.K > sc.max_f) throw std::invalid_argument("stq_prompt_gemm: K exceeds scratch");
+    if (mode == StqPromptMode::Fp16 && sc.q8.act0) {
         stq_prompt_q8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
         return;
     }
-    const bool use_wide = m.K > sc.max_e;
-    if (use_wide && m.K > sc.max_f) throw std::invalid_argument("stq_prompt_gemm: K exceeds scratch");
     __half* hi = reinterpret_cast<__half*>(use_wide ? sc.hi_down : sc.hi_in);
     float* inv = use_wide ? sc.inv_down : sc.inv_in;
     bk::launch_pdl(stq_prompt_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st, x, x_bf16,
@@ -601,12 +580,13 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
         stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
         return;
     }
-    __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
-    run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
-    launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
-    bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
-                   y, down.svh, ld_y);
-    check_cuda("stq_prompt_down_out");
+    if (sc.q8.act0) {
+        stq_prompt_q8_prepare_down(gate, up, down, x, x_bf16, nullptr, 0.f, M, sc, st);
+    } else {
+        run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh,
+                               reinterpret_cast<__half*>(sc.hi_down), sc.inv_down, sc, st);
+    }
+    stq_prompt_down(down, y, ld_y, M, sc, st);
 }
 
 void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
@@ -624,10 +604,6 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
         return;
     }
-    if (sc.q8_scratch) {
-        stq_prompt_q8_norm_mlp(gate, up, down, x, norm_w, eps, y, ld_y, M, sc, st);
-        return;
-    }
     stq_prompt_prepare_down(gate, up, down, x, norm_w, eps, M, sc, st);
     stq_prompt_down(down, y, ld_y, M, sc, st);
 }
@@ -635,12 +611,20 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
 void stq_prompt_prepare_down(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
                              const float* norm_w, float eps, int M, const StqPromptScratch& sc, void* stream) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (sc.q8.act0) {
+        stq_prompt_q8_prepare_down(gate, up, down, x, false, norm_w, eps, M, sc, st);
+        return;
+    }
     run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh,
                            reinterpret_cast<__half*>(sc.hi_down), sc.inv_down, sc, st);
 }
 
 void stq_prompt_down(const StqDenseMat& down, float* y, int64_t ld_y, int M, const StqPromptScratch& sc, void* stream) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (sc.q8.act0) {
+        stq_prompt_q8_down(down, y, ld_y, M, sc, st);
+        return;
+    }
     auto* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,

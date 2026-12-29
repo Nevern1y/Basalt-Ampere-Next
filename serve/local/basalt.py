@@ -321,6 +321,8 @@ def _plan(path, args):
         raise Problem('insufficient_ram', f"Need {result['host_mib']} MiB RAM; {available} available. Try --scenario low-ram or a shorter context",
                       details=requirements)
     warnings = list(answer.get('notes') or [])
+    if pack['arch'] == 'museglimmer' and modelfile.stq_prompt_q8(mf.sections):
+        warnings.append('Experimental STQ INT8 prefill: extra VRAM per card, and tokens may differ from FP16.')
     if answer.get('warning'):
         warnings.append(answer['warning'])
     if modern:
@@ -376,6 +378,8 @@ def environment(path, args, plan) -> dict[str, str]:
              psutil.cpu_count(False), psutil.cpu_count(), os.environ.get('PROCESSOR_IDENTIFIER')]
     key = hashlib.sha256(json.dumps(facts).encode()).hexdigest()
     env = {'PATH': _path(args), 'BASALT_RUNTIME_KEY': key, 'CUDA_VISIBLE_DEVICES': ','.join(c['uuid'] for c in cards)}
+    if plan['architecture'] == 'museglimmer' and modelfile.stq_prompt_q8(plan['sections']):
+        env['BASALT_STQ_PROMPT_Q8'] = '1'
     if '--exp' in plan['flags'] and 'pool_auto=1' in plan['flags'][plan['flags'].index('--exp') + 1]:
         env['BASALT_POOL_KEY'] = key
     return env

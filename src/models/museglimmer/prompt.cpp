@@ -91,15 +91,10 @@ void PromptPath::layout_live(Carve& c, const Geometry& g, bool drafter, bool has
             stq_.mlp_pool_bytes = attn_pool_bytes;
             stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
             stq_.inv_down = c.take<float>(C * (F / 128));
-            const size_t gu_rows = stq_prompt_q8_enabled() ? (size_t) StqPromptScratch::kQ8StripRows
-                                                           : (size_t) StqPromptScratch::kStripRows;
-            stq_.u_gu = c.take<float>(2u * C * gu_rows);
+            stq_.carve_products(c);
         } else {
             uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
             stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
-        }
-        if (stq_prompt_q8_enabled()) {
-            stq_.q8_scratch = c.take<uint8_t>(stq_prompt_q8_scratch_bytes((int) C, max_e, (int64_t) F));
         }
     } else {
         stq_ = StqPromptScratch{};

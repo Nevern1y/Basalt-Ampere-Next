@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -123,7 +124,12 @@ void test_all_rates(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqProm
         need_cuda(cudaMemcpy(y_gpu.data(), d_y, y_gpu.size() * 4, cudaMemcpyDeviceToHost), "copy y");
         const int tid = cpu::kStqPairTypeBase + (n - 24) / 2;
         cpu::stq_dense_ref_f64(tid, m.trellis.data(), m.suh.data(), m.svh.data(), K, rows, x.data(), K, M, y_f64.data(), rows);
-        worst = std::max(worst, agg_rel_err(y_gpu.data(), y_f64.data(), y_gpu.size()));
+        const double rel = agg_rel_err(y_gpu.data(), y_f64.data(), y_gpu.size());
+        if (!std::isfinite(rel)) {
+            check(false, std::string(tag) + ": non-finite result at rate " + std::to_string(n));
+            break;
+        }
+        worst = std::max(worst, rel);
     }
     check(worst < tol, std::string("prompt [") + tag + "] all 21 PAIR1 rates (24..64) vs CPU f64 (worst agg_rel=" +
                            std::to_string(worst) + ")");
@@ -212,7 +218,7 @@ void test_row_and_chunk_invariance(const mg::StqPromptScratch& sc, cudaStream_t 
 void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPromptMode mode, const char* tag,
                      double tol) {
     mg::stq_set_prompt_mode(mode);
-    // Use F > kStripRows (4608 = 2048 + 2048 + 512) so multi-strip + partial tail strip are both exercised!
+    // F = 4608 ends in a 512-row tail for both the FP16 and Q8 strip widths.
     constexpr int E = 512, F = 4608, kFull = 300;
     HostStqMat mgate, mup, mdown;
     mgate.fill_random(F, E, 48, 8001);
@@ -293,6 +299,58 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPro
     cudaFree(d_y);
 }
 
+void test_q8_scratch(cudaStream_t st) {
+    // An exact-capacity standalone carve exercises the non-aliased layout. A full 2048-row workspace
+    // would hide a gate/up overrun in a short (300-row) request. Poison both ends of the allocation.
+    constexpr int M = 300, E = 512, F = 4608;
+    const size_t bytes = mg::stq_prompt_scratch_bytes(M, E, F);
+    constexpr size_t guard = 256;
+    uint8_t* base = nullptr;
+    need_cuda(cudaMalloc(&base, bytes + 2 * guard), "Q8 workspace with red zones");
+    need_cuda(cudaMemsetAsync(base, 0xa5, bytes + 2 * guard, st), "poison Q8 workspace");
+    mg::StqPromptScratch sc;
+    mg::stq_prompt_scratch_init(sc, base + guard, M, E, F);
+    test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "int8", 0.035);
+
+    // A standalone down projection must not store F-wide codes and scales in an E-wide buffer.
+    HostStqMat down;
+    down.fill_random(E, F, 54, 8023);
+    down.upload();
+    float *x = nullptr, *y = nullptr;
+    constexpr int ld = E + 2;
+    need_cuda(cudaMalloc(&x, (size_t) M * F * sizeof(float)), "wide input");
+    need_cuda(cudaMalloc(&y, (size_t) M * ld * sizeof(float)), "strided output");
+    need_cuda(cudaMemsetAsync(x, 0, (size_t) M * F * sizeof(float), st), "zero input");
+    need_cuda(cudaMemsetAsync(y, 0xff, (size_t) M * ld * sizeof(float), st), "poison rows");
+    need_cuda(cudaMemsetAsync(sc.q8.act1, 0x5a, 256, st), "poison adjacent activation");
+    mg::stq_prompt_gemm(down.dev(), x, false, y, ld, M, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "wide INT8 product");
+    std::vector<float> output((size_t) M * ld);
+    need_cuda(cudaMemcpy(output.data(), y, output.size() * sizeof(float), cudaMemcpyDeviceToHost), "read strided output");
+    bool ok = true;
+    for (int i = 0; i < M; ++i) {
+        for (int j = 0; j < E; ++j) ok &= output[i * ld + j] == 0.f;
+        ok &= std::isnan(output[i * ld + E]) && std::isnan(output[i * ld + E + 1]);
+    }
+    check(ok, "zero block scales produce finite zeros and preserve row padding");
+    const auto intact = [](const void* p, uint8_t byte) {
+        std::vector<uint8_t> v(guard);
+        need_cuda(cudaMemcpy(v.data(), p, v.size(), cudaMemcpyDeviceToHost), "read canary");
+        return std::all_of(v.begin(), v.end(), [byte](uint8_t x) { return x == byte; });
+    };
+    check(intact(sc.q8.act1, 0x5a) && intact(base, 0xa5) && intact(base + guard + bytes, 0xa5),
+          "Q8 keeps adjacent activations and allocation guards intact");
+    auto invalid = down.dev();
+    invalid.K += 128;
+    bool rejected = false;
+    try { mg::stq_prompt_gemm(invalid, x, false, y, ld, M, sc, st); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "oversized Q8 input rejected before touching scratch");
+    cudaFree(x);
+    cudaFree(y);
+    cudaFree(base);
+}
+
 void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
     std::printf("\n=== Dense STQ PAIR1 Prompt GEMM Microbenchmark (FP16->FP32 vs FP16->FP16 vs MXFP8 mxf8f6f4) ===\n");
     struct Case {
@@ -352,9 +410,11 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool bench = false;
-    for (int i = 1; i < argc; ++i)
+    bool bench = false, q8 = false;
+    for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        if (std::strcmp(argv[i], "--q8") == 0) q8 = true;
+    }
 
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -372,6 +432,17 @@ int main(int argc, char** argv) {
     mg::StqPromptScratch sc;
     mg::stq_prompt_scratch_init(sc, sc_buf, 2048, 6656, 19968);
 
+    check((sc.q8.act0 != nullptr) == q8, "INT8 scratch reserved only on opt-in");
+    if (g_failures) return 1;
+    if (q8) {
+        test_all_rates(sc, st, mg::StqPromptMode::Fp16, "int8", 0.02);
+        test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Fp16, "int8", 0.02);
+        cudaFree(sc_buf);
+        test_q8_scratch(st);
+        cudaStreamDestroy(st);
+        std::printf("%s\n", g_failures ? "FAILED" : "all ok");
+        return g_failures ? 1 : 0;
+    }
     int cc_major = 0;
     need_cuda(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0), "cc major");
     test_all_rates(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);

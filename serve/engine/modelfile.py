@@ -36,10 +36,16 @@ def artifact_id(mf: ModelFile) -> str:
     return h.hexdigest()
 
 
+def stq_prompt_q8(sections: dict) -> bool:
+    return 'stq' in sections and os.environ.get('BASALT_STQ_PROMPT_Q8') == '1'
+
+
 def cache_dir(mf: ModelFile, spec: ModelSpec, engine: str) -> Path:
     stamp = Path(engine).stat() if Path(engine).is_file() else None
     facts = [artifact_id(mf), os.environ.get("BASALT_RUNTIME_KEY"), stamp and (stamp.st_size, stamp.st_mtime_ns),
              spec.engine_words, spec.gpu, spec.vision, os.environ.get("CUDA_VISIBLE_DEVICES")]
+    if stq_prompt_q8(mf.sections):
+        facts.append('stq-prompt-q8')  # a saved FP16 prefix must not supply INT8 activations or vice versa
     return cache_root() / hashlib.sha256(json.dumps(facts).encode()).hexdigest()
 
 

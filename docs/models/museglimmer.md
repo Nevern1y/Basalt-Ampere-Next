@@ -89,6 +89,12 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   window widths, CUDA graph replay, and `--gpu-mode split`. Ampere uses FP16 prompt products with FP32 accumulation;
   prompt and decode arithmetic are distinct. STQ activation scratch reuses attention buffers after their last read.
 
+### Optional INT8 prefill
+
+For dense STQ `PAIR1` packs, set `BASALT_STQ_PROMPT_Q8=1` **before starting the server**. In PowerShell use `$env:BASALT_STQ_PROMPT_Q8 = '1'`; in a Linux shell use `export BASALT_STQ_PROMPT_Q8=1`. Run your usual launch command. The engine log should show `STQ prefill: experimental INT8`. Unset the variable or set it to `0` and restart to return to FP16. No other value enables INT8.
+
+Only STQ prompt projections change. This is not `--kv int8`, does not convert a pack, and does not change the decode kernels. Quantizing activations and weights may change the generated tokens. The extra workspace depends on model shape and chunk capacity; allow about 250 MiB per GPU for Muse 30B at 2,048 rows. The [author's two-card measurements](https://github.com/Nevern1y/Basalt-Ampere-Next/pull/9) are for STQ 3.50, not ATX or a speed guarantee on a single GPU.
+
 ## Memory
 
 Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of
