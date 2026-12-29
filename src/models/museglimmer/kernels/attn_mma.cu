@@ -71,7 +71,8 @@ struct RawLayout {
     using C = Cfg<RG, kKeys>;
     static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16 && KF != (int) KvType::N4;
     static constexpr int kRow = kFrag ? C::kRowF : HD;   // a raw row's bytes
-    static constexpr int kCodes = kFrag ? C::kRawCodesF : C::kRawCodes, kStage = kFrag ? C::kRawF : C::kRaw;
+    static constexpr int kCodes = kFrag ? C::kRawCodesF : C::kRawCodes;
+    static constexpr int kStage = kCodes + C::kRawScales;
     static constexpr int kOff = kFrag ? 0 : 2 * C::kTile;   // the raw stages' offset
 };
 
