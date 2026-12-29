@@ -28,4 +28,11 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
                           bool x_bf16, const float* norm_w, float eps, float* y, int64_t ld_y, int M,
                           const StqPromptScratch& sc, cudaStream_t st);
 
+/// Ampere int8 prompt prototype (stq_prompt_q8.cu, opt-in BASALT_STQ_PROMPT_Q8=1).
+void stq_prompt_q8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
+                        const StqPromptScratch& sc, cudaStream_t st);
+void stq_prompt_q8_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
+                            const float* norm_w, float eps, float* y, int64_t ld_y, int M,
+                            const StqPromptScratch& sc, cudaStream_t st);
+
 }  // namespace basalt::models::museglimmer::stq_detail
