@@ -988,10 +988,11 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
 // counted in done[g] when finished, then down items (group, kDmSpan rows) the same way, a group's first down item
 // on a block waiting until done[g] holds all of its gate/up items.  A block never waits during its gate/up items, so
 // with a co-resident grid every wait ends.  The rows are native_expert_grouped's, bit for bit.
-template<int TG, int TD, bool Q2 = false, int TU = TG>
-__device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L, float* gate,
-                           float* up, float* out, unsigned int* done, int b, int nb, bool gu2 = false,
-                           const DmWatch* watch = nullptr) {
+// Keep the two format dispatches independent (jesdga95/basalt 63efb94a8a). The down phase
+// must wait for the actual number of items, including when only some formats use paired rows.
+template<int TG, bool Q2, int TU = TG>
+__device__ __forceinline__ int dm_gate_up(DmShared& sm, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
+                                          float* gate, float* up, unsigned int* done, int b, int nb, bool gu2) {
     const int tid = threadIdx.x;
     if (tid == 0) sm.stop = 0;
     constexpr bool SG = kStageIqGrid<TG>;
@@ -1025,6 +1026,13 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
         __syncthreads();
         if (tid == 0) atomicAdd(done + g, 1u);
     }
+    return nrb;
+}
+
+template<int TD>
+__device__ __forceinline__ void dm_down(DmShared& sm, const NativeExpertLayout& L, const float* gate, const float* up,
+                                        float* out, unsigned int* done, int b, int nb, int nrb, const DmWatch* watch) {
+    const int tid = threadIdx.x, ng = sm.ng;
     constexpr int R = dm_down_rows<TD>(), SUB = kDmSpan / R;
     const int nsp = (int) ((L.n_embd + kDmSpan - 1) / kDmSpan);
     int g_staged = -1;
@@ -1073,26 +1081,47 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
 
+// A legal gate and a legal down format need not form a legal pair. Reject the whole
+// tuple before even the first gate write. Host admission and the peer use the same list.
+__host__ __device__ __forceinline__ bool dm_pair_built(int gate, int up, int down) {
+    if ((unsigned) gate >= 100 || (unsigned) up >= 100 || (unsigned) down >= 100) return false;
+    switch ((gate * 100 + up) * 100 + down) {
+#define DM_TRIPLE(G, U, D) case (G * 100 + U) * 100 + D:
+#define DM_UNIFORM(G, D) DM_TRIPLE(G, G, D)
+        DM_PAIRS(DM_UNIFORM)
+        DM_MIX(DM_TRIPLE)
+#undef DM_UNIFORM
+#undef DM_TRIPLE
+            return true;
+        default: return false;
+    }
+}
+
 template<bool Q2 = false>
 __device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
                                float* out, unsigned int* done, int b, int nb, bool gu2 = false,
                                const DmWatch* watch = nullptr) {
+    if (!dm_pair_built(L.gu_type, L.up_type, L.d_type)) return;
+    int nrb;
     if (L.up_type != L.gu_type) {
         switch ((L.gu_type * 100 + L.up_type) * 100 + L.d_type) {
-#define DM_MIX_CASE(TG, TU, TD) \
-            case (TG * 100 + TU) * 100 + TD: dm_experts<TG, TD, Q2, TU>(sm, xq, L, gate, up, out, done, b, nb, gu2, watch); break;
+#define DM_MIX_CASE(G, U, D) case (G * 100 + U) * 100 + D: nrb = dm_gate_up<G, Q2, U>(sm, xq, L, gate, up, done, b, nb, gu2); break;
             DM_MIX(DM_MIX_CASE)
 #undef DM_MIX_CASE
-            default: break;
+            default: return;
         }
-        return;
+    } else {
+        switch (L.gu_type) {
+#define DM_GU_CASE(G) case G: nrb = dm_gate_up<G, Q2>(sm, xq, L, gate, up, done, b, nb, gu2); break;
+            DM_GU_FMTS(DM_GU_CASE)
+#undef DM_GU_CASE
+            default: return;
+        }
     }
-    switch (L.gu_type * 100 + L.d_type) {
-#define DM_CASE(TG, TD) \
-        case TG * 100 + TD: dm_experts<TG, TD, Q2>(sm, xq, L, gate, up, out, done, b, nb, gu2, watch); break;
-        DM_PAIRS(DM_CASE)
-#undef DM_CASE
-        default: break;
+    switch (L.d_type) {
+#define DM_D_CASE(D) case D: dm_down<D>(sm, L, gate, up, out, done, b, nb, nrb, watch); break;
+        DM_D_FMTS(DM_D_CASE)
+#undef DM_D_CASE
     }
 }
 
@@ -1388,7 +1417,8 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
     }
     if (tid == 0) sm.ng = ng;
     __syncthreads();
-    dm_experts<TG, TD>(sm, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x);
+    const int nrb = dm_gate_up<TG, false>(sm, xq, L, gate, up, sync + 1, blockIdx.x, gridDim.x, false);
+    dm_down<TD>(sm, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x, nrb, nullptr);
     if (dm_arrive(sync, gridDim.x, sync + 1, ng)) sync[0] = 0u;
 }
 
@@ -1396,7 +1426,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
 // Each block walks its work items (b, b + nb, ...: gate/up items of 8 rows, then down items of 32 rows) with every
 // item's weight rows brought into shared memory by a bulk copy issued kTmaStages - 1 items ahead, so a block keeps
 // several items in flight whatever its warps are doing; the rows are then read from shared memory by the same row
-// dots (the same bits).  A down item waits for its group's gate/up items (counters, as dm_experts).
+// dots (the same bits).  A down item waits for its group's gate/up items (counters, as in dm_down).
 constexpr int kTmaStages = 3;
 constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL down rows, 8 IQ4_XS gate/up rows)
 // The TMA bulk-copy pipeline (mbarrier + cp.async.bulk + the cluster fence) needs sm_90: a build for an

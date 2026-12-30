@@ -1,23 +1,13 @@
 # QFN (Qwen3.8-Flash-Next) targets. Per-file flags (--use_fast_math) are set in CMakeLists.txt by source path.
 
-# The peer variants have the largest ptxas working set. Fast compilation trades device
-# optimization for lower compiler memory only when explicitly requested.
-set(_decode_moe_sources
+option(BASALT_LOW_MEMORY_BUILD "Serialize Qwen expert kernel compilation with Ninja" OFF)
+add_library(model_qwen4exp_kernels STATIC
+  src/models/qwen4exp/kernels/ngram.cpp
   src/models/qwen4exp/kernels/dec_moe.cu
   src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
   src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
   src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu)
-option(BASALT_LOW_MEMORY_BUILD "Use CUDA 13 fast compilation for large decode kernels" OFF)
-if(BASALT_LOW_MEMORY_BUILD)
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13)
-    message(FATAL_ERROR "BASALT_LOW_MEMORY_BUILD requires CUDA 13 or newer")
-  endif()
-  set_property(SOURCE ${_decode_moe_sources} APPEND PROPERTY COMPILE_OPTIONS --Ofast-compile=max)
-endif()
-add_library(model_qwen4exp_kernels STATIC
-  src/models/qwen4exp/kernels/ngram.cpp
-  ${_decode_moe_sources}
+  src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
   src/models/qwen4exp/kernels/s_gemv.cu
   src/models/qwen4exp/kernels/router_top10.cu
   src/models/qwen4exp/kernels/rope.cu
@@ -68,6 +58,21 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc_read_ada.cu
   src/models/qwen4exp/kernels/hc_fused_ada.cu)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu)
+
+# CUDA 13 fast compilation changes the peer rows and stalls the persistent kernel
+# on SM86. Limit concurrent ptxas jobs, never the optimization of the shipped code.
+if(BASALT_LOW_MEMORY_BUILD)
+  if(CMAKE_GENERATOR MATCHES "Ninja")
+    get_property(_has_pools GLOBAL PROPERTY JOB_POOLS SET)
+    if(NOT _has_pools AND CMAKE_JOB_POOLS)
+      set_property(GLOBAL PROPERTY JOB_POOLS "${CMAKE_JOB_POOLS}")
+    endif()
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS basalt_qwen_kernels=1)
+    set_property(TARGET model_qwen4exp_kernels PROPERTY JOB_POOL_COMPILE basalt_qwen_kernels)
+  else()
+    message(WARNING "BASALT_LOW_MEMORY_BUILD needs Ninja job pools. Build with --parallel 1 on ${CMAKE_GENERATOR}.")
+  endif()
+endif()
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
 add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/expert_dispatch.cpp

@@ -298,16 +298,9 @@ std::string dec_moe_peer_diag(const uint32_t* d) {
 }
 
 bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type, bool peer) {
-    if (up_type >= 0 && up_type != gu_type) {
-        bool mix = false;
-        switch ((gu_type * 100 + up_type) * 100 + d_type) {
-#define DM_MIX_OK(TG, TU, TD) case (TG * 100 + TU) * 100 + TD: mix = true; break;
-            DM_MIX(DM_MIX_OK)
-#undef DM_MIX_OK
-            default: break;
-        }
-        return mix && n_ff == 640 && n_embd == 2560 && !iq_old_kernels() && !native_grouped_v1();
-    }
+    if (up_type >= 0 && up_type != gu_type)
+        return dm_pair_built(gu_type, up_type, d_type) && n_ff == 640 && n_embd == 2560 &&
+               !iq_old_kernels() && !native_grouped_v1();
     // A3B's local path uses native_expert_grouped for both VRAM hits and staged blobs.
     // Do not add these to DM_PAIRS: persistent/peer kernels do not instantiate them.
     if (!peer && n_embd == 2048 && n_ff == 512 &&
@@ -328,13 +321,7 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 #undef DM_OK
         default: break;
     }
-    bool pair = false;
-    switch (gu_type * 100 + d_type) {
-#define DM_PAIR_OK(TG, TD) case TG * 100 + TD: pair = true; break;
-        DM_PAIRS(DM_PAIR_OK)
-#undef DM_PAIR_OK
-        default: break;
-    }
+    const bool pair = dm_pair_built(gu_type, gu_type, d_type);
     // the peer's persistent kernel is built for 640-wide experts (its SwiGLU rows and down items); CUDA0's own share
     // runs the grouped kernels, which take the widths native_expert_supported names
     const bool width = peer ? n_ff == 640 : native_expert_supported(gu_type, d_type, n_embd, n_ff);

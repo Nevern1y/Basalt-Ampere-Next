@@ -2608,6 +2608,8 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, CUDA0's tail
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   basalt_gpu_test(NAME dec_moe_parity_local COMMAND dec_moe_parity --local)
+  basalt_gpu_test(NAME dec_moe_peer_rings COMMAND dec_moe_parity --peer-rings)
+  set_tests_properties(dec_moe_peer_rings PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
   basalt_gpu_test(NAME native_expert_parity_local COMMAND native_expert_parity --synthetic iq4_xs/q4_K@2048:512 q5_K/q5_K@2048:512)
   endif()
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float

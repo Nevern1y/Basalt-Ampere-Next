@@ -17,8 +17,11 @@ union DmPeerShared {
 // the window (a record in diag_m, done_m past every ring) and the kernel exits.
 // Q2: Q2_0 gate/up rows two a warp as well (a build of its own, so the other formats' kernel stays as it was)
 // MIX: the GDN mixer split's item (a build of its own, so the window without the split keeps its kernel)
+// On both supported SMs four copies of the static shared state exceed the 100 KiB
+// per SM. Do not force register spills for a fourth block that can never be resident.
+constexpr int kPeerBlocksPerSm = (100 * 1024) / sizeof(DmPeerShared);
 template<bool Q2, bool MIX>
-__global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
+__global__ void __launch_bounds__(kDmThreads, kPeerBlocksPerSm) dm_peer_kernel(DmPeerArgs a) {
     __shared__ DmPeerShared su;
     DmShared& sm = su.d;
     __shared__ uint32_t s_seq;

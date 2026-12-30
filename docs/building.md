@@ -80,9 +80,11 @@ cuobjdump --list-elf "$b/stage/bin/basalt" | grep -E 'sm_(86|89)' | sort -u
 
 Repeat in fresh directories with `86` or `89` and matching cards, and CUDA 12.8 or 12.9 to exercise the earlier CUDA graph API.
 `basalt-validation` builds the CPU executables and the applicable GPU smoke programs. Use an unqualified build to prepare
-all other GPU tests. For CUDA 13 hosts where ptxas runs out of memory even at `-j1`, `-DBASALT_LOW_MEMORY_BUILD=ON`
-uses `--Ofast-compile=max` on large decode MoE translation units only. This changes optimization; do not mix those results
-with normal release performance. It does not increase the memory available for inference.
+all other GPU tests. With Ninja, `-DBASALT_LOW_MEMORY_BUILD=ON` builds the Qwen expert kernels one translation unit
+at a time, without changing CUDA optimization. For other generators or a whole-build limit, use `cmake --build "$b" --parallel 1`.
+Neither setting reduces the memory needed for one compiler process or for inference. Do not add `--Ofast-compile=max`:
+with CUDA 13.0 on SM86 this changed expert output bits and made the peer kernel much slower. Reconfigure and rebuild
+older low-memory builds, then run `ctest --test-dir "$b" -R '^dec_moe_peer_rings$' -V --no-tests=error` on one GPU.
 
 The plain CMake default is `86`. Single-architecture builds reject a main or peer card not compiled in. Check the generated
 nvcc commands for each target, not just the executable's list of images. For a smaller build use `-DBASALT_MODELS=qwen4exp`.

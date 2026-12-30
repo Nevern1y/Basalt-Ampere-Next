@@ -2,6 +2,7 @@
 //
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
+//     build/dec_moe_parity --peer-rings   (host doorbells on the first visible GPU, no GGUF or second card)
 //     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
 //                                                 experts, 256 experts top-8, windows of 1..16 rows; CUDA0's tail only,
 //                                                 the peer and VRAM kernels being built for 640-wide experts)
@@ -455,7 +456,7 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
             K::DmRing& R = h_rings[r];
             for (int i = 0; i < n; ++i) {
                 if (R.kind[i] != 2) continue;
-                for (int j = (i / KK + 1) * KK; j < n; ++j)
+                for (int j = (i / (int) KK + 1) * (int) KK; j < n; ++j)
                     if (R.ids[j] == R.ids[i] && R.kind[j] == 2 && rng() % 2 == 0) {
                         R.kind[i] = rng() % 2 ? -1 : 0;
                         break;
@@ -494,7 +495,7 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
             G.ptr.push_back((unsigned long long) (blob1 + (size_t) slot1(r, id[i]) * L.bytes));
             G.start.push_back((int) G.dst.size());
             for (int j = i; j < n; ++j)
-                if (h_rings[r].kind[j] == 2 && id[j] == id[i]) { G.dst.push_back(j); G.tok.push_back(j / KK); rows.push_back(j); }
+                if (h_rings[r].kind[j] == 2 && id[j] == id[i]) { G.dst.push_back(j); G.tok.push_back(j / (int) KK); rows.push_back(j); }
         }
         if (rows.empty()) return 0;
         G.start.push_back((int) G.dst.size());
@@ -517,10 +518,10 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
         const size_t nd = ndiff_rows(a, b, rows), nr = ndiff_rows(a, a2, rows);
         if (nd || nr) {
             std::vector<int> bad;
-            for (int r : rows)
-                if (std::memcmp(&a[(size_t) r * H], &b[(size_t) r * H], H * 4) != 0) bad.push_back(r);
+            for (int row : rows)
+                if (std::memcmp(&a[(size_t) row * H], &b[(size_t) row * H], H * 4) != 0) bad.push_back(row);
             std::string br;
-            for (int r : bad) br += " " + std::to_string(r);
+            for (int row : bad) br += " " + std::to_string(row);
             std::printf("  window %d T=%d: last ring's peer rows differ (%zu of %zu; rows%s)%s\n", w, T, nd,
                         rows.size() * H, br.c_str(), nr ? "; the reference differs between two calls" : "");
             ++g_fail;
@@ -559,14 +560,155 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
                 windows, aborted, checked, warm_pct);
 }
 
+// Exercise the actual cooperative kernel even on a one-card machine. Alternate the two
+// Flash-Next down formats in one window, varying group count without changing token count.
+// Keep timing out of the correctness criteria: this is not a two-GPU transport measurement.
+int peer_rings() {
+    ck(cudaSetDevice(0), "peer device");
+    const int blocks = K::dec_moe_peer_blocks();
+    if (!blocks) {
+        std::puts("skip: cooperative peer launch unavailable");
+        return 77;
+    }
+    constexpr int experts = 8, kinds = 2, buckets = 4, rounds = 10, steps = kinds * buckets * rounds;
+    const int down_types[kinds] = {GGML_TYPE_Q5_1, GGML_TYPE_Q8_0};
+    // Both individual formats exist, but Q4_K / Q5_0 is not a persistent pair.
+    if (K::dec_moe_formats_ok(GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, H, FF) ||
+        K::dec_moe_formats_ok(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, H, FF, GGML_TYPE_Q5_K)) return 1;
+    const size_t stride = (size_t) H / 32 * 36;
+    std::mt19937 rng(42);
+    std::vector<float> x(H);
+    for (auto& v : x) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    float* dx = dmal<float>(H);
+    uint8_t* dq = dmal<uint8_t>(stride);
+    ck(cudaMemcpy(dx, x.data(), H * sizeof(float), cudaMemcpyHostToDevice), "peer input");
+    K::quantize_q8_1_rows(dx, 1, H, dq, nullptr);
+    auto* inputs = hmap<uint8_t>(steps * stride);
+    ck(cudaMemcpy(inputs, dq, stride, cudaMemcpyDeviceToHost), "peer activation");
+    for (int i = 1; i < steps; ++i) std::memcpy(inputs + i * stride, inputs, stride);
+    std::vector<K::NativeExpertLayout> layouts;
+    std::vector<unsigned long long> addresses;
+    std::vector<std::vector<float>> expected;
+    auto* scratch = dmal<uint8_t>(K::native_expert_scratch_bytes(experts, FF));
+    auto* ref = dmal<float>(experts * H);
+    for (int type : down_types) {
+        const auto L = K::native_expert_layout(GGML_TYPE_Q4_K, type, H, FF);
+        if (!K::dec_moe_formats_ok(L.gu_type, type, H, FF)) return 1;
+        layouts.push_back(L);
+        auto bytes = kq_blobs(L, experts, rng);
+        auto* weights = dmal<uint8_t>(bytes.size());
+        ck(cudaMemcpy(weights, bytes.data(), bytes.size(), cudaMemcpyHostToDevice), "peer experts");
+        Groups g;
+        for (int i = 0; i < experts; ++i) {
+            g.ptr.push_back((unsigned long long) (weights + i * L.bytes));
+            g.start.push_back(i);
+            g.dst.push_back(i);
+            g.tok.push_back(0);
+        }
+        addresses.insert(addresses.end(), g.ptr.begin(), g.ptr.end());
+        g.start.push_back(experts);
+        g.upload();
+        K::native_expert_grouped(L, g.d_ptr, g.d_start, g.d_n, g.d_dst, g.d_tok, experts, experts, dq, scratch, ref, nullptr);
+        expected.push_back(down(ref, experts * H));
+        for (float v : expected.back()) if (!std::isfinite(v)) return 1;
+    }
+    auto* table = dmal<unsigned long long>(addresses.size());
+    auto* layout = dmal<K::NativeExpertLayout>(kinds);
+    ck(cudaMemcpy(table, addresses.data(), addresses.size() * sizeof(*table), cudaMemcpyHostToDevice), "peer table");
+    ck(cudaMemcpy(layout, layouts.data(), kinds * sizeof(*layout), cudaMemcpyHostToDevice), "peer formats");
+    auto* rings = hmap<K::DmRing>(steps);
+    for (int i = 0; i < steps; ++i) {
+        auto& r = rings[i];
+        r.layer = i % kinds;
+        r.n_tok = 1;
+        r.n_peer = 1 << ((i / kinds) % buckets);
+        for (int e = 0; e < r.n_peer; ++e) {
+            const int pos = (3 * e + i) % (int) KK;
+            r.ids[pos] = (e + i / kinds) % experts;
+            r.kind[pos] = 2;
+        }
+    }
+    auto* words = hmap<uint32_t>(64);
+    auto* out = hmap<float>(KK * H);
+    K::DmPeerArgs a;
+    a.rings_m = rings; a.xq_m = inputs; a.xq_stride = stride;
+    a.seq_m = words; a.done_m = words + 16; a.diag_m = words + 32;
+    a.rows_m = out; a.ptr = table; a.lay = layout; a.n_expert = experts;
+    a.k = (int) KK; a.n_embd = (int) H; a.n_ff = (int) FF; a.steps = steps;
+    a.scratch = dmal<uint8_t>(K::dec_moe_peer_scratch_bytes(a.n_embd, a.n_ff));
+    a.arrive = dmal<unsigned int>(16);
+    volatile uint32_t* signal = words;
+    using Clock = std::chrono::steady_clock;
+    std::vector<double> times[kinds][buckets];
+    std::vector<float> oracle(KK * H, -1.f);
+    int mismatches = 0;
+    cudaStream_t stream;
+    ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "peer stream");
+    if (!K::dec_moe_peer_launch(a, blocks, stream)) return 1;
+    const auto launch = cudaStreamQuery(stream);  // submit the queued work on WDDM
+    if (launch != cudaErrorNotReady) ck(launch, "peer submission");
+    for (int i = 0; i < steps; ++i) {
+        const auto& r = rings[i];
+        std::fill_n(out, KK * H, -1.f);
+        std::fill(oracle.begin(), oracle.end(), -1.f);
+        for (int p = 0; p < KK; ++p) if (r.kind[p] == 2)
+            std::copy_n(expected[r.layer].data() + r.ids[p] * H, H, oracle.data() + p * H);
+        std::atomic_thread_fence(std::memory_order_release);
+        const auto begin = Clock::now();
+        signal[0] = (uint32_t) (i + 1) | (1u << 16) | (1u << 28);
+        while (signal[16] < (uint32_t) i + 1 && Clock::now() - begin < std::chrono::milliseconds(500)) {}
+        const auto end = Clock::now();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (signal[16] != (uint32_t) i + 1) {
+            signal[0] = UINT32_MAX;
+            ck(cudaStreamSynchronize(stream), "peer release");
+            std::printf("peer ring %d: done=%u, down=%d entries=%d: %s\n", i + 1, signal[16], down_types[r.layer],
+                        r.n_peer, K::dec_moe_peer_diag(a.diag_m).c_str());
+            return 1;
+        }
+        if (std::memcmp(out, oracle.data(), oracle.size() * sizeof(float))) {
+            size_t bad = 0, unassigned = 0, first = oracle.size();
+            double peak = 0;
+            for (size_t j = 0; j < oracle.size(); ++j) {
+                if (!std::memcmp(out + j, &oracle[j], sizeof(float))) continue;
+                ++bad;
+                if (r.kind[j / H] != 2) ++unassigned;
+                first = std::min(first, j);
+                peak = std::max(peak, std::abs((double) out[j] - oracle[j]));
+            }
+            ++mismatches;
+            std::printf("peer ring %d: down=%d experts=%d different=%zu unassigned=%zu first[%zu]=%.9g expected=%.9g max_abs=%.9g\n",
+                        i + 1, down_types[r.layer], r.n_peer, bad, unassigned, first, out[first], oracle[first], peak);
+        }
+        if (i >= kinds * buckets)
+            times[r.layer][(i / kinds) % buckets].push_back(std::chrono::duration<double, std::micro>(end - begin).count());
+    }
+    ck(cudaStreamSynchronize(stream), "peer complete");
+    ck(cudaStreamDestroy(stream), "peer stream");
+    if (a.diag_m[0]) return 1;
+    for (int f = 0; f < kinds; ++f) for (int b = 0; b < buckets; ++b) {
+        auto& t = times[f][b];
+        std::sort(t.begin(), t.end());
+        std::printf("peer host ring: down=%d experts=%d blocks=%d median_us=%.2f max_us=%.2f\n",
+                    down_types[f], 1 << b, blocks, t[t.size() / 2], t.back());
+    }
+    if (mismatches) {
+        std::printf("peer rings: %d/%d differ\n", mismatches, steps);
+        return 1;
+    }
+    std::printf("peer rings: %d bitwise equal including unassigned rows\n", steps);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::strcmp(argv[1], "--peer-rings") == 0) return peer_rings();
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
                      "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --a3b [--bench]\n"
-                     "       dec_moe_parity --kq [--bench]\n       dec_moe_parity --local [--bench]\n");
+                     "       dec_moe_parity --kq [--bench]\n       dec_moe_parity --local [--bench]\n       dec_moe_parity --peer-rings\n");
         return 2;
     }
     bool bench = false;
@@ -986,9 +1128,9 @@ int main(int argc, char** argv) {
                 const auto c4 = down(d_bo4, (size_t) T * H);
                 size_t out_diff = 0, tag_diff = 0;
                 for (size_t i = 0; i < a.size(); ++i) out_diff += std::memcmp(&a[i], &c4[i], 4) != 0;
-                unsigned seen = 0;
-                ck(cudaMemcpy(&seen, d_seen, 4, cudaMemcpyDeviceToHost), "seen");
-                const size_t seen_diff = seen != 6u;
+                unsigned seen_ring = 0;
+                ck(cudaMemcpy(&seen_ring, d_seen, 4, cudaMemcpyDeviceToHost), "seen");
+                const size_t seen_diff = seen_ring != 6u;
                 for (int i = 0; i < n; ++i) {
                     if (kind[i] != 2) continue;
                     float* r = h_peer + (size_t) i * H;
@@ -1002,7 +1144,7 @@ int main(int argc, char** argv) {
                 const size_t nd4 = out_diff + seen_diff + tag_diff;
                 if (nd4)
                     std::printf("    detail: out=%zu seen=%u (want 6) tags_not_restored=%zu\n",
-                                out_diff, seen, tag_diff);
+                                out_diff, seen_ring, tag_diff);
                 std::snprintf(what, sizeof what, "combine, own wait%s T=%d", late ? " (landing late)" : "", T);
                 report(what, l, nd4, a.size());
                 if (bench && !late) {   // one launch at a time: each puts back the tag words the next would wait on
@@ -1611,15 +1753,15 @@ int main(int argc, char** argv) {
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                 int major = 0;
                 ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), "compute capability");
-                for (int kind : {1, 2, 3}) {
+                for (int variant : {1, 2, 3}) {
                     // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes: wider rows have no such kernel;
                     // its bulk copies need compute capability 9.0
-                    if (kind == 1 && (L.gu_row * 8 > 11776 || L.d_row * 32 > 11776 || major < 9)) continue;
+                    if (variant == 1 && (L.gu_row * 8 > 11776 || L.d_row * 32 > 11776 || major < 9)) continue;
                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
-                    K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
+                    K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, variant, n);
                     ck(cudaStreamSynchronize(s0), "vram kind");
                     const auto t3 = down(d_p3, (size_t) n * H);
-                    std::snprintf(what, sizeof what, "VRAM kind %d T=%d (%d groups)", kind, T, P.counts[0]);
+                    std::snprintf(what, sizeof what, "VRAM kind %d T=%d (%d groups)", variant, T, P.counts[0]);
                     report(what, l, ndiff_rows(a3, t3, rows), rows.size() * H);
                 }
                 cudaFree(d_p3);
@@ -1742,7 +1884,7 @@ int main(int argc, char** argv) {
                     G.ptr.push_back((unsigned long long) (dv[1].blob + (size_t) res1[ids[i]] * L.bytes));
                     G.start.push_back(e);
                     for (int j = i; j < n; ++j)
-                        if (ids[j] == ids[i]) { G.dst.push_back(j); G.tok.push_back(j / KK + 4); rows.push_back(j); ++e; }
+                        if (ids[j] == ids[i]) { G.dst.push_back(j); G.tok.push_back(j / (int) KK + 4); rows.push_back(j); ++e; }
                 }
                 G.start.push_back(e);
                 G.upload();
