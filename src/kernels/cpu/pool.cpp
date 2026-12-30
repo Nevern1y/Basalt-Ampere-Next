@@ -14,9 +14,6 @@
 #include <chrono>
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
-#if defined(_WIN32)
-#include "basalt/platform/win.hpp"
-#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -157,10 +154,7 @@ void ExpertPool::publish() {
 }
 
 void ExpertPool::worker(int id) {
-#if defined(_WIN32)
-    // Keep worker threads slightly below normal so DWM, input, and UI threads preempt them without stutter.
-    (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#endif
+    platform::set_compute_worker_priority();
     uint32_t seen = 0;
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction: a
     // `set_active_workers` before the first batch waits for `parked_ == n_` and would otherwise never return.

@@ -744,7 +744,7 @@ class ProcessEngine:
             "unsupported", "invalid or incomplete",
             "mib short", "gib short", "spill plan:", "cannot allocate",
         )
-        return any(m in text for m in markers)
+        return any(m in text for m in markers) or ("--resident-budget-gib" in text and "too high:" in text)
 
     def restart(self, tries: int = 3):
         """Start the engine again after it died; a start that exits before READY is retried."""

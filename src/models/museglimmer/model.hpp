@@ -35,6 +35,12 @@ constexpr int64_t kDefaultContext = 8192;
 constexpr int kChunk = 2048;
 inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : kChunk; }
 
+// Only formats requiring a full conversion pass reserve expanded prompt planes. The INT8
+// tile path can still use dead activation buffers opportunistically for a short tail.
+inline int64_t prompt_stage_cells(const Geometry& g, KvType kv, int64_t context) {
+    return kv == KvType::F16 || (g.atx_only && scaled_i8(kv)) ? 0 : context;
+}
+
 /// Tree width is independent of the neural block's depth. Attention still works in kRows groups.
 constexpr int kTreeNodes = (int) std::extent_v<decltype(kernels::DraftTree::tokens)>;
 static_assert(kTreeNodes <= kBatchRows);
@@ -56,8 +62,10 @@ struct Mat {
     const float* scale = nullptr;
     uint32_t stream_id = core::kNoStreamId;
     int64_t rows = 0, K = 0;
+    uint64_t bytes = 0;
     int type = 45;
     float gguf_scale = 1.0f;  // GGUF NVFP4 per-matrix multiplier, in addition to block scales
+    atx::Activations activations = atx::Activations::Fp16;
     bool rotary_rows = false;  // ATX Q and K retain the source's interleaved row order
     bool native() const { return type != 45; }
     bool present() const noexcept { return w != nullptr || stream_id != core::kNoStreamId; }
@@ -84,6 +92,12 @@ struct LayerWeights {
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     const float *q_norm = nullptr, *k_norm = nullptr;  // learned head gains in rotate-half order
     Mat q, attn_gate, k, v;               ///< separate projections in a native pack
+    // These four products share one H256 rotation in both prefill and decode. Global keys
+    // and values survive for the whole sequence and may be rounded again by the KV codec.
+    void attention_activations(bool int8) {
+        q.activations = attn_gate.activations = k.activations = v.activations =
+            int8 && sh.window ? atx::Activations::Int8 : atx::Activations::Fp16;
+    }
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
@@ -142,7 +156,7 @@ public:
     uint64_t host_selector_bytes() const { return host_selector_bytes_; }
     int verify_rows() const { return verify_rows_; }
     bool beside() const { return sessions() > 1 && !streamer_.active() && !cut_.split(); }
-    uint64_t graph_bytes() const { return streamer_.active() ? 0 : kSessionGraphs; }
+    uint64_t graph_bytes() const { return streamer_.active() && !geo().atx_only ? 0 : kSessionGraphs; }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
@@ -178,12 +192,23 @@ private:
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
+    const void* selector_table(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, bool& is_q4, std::string& err);
+    bool load_conv(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, const uint16_t*& bf16, const uint8_t*& s4, std::string& err);
+    int fd_of(const TensorRef& t) const {
+        return t.part >= 1 && t.part <= part_fds_.size() ? part_fds_[(size_t) t.part - 1] : fd_;
+    }
+    int file_of(const TensorRef& t, int fallback) const {
+        return t.part >= 1 && t.part <= part_files_.size() ? part_files_[(size_t) t.part - 1] : fallback;
+    }
     /// Schedule one unchanged table into its planned home. Return the CUDA address in either case.
     void* load_table(const TensorRef& t, core::LoadPlan& reads, int file, void*& host, std::string& err);
     void* device_buf(uint64_t bytes);
+    void* fixed_buf(uint64_t bytes);
     // Single-card streamed projections and resident drafter matrices have the same lifetime.
     // Plan conservatively as individual allocations, lend only the measured surplus to KV.
     std::unique_ptr<core::DeviceArena> packed_weights_;
+    std::unique_ptr<core::DeviceArena> fixed_arena_;
+    std::set<std::string> packed_names_;
     void reserve_packed_weights();
     bool packable(const TensorRef& t) const;
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
@@ -226,6 +251,8 @@ private:
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;
+    std::vector<int> part_fds_;
+    std::vector<int> part_files_;
     int64_t ctx_ = kDefaultContext;
     std::weak_ptr<void> shared_;
     CardCut cut_;
@@ -267,9 +294,9 @@ Placement plan_placement(const Pack& pack, const model::LoadRequest& req, int64_
                          const std::vector<core::DenseTensorDesc>& descs, core::DenseOffloadBudget budget);
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter);
-/// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
+/// A window layer's ring: the window and a prompt chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
-inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + prompt_chunk(g) + 95) / 96 * 96; }
 /// A session's per-position caches as it lays them side by side (core::PooledKv::add_cells), each one's bytes a position:
 /// the global layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap` positions,
 /// ring_cells). Layers [l0, l1) (l1 -1: to the last), the cells a card of a split holds.
@@ -293,6 +320,6 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4
 /// products (an 8-bit pack's, `mx8`, take none) and the drafter's.
-void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8 = false);
+void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8, bool drafter, int rows);
 
 }  // namespace basalt::models::museglimmer

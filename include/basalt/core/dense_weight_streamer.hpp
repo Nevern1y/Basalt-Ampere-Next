@@ -31,6 +31,7 @@ struct DenseTensorDesc {
     int priority = 0;           ///< Lower spills first (e.g. 0=embedding, 1=mixer/attn, 2=secondary, 3=MLP).
     bool allow_mapped = false;  ///< Sparse row-indexed table suited to zero-copy mapped host memory.
     bool must_resident = false; ///< Must remain in VRAM (norms, head, drafter, small scalars).
+    bool packed = false;        ///< Resident payload shares a single 256-aligned DeviceArena; ignore individual charge.
 };
 
 /// Resource bounds passed to `plan_dense_offload`.
@@ -58,6 +59,7 @@ struct DenseOffloadPlan {
     uint64_t host_shortfall = 0;
     // Only participating adapters borrow separately revocable regions. Zero keeps a single allocation.
     uint64_t loan_region_bytes = 0;
+    uint64_t arena_bytes = 0;    ///< Capacity before allocator rounding, included once in vram_weights_bytes.
 };
 
 /// Pure CPU helper combining RAM, OS pin/non-local, and optional user limits without underflow.
@@ -104,6 +106,7 @@ public:
     void release();
 
     bool active() const noexcept { return n_slots_ > 0 && !entries_.empty(); }
+    bool all_cached() const noexcept { return active() && pending_.empty(); }
     int device() const noexcept { return device_; }
     int ring_slots() const noexcept { return n_slots_; }
     uint64_t slot_bytes() const noexcept { return slot_bytes_; }
@@ -112,6 +115,13 @@ public:
     size_t streamed_count() const noexcept { return entries_.size(); }
     const Stats& stats() const noexcept { return stats_; }
     void reset_stats() noexcept { stats_ = Stats{}; }
+    /// A graph replay over stable cache addresses bypasses the host-side leases in body().
+    void record_cached_pass() noexcept {
+        ++stats_.passes;
+        stats_.acquires += entries_.size();
+        stats_.prefetch_hits += entries_.size();
+        stats_.bytes_from_cache += cached_bytes_;
+    }
     uint64_t generation() const noexcept { return generation_; }
     void profile_stage(DenseStage stage, cudaStream_t st) noexcept {
         if (profile_) mark(stage, st);
@@ -186,6 +196,8 @@ private:
     void mark(DenseStage stage, cudaStream_t st) noexcept;
     void resident_read(uint64_t bytes) noexcept;
     void schedule() noexcept;
+    void rank_promotions(const std::vector<DenseTensorDesc>& descs);
+    cudaError_t await_promotions(cudaStream_t stream);
     uint64_t select(uint64_t bytes, bool charged);
     cudaError_t promote(uint8_t* dst, size_t region, cudaStream_t st);
     cudaError_t trim(uint64_t budget);
@@ -200,10 +212,14 @@ private:
     uint64_t ring_vram_bytes_ = 0;
     uint64_t host_bytes_ = 0;
     cudaStream_t dma_stream_ = nullptr;
+    cudaError_t dma_error_ = cudaSuccess;   // a failed release cannot throw; never recycle its slot
     Slot slots_[kMaxSlots];
     std::vector<Entry> entries_;
     std::unordered_map<uint32_t, size_t> id_to_idx_;
-    std::vector<size_t> pending_, selected_;
+    std::vector<size_t> pending_, selected_, promotion_order_;
+    cudaEvent_t promoted_ = nullptr;   // publications on different streams are chained through this event
+    cudaStream_t publisher_ = nullptr;
+    bool publishing_ = false;
     std::vector<Region> loans_;
     uint64_t loan_charge_ = 0, loan_payload_ = 0, region_bytes_ = 0;
     uint64_t generation_ = 0;

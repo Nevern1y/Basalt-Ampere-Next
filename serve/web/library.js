@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 const picker = $("picker"), remote = $("remote");
 let current, checked, download, controller, lastTransfer, previousItems;
+let pendingModelAction = false, offline = false, refreshId = 0;
 const fields = form => Object.fromEntries(new FormData(form));
 const showError = message => { $("error").textContent = message; $("error").hidden = !message; };
 const mib = n => n == null ? "unknown" : `${n.toLocaleString()} MiB`;
@@ -10,6 +11,7 @@ function config() {
   const values = fields(picker);
   values.max_context = Number(values.max_context);
   for (const key of ["max_running", "spec"]) values[key] = values[key] === "" ? null : Number(values[key]);
+  for (const key of ["kv", "atx_activations"]) if (!values[key]) values[key] = null;
   return values;
 }
 
@@ -34,19 +36,39 @@ const library = (action, body) => api(`/api/library/${action}`, body).then(r => 
 function act(id, fn) {
   const el = $(id);
   el.addEventListener(el.tagName === "FORM" ? "submit" : "click", async e => {
-    e.preventDefault(); showError("");
+    e.preventDefault();
+    const modelAction = ["picker", "switch", "load", "unload", "generate"].includes(id);
+    if (modelAction && (pendingModelAction || offline)) return;
+    showError("");
     const button = e.submitter || el;
-    button.disabled = true;
+    if (modelAction) {
+      pendingModelAction = true;
+      modelButtons();
+    } else button.disabled = true;
     try { await fn(); } catch (err) { if (err.name !== "AbortError") showError(err.message); }
-    finally { button.disabled = false; refresh(); }
+    finally {
+      await refresh();
+      if (modelAction) {
+        pendingModelAction = false;
+        modelButtons();
+      } else if (button !== $("download")) button.disabled = false;
+    }
   });
 }
 function execution(info) {
   const parts = [`${info.context.toLocaleString()} tokens`, `slots ${info.slots}`];
+  if (info.atx_activations) parts.push(`ATX activations ${info.atx_activations}`);
   if (info.kv) parts.push(`KV ${info.kv}`);
+  if (info.swa_kv) parts.push(`SWA KV ${info.swa_kv}`);
+  if (info.attention) parts.push(`attention ${info.attention}`);
   if (info.spec != null) parts.push(info.spec > 1 ? `${info.drafter || "verify"} ×${info.spec}` : "draft off");
   if (info.vision != null) parts.push(`vision ${info.vision ? "on" : "off"}`);
   if (info.expert_slots != null) parts.push(`${info.expert_slots} GPU expert slots`);
+  if (info.atx_activations && Number.isFinite(info.gpu_weight_bytes)) {
+    const host = info.host_weight_bytes + info.host_embedding_bytes + info.host_selector_bytes;
+    parts.push(`GPU weights ${mib(Math.ceil(info.gpu_weight_bytes / 1048576))}`);
+    if (Number.isFinite(host)) parts.push(`Host weights ${mib(Math.ceil(host / 1048576))}`);
+  }
   return parts.join(" · ");
 }
 function details(plan, title) {
@@ -55,8 +77,11 @@ function details(plan, title) {
   $("noselection").hidden = true;
   const rows = [["Architecture", `${plan.architecture} · ${plan.format}`], ["Backend", `${plan.backend} ${plan.version}`],
     ["Artifact", `${plan.shards} part(s) · ${mib(Math.ceil(plan.size_bytes / 1048576))}`],
+    ...(plan.external_section_bytes ? [["Referenced sections", mib(Math.ceil(plan.external_section_bytes / 1048576))]] : []),
     ...(plan.cache_bytes ? [["Additional disk", mib(Math.ceil(plan.cache_bytes / 1048576))]] : []),
-    ["Requested", `${plan.requested.context ?? "auto"} tokens · slots ${plan.requested.slots ?? "auto"} · draft ${plan.requested.spec ?? "auto"} · vision ${plan.requested.vision}`],
+    ["Requested", `${plan.requested.context ?? "auto"} tokens · slots ${plan.requested.slots ?? "auto"} · draft ${plan.requested.spec ?? "auto"} · vision ${plan.requested.vision}`
+      + (plan.requested.kv ? ` · KV ${plan.requested.kv}` : "")
+      + (plan.requested.atx_activations ? ` · ATX activations ${plan.requested.atx_activations}` : "")],
     ["Planned", execution(plan)], ["Host budget", mib(plan.host_mib)],
     ...(plan.context_limit ? [["Model limit", `${plan.context_limit.toLocaleString()} tokens`]] : []),
     ...(plan.gpu_layers != null ? [["GPU layers", `${plan.gpu_layers} / ${plan.geometry.block_count + 1}`]] : []),
@@ -73,6 +98,14 @@ function details(plan, title) {
     warnings.push("KV streaming uses host memory and transfers attention data over PCIe.");
   $("warnings").textContent = warnings.join("\n");
   $("json").textContent = JSON.stringify(plan, null, 2);
+}
+function modelButtons() {
+  const busy = offline || pendingModelAction || !current || current.changing || !!current.active;
+  $("plan").disabled = busy || !current.items.length;
+  $("load").disabled = busy || !current.plan || current.state === "ready";
+  $("unload").disabled = busy || !current.plan || current.state === "registered";
+  $("switch").disabled = busy || !checked;
+  $("send").disabled = busy || !current.plan;
 }
 function update(s) {
   if (!current) {
@@ -91,7 +124,6 @@ function update(s) {
     previousItems = list;
   }
   $("empty").hidden = !!s.items.length;
-  $("plan").disabled = !s.items.length;
   if (s.state === "error" && s.error) showError(s.error);
   $("state").textContent = s.state + (s.generated ? " · generated" : "");
   $("state").dataset.s = s.state;
@@ -101,9 +133,7 @@ function update(s) {
   $("try").hidden = !p;
   $("loadedFacts").hidden = !s.actual_at_load;
   $("loadedFacts").textContent = s.actual_at_load ? `At load: ${execution(s.actual_at_load)}` : "";
-  $("load").disabled = !p || s.changing || s.active || s.state === "ready";
-  $("unload").disabled = !p || s.changing || s.active || s.state === "registered";
-  $("switch").disabled = !checked || s.changing || !!s.active;
+  modelButtons();
   $("endpoint").textContent = p ? `${location.origin}/v1/${p.features.includes("chat") ? "chat/" : ""}completions` : "";
   const t = s.transfer;
   $("cancel").hidden = t.status !== "downloading";
@@ -115,7 +145,20 @@ function update(s) {
   lastTransfer = t.status;
 }
 async function refresh() {
-  try { update(await library("status")); } catch (err) { $("state").textContent = "Offline"; showError(err.message); }
+  const id = ++refreshId;
+  try {
+    const status = await library("status");
+    if (id !== refreshId) return;
+    if (offline) showError("");
+    offline = false;
+    update(status);
+  } catch (err) {
+    if (id !== refreshId) return;
+    offline = true;
+    $("state").textContent = "Offline";
+    showError(err.message);
+    modelButtons();
+  }
 }
 picker.oninput = () => { checked = null; $("switch").disabled = true; };
 act("picker", async () => {
@@ -125,7 +168,7 @@ act("picker", async () => {
 });
 act("switch", async () => {
   const plan = await library("select", {...config(), artifact_id: checked.artifact_id});
-  checked = null; $("answer").textContent = $("usage").textContent = ""; details(plan, "Registered model");
+  checked = null; clearAnswer(); details(plan, "Registered model");
 });
 for (const action of ["load", "unload"]) act(action, () => api(`/v1/${action}`, {model: current.plan.alias}));
 remote.oninput = () => { download = null; $("download").disabled = true; $("files").textContent = ""; };
@@ -147,10 +190,15 @@ act("download", async () => {
   lastTransfer = "downloading";
 });
 act("cancel", () => library("cancel", {}));
+function clearAnswer() {
+  $("answer").textContent = $("reasoning").textContent = $("usage").textContent = "";
+  $("thinking").hidden = true;
+  $("thinking").open = false;
+}
 $("stop").onclick = () => controller?.abort();
 act("generate", async () => {
   controller = new AbortController(); $("stop").hidden = false;
-  $("answer").textContent = $("usage").textContent = "";
+  clearAnswer();
   const p = current.plan, prompt = fields($("generate")).prompt, chat = p.features.includes("chat");
   const body = {model:p.alias, temperature:0, max_tokens:96, stream:true, stream_options:{include_usage:true},
     ...(chat ? {messages:[{role:"user", content:prompt}]} : {prompt})};
@@ -168,10 +216,19 @@ act("generate", async () => {
         if (data === "[DONE]") return;
         const chunk = JSON.parse(data), choice = chunk.choices?.[0];
         if (chunk.error) throw Error(chunk.error.message);
-        $("answer").textContent += choice?.delta?.content ?? choice?.delta?.reasoning_content ?? choice?.text ?? "";
+        if (choice?.delta?.reasoning_content) {
+          $("thinking").hidden = false;
+          $("reasoning").textContent += choice.delta.reasoning_content;
+        }
+        $("answer").textContent += choice?.delta?.content ?? choice?.text ?? "";
         if (chunk.usage) $("usage").textContent = `${chunk.usage.prompt_tokens} input · ${chunk.usage.completion_tokens} output tokens`;
       }
     }
-  } finally { controller = null; $("stop").hidden = true; }
+  } finally {
+    if (controller.signal.aborted) $("usage").textContent = "Cancelled";
+    controller = null;
+    $("stop").hidden = true;
+  }
 });
+modelButtons();
 refresh(); setInterval(refresh, 2000);

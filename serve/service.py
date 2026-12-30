@@ -87,6 +87,7 @@ DEBUG = False            # --debug: one line per request plus the raw model text
 class Service(ServiceThink):
     loading = booting = False                      # a load or wake runs; the start-up load runs
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
+    launch_plan: dict | None = None
     on_loaded = None                                    # called after each weights load or wake this service ran
     external_sleep = False                              # only an explicit wake may take the GPU back
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
@@ -235,7 +236,6 @@ class Service(ServiceThink):
         self.started_at = time.time()
         self.requested_slots: int | None = getattr(engine, "requested_slots", None)
         self.requested: dict | None = None
-        self.launch_plan: dict | None = None
         self.status_lock = threading.Lock()
         self.monitor = Monitor(self)
         self.accounting = self
@@ -528,6 +528,13 @@ class Service(ServiceThink):
         try:
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
             self.engine.restart(tries=tries) if tries else self.engine.restart()
+            # A successful READY is not enough if a worker ignored a precision setting on (re)load.
+            if self.launch_plan and self.dialect.name == "museglimmer":
+                for key in ("kv", "atx_activations"):
+                    expected = self.launch_plan.get(key)
+                    if expected and self.engine.info.get(key) != expected:
+                        self.engine.close()
+                        raise EngineStartError(f"Native engine did not confirm --{key.replace('_', '-')} {expected}")
         except EngineStartError as e:                   # a line, not a traceback
             print(f"[server] error: {e}", flush=True)
             if e.log:
@@ -1287,7 +1294,10 @@ class Service(ServiceThink):
             # A one-row verifier means plain decode, not a one-token drafter.
             width = info.get("spec")
             actual = {k: info.get(k) for k in ("kv", "kv_resident", "drafter", "expert_slots", "ram_experts_mib", "pool_workers")}
-            if actual.get("drafter") in ("off", ""):
+            actual.update((k, info[k]) for k in ("atx_activations", "swa_kv", "kv_group", "attention", "lossy", "verify_rows",
+                                                "gpu_weight_bytes", "host_weight_bytes", "host_embedding_bytes",
+                                                "host_selector_bytes") if k in info)
+            if width in (0, 1) or actual.get("drafter") in ("off", ""):
                 actual["drafter"] = None
             actual.update(context=ctx, slots=serving, vision=images, gpu_pci=info.get("gpus"),
                           spec=0 if width == 1 else width, draft_window=info.get("mtp_max"))

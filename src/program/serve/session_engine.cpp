@@ -105,6 +105,14 @@ public:
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
             if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
+            // A different activation precision changes the cached residuals even when the KV cell width agrees.
+            if (!o.atx_activations.empty()) {
+                text += " atx-v1 " + o.atx_activations + " kv " + o.kv + " attention full";
+                if (o.atx_activations == "int8") {
+                    text += " global-qgkv-fp16";
+                    if (o.kv == "int8") text += " kv-g32";
+                }
+            }
             const uint64_t identity = basalt::core::conversation_store_hash_file(
                 o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
             std::string de;
@@ -184,8 +192,8 @@ public:
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                     (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
                                               : std::string();
-        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0 queue_match=1%s engine=" BASALT_VERSION "\n",
-                    (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
+        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=%d queue_match=1%s engine=" BASALT_VERSION "\n",
+                    (long long) n_vocab, (long long) o.max_context, o.spec, lookup_on() ? o.suffix_draft : 0, slots.c_str());
     }
     bool prompt_window_ready() {
         if (halted() || !batch_on()) return false;

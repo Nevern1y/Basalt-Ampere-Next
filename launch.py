@@ -84,6 +84,10 @@ def arguments(argv=None):
                         default=os.environ.get('BASALT_RESIDENT_BUDGET_GIB'),
                         help='cap RAM expert tier at N GiB (hottest first, native Basalt only)')
     parser.add_argument('--max-context', type=int, default=os.environ.get('BASALT_MAX_CONTEXT', '0'), help='0: size for this pack and available memory')
+    parser.add_argument('--kv', choices=('fp16', 'int8', 'fp8', 'nvfp4'),
+                        help='Muse Glimmer KV format; nvfp4 retains fp16 on sliding-window layers')
+    parser.add_argument('--atx-activations', choices=('fp16', 'int8'),
+                        help='Muse Glimmer ATX activations (default: fp16; int8 may change the output)')
     parser.add_argument('--vision', choices=('auto', 'on', 'off'), default=os.environ.get('BASALT_VISION', 'auto'))
     parser.add_argument('--adapt-swaps', type=int, help='manual expert migration limit per base round, 0 disables swaps')
     parser.add_argument('--max-running', type=int, help='requested GPU sessions; the loader checks available memory')

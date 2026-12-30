@@ -145,9 +145,10 @@ struct CandidateDraw {
 /// predecessor's dots first, all positions at once, then a walk that only reads them - the same bits as the walk
 /// alone (null) that computes each position's dots after the pick before it.  More positions than a grid's height: the
 /// walk alone.
-void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+void candidate_path(const float* lp_rows, int stride, int top, const float* h, const void* pred, const void* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
-                    void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
+                    void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
+                    bool q4_tables = false);
 size_t candidate_path_pair_floats(int n, int top);
 
 /// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
@@ -161,9 +162,9 @@ struct DraftTree {
 };
 
 /// Build a best-first `n_nodes`-node UBTree (<= 32) from `max_depth` candidate rows (top <= 64) and depth scales.
-void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const void* pred, const void* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale = nullptr, const float* c_scale = nullptr);
+                    const float* u_scale = nullptr, const float* c_scale = nullptr, bool q4_tables = false);
 
 /// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
 /// in a single kernel launch.

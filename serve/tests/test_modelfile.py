@@ -79,6 +79,35 @@ class Derivation(Tmp):
         self.assertNotEqual(first, log(True, "0"))
         self.assertNotEqual(first, log(False, "1"))
 
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows extended-length paths')
+    def test_long_unicode_worker_home(self):
+        import shutil
+        root = self.dir / ('Базальт 入口-' * 9) / ('Приложение-' * 10)
+        spec = modelfile.ModelSpec(self.build(), engine_words=('--conversation-cache-disk-mib', '32'))
+        with mock.patch.object(modelfile, 'cache_root', return_value=root):
+            self.addCleanup(shutil.rmtree, Path('\\\\?\\' + str(root.parent)), ignore_errors=True)
+            cfg = modelfile.model_config(spec, str(self.engine_bin))
+            log = Path(cfg['log'])
+            self.assertGreater(len(str(log)), 260)
+            log.write_text('loaded')
+            self.assertEqual(log.read_text(), 'loaded')
+            self.assertEqual(Path(cfg['args'][-1]), log.parent / 'conversations')
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows extended-length paths')
+    def test_cleanup_deep_dependency_tree_from_short_output_path(self):
+        import tempfile
+        from serve.util.paths import filesystem_path
+        root = filesystem_path(self.dir, subtree=True)
+        with tempfile.TemporaryDirectory(dir=root, prefix='.stage-') as staging:
+            pkg = Path(staging) / ('入口-' * 38) / ('Базальт-' * 16) / 'deps' / 'numpy'
+            pkg.mkdir(parents=True)
+            sample = pkg / 'two_mods_with_no_public_entities.f90'
+            sample.write_bytes(b'test')
+            self.assertEqual(sample.read_bytes(), b'test')
+            self.assertGreater(len(str(sample)), 260)
+        self.assertFalse(Path(staging).exists())
+        self.assertFalse(any(p.name.startswith('.stage-') for p in self.dir.iterdir()))
+
     def test_parked_stq_prefix_cannot_cross_prefill_precision(self):
         mf = ModelFile(self.build())
         spec = modelfile.ModelSpec(mf.path)

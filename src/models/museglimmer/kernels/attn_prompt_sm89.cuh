@@ -1,14 +1,17 @@
-// attn_prompt below sm_90, included by attn_prompt.cu: without tensor copies or transaction barriers, every warp
-// loads a tile of keys and values into one swizzled stage, then the consumer warps run the sm_90 fragment math, so
-// results match it row for row. Cells past the chunks end read as zeros, like the tensor maps out-of-bounds fill.
+// Below SM90 the whole block loads swizzled K/V tiles. FP16 (also the staged compact formats) overlaps
+// the next tile's copy with the current tile's MMA. INT8 stages the next compressed tile
+// while computing from the current FP16 tile, with no context-sized allocation.
 
 template <int KF, int kKeys>
 struct CfgAda {
     static constexpr bool kDirect = KF == (int) KvType::F16;
-    static constexpr int kThreads = (kConsumers + 1) * 32;
+    static constexpr bool kInt8 = scaled_i8((KvType) KF);
+    static constexpr int kWarps = kConsumers + 1;  // no dedicated producer on Ampere
+    static constexpr int kThreads = kWarps * 32;
     static constexpr int kStage = 2 * kKeys * HD * 2;   // bytes: a tile's keys then its values (fp16, swizzled)
     static constexpr int kRowB = KF == (int) KvType::N4 ? HD / 2 : HD;
-    static constexpr size_t smem() { return (size_t) kStage; }
+    static constexpr int kRaw = kInt8 ? 2 * kKeys * (HD + 16) : 0;
+    static constexpr size_t smem() { return (kDirect ? 2 : 1) * (size_t) kStage + kRaw; }
 };
 
 template <int KF, int kKeys>
@@ -23,7 +26,7 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
     const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, t = lane & 3;
     // the block's positions [first, last], as the sm_90+ kernel splits them (shape())
     const int b = blockIdx.x, n_kv = sh.n_kv, big = b < a.big, j = big ? b / n_kv : (b - a.big) / n_kv;
-    const int h = b % n_kv, top = big ? rows : a.split, per = big ? 16 * kConsumers / G : a.small;
+    const int h = b % n_kv, top = big ? rows : a.split, per = big ? 16 * C::kWarps / G : a.small;
     const int last = top - 1 - j * per, first = max(0, top - (j + 1) * per);
     const int P = last - first + 1;
     const int active = (P * G + 15) / 16;
@@ -35,8 +38,27 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
         const int c = tile * kKeys - kbase;
         return c >= cap ? c - cap : c;
     };
+    const auto copy16 = [](void* dst, const void* src, bool ok) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                     "r"(su32(dst)), "l"(src), "r"(ok ? 16 : 0) : "memory");
+    };
+    uint8_t* raw = sm + C::kStage;
+    const auto prefetch_i8 = [&](int tile) {
+        constexpr int vecs = HD / 16;
+        const int start = cell0(tile);
+        for (int i = tid; i < 2 * kKeys * vecs; i += C::kThreads) {
+            const int row = i / vecs, c = i % vecs;
+            const bool value = row >= kKeys;
+            const auto* base = static_cast<const uint8_t*>(value ? cache.v : cache.k);
+            const int64_t cell = start + row % kKeys, stride = value ? cache.vcs : cache.cs;
+            const auto* from = base + (cell < cells ? cell * stride : 0);
+            copy16(raw + 16 * i, from + h * HD + c * 16, cell < cells);
+            if (!c) copy16(raw + 2 * kKeys * HD + row * 16, from + scale_at, cell < cells);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
     // tile `tile` into the stage: keys then values, every thread a share
-    const auto load = [&](int tile) {
+    const auto load = [&](int tile, int buf) {
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
         const int c0 = cell0(tile);
         for (int x = tid; x < n; x += C::kThreads) {
@@ -45,12 +67,18 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
             const int64_t cell = (int64_t) c0 + rr;
             const uint8_t* base = static_cast<const uint8_t*>(part ? cache.v : cache.k);
             const int64_t cs = part ? cache.vcs : cache.cs;
+            if constexpr (C::kDirect) {
+                // Zero-fill a partial tile. Never construct a pointer past the backed cells.
+                const bool ok = cell < cells;
+                const auto* src = base + (ok ? cell * cs : 0) + ((int64_t) h * HD + 8 * c) * 2;
+                auto* dst = tile_kv + (2 * buf + part) * kKeys * HD + sw<kKeys>(rr, 8 * c);
+                copy16(dst, src, ok);
+                continue;
+            }
             uint4 out = make_uint4(0u, 0u, 0u, 0u);
             if (cell < cells) {
                 const uint8_t* crow = base + cell * cs;
-                if constexpr (C::kDirect) {
-                    out = *reinterpret_cast<const uint4*>(crow + ((int64_t) h * HD + 8 * c) * 2);
-                } else if constexpr (KF == (int) KvType::N4) {
+                if constexpr (KF == (int) KvType::N4) {
                     const uint8_t* codes = crow + (int64_t) h * C::kRowB;
                     const uint8_t* scales = crow + scale_at;
                     out = kv4_decode8(*reinterpret_cast<const uint32_t*>(codes + 4 * c), scales[h * (HD / kKvGroup4) + c / 2]);
@@ -62,23 +90,6 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
                     const __half2 a3 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y >> 16), __NV_E4M3));
                     out = make_uint4(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1),
                                      *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
-                } else {   // int8: code times group scale, rounded to fp16 once like the sm_90 path
-                    const uint2 w2 = *reinterpret_cast<const uint2*>(crow + (int64_t) h * HD + 8 * c);
-                    const __half* scales = reinterpret_cast<const __half*>(crow + scale_at);
-                    const __half sc = scales[h * (HD / kKvGroup) + (8 * c) / kKvGroup];
-                    const __half2 sc2 = __half2(sc, sc), bias = __half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
-                    const unsigned u0 = w2.x ^ 0x80808080u, u1 = w2.y ^ 0x80808080u;
-                    unsigned q[4];
-                    q[0] = __byte_perm(u0, 0x64646464u, 0x5140);
-                    q[1] = __byte_perm(u0, 0x64646464u, 0x7362);
-                    q[2] = __byte_perm(u1, 0x64646464u, 0x5140);
-                    q[3] = __byte_perm(u1, 0x64646464u, 0x7362);
-#pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[k]), bias), sc2);
-                        q[k] = *reinterpret_cast<const unsigned*>(&v);
-                    }
-                    out = make_uint4(q[0], q[1], q[2], q[3]);
                 }
             }
             *reinterpret_cast<uint4*>(tile_kv + part * kKeys * HD + sw<kKeys>(rr, 8 * c)) = out;
@@ -112,13 +123,40 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
                 qf[ks][r] = h2(v.x, v.y);
             }
     }
+    if constexpr (C::kDirect) {
+        load(t0, 0);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    }
+    if constexpr (C::kInt8) prefetch_i8(t0);
     for (int tile = t0; tile <= t1; ++tile) {
-        __syncthreads();   // every warp is done reading the previous tile
-        load(tile);
-        __syncthreads();
+        const int buf = C::kDirect ? (tile - t0) & 1 : 0;
+        if constexpr (C::kDirect) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();   // all copies complete; no warp still reads the other stage
+            if (tile < t1) {
+                load(tile + 1, buf ^ 1);
+                asm volatile("cp.async.commit_group;" ::: "memory");
+            }
+        } else if constexpr (C::kInt8) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();  // raw is ready and every consumer is done with the previous expanded tile
+            for (int i = tid; i < 2 * kKeys * (HD / 8); i += C::kThreads) {
+                const int row = i / (HD / 8), c = i % (HD / 8);
+                const auto* scales = reinterpret_cast<const __half*>(raw + 2 * kKeys * HD + row * 16);
+                const auto w = reinterpret_cast<const uint2*>(raw)[i];
+                auto* dst = tile_kv + (row / kKeys) * kKeys * HD + sw<kKeys>(row % kKeys, c * 8);
+                *reinterpret_cast<uint4*>(dst) = decode_i8<KF>(w, scales, h, c);
+            }
+            __syncthreads();  // no pending readers of raw, including the inactive query warps
+            if (tile < t1) prefetch_i8(tile + 1);
+        } else {
+            __syncthreads();
+            load(tile, 0);
+            __syncthreads();
+        }
         if (!computes) continue;
-        const __half* Kt = tile_kv;
-        const __half* Vt = tile_kv + kKeys * HD;
+        const __half* Kt = tile_kv + 2 * buf * kKeys * HD;
+        const __half* Vt = Kt + kKeys * HD;
         float s[NK][4] = {};
 #pragma unroll
         for (int kb = 0; kb < kKeys / 16; ++kb)
@@ -205,8 +243,8 @@ void launch_ada(PromptArgs a, int rows, int G, cudaStream_t st) {
     // the cells a key may sit in: to the chunk's end (cells after it are not written yet)
     const int64_t cells = std::min<int64_t>(kv.cap, a.pos0 + rows);
     const int64_t scale_at = (int64_t) a.sh.n_kv * C::kRowB;   // a cell's scales after its codes (int8, NVFP4)
-    const dim3 grid((unsigned) shape(a, rows, G, kConsumers));
+    const dim3 grid((unsigned) shape(a, rows, G, C::kWarps));
     const auto kernel = attn_prompt_kernel_ada<KF, kKeys>;
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
+    static_assert(C::smem() <= 48 * 1024, "the Ampere tile needs no opt-in shared memory");
     kernel<<<grid, C::kThreads, C::smem(), st>>>(a, rows, cells, scale_at);
 }

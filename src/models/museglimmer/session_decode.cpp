@@ -228,9 +228,13 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
     return {};
 }
 
-// The KV format and the weights' actual placement, including streamed and mapped host tensors.
+// identity_words supplies the validated global KV mode. Report the window layers separately.
 std::string Session::info_words() const {
-    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
+    const auto mode = m_.flags().atx_int8 ? "int8" : "fp16";
+    return std::string("swa_kv=") + kv_name(layer_kv(m_.kv_type(), true)) +
+           " attention=full" + (g_.atx ? std::string(" atx_activations=") + mode : "") +
+           (scaled_i8(m_.kv_type()) ? " kv_group=" + std::to_string(i8_group(m_.kv_type())) : "") +
+           " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
            " host_weight_bytes=" + std::to_string(m_.host_weight_bytes()) +
            " host_embedding_bytes=" + std::to_string(m_.host_embd_bytes()) +
            " host_selector_bytes=" + std::to_string(m_.host_selector_bytes()) +

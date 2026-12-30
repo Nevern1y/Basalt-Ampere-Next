@@ -9,6 +9,9 @@ int main() {
     diagnostics().draft_log = path;
     { TraceSink off; if (off.begin(2, 1) || active) return 1; }
     diagnostics().profile = true;
+    diagnostics().draft_log = path + "/missing/trace";
+    { TraceSink failed; if (failed.begin(1, 8) || active || layer(0)) return 7; }
+    diagnostics().draft_log = path;
     {
         TraceSink sink;
         for (int i = 0; i < 289; ++i) {

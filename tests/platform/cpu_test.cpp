@@ -58,9 +58,12 @@ int main() {
     const int cpu = target.Group * 64 + target.Number;
     std::promise<void> start;
     auto ready = start.get_future();
-    int observed = -1;
+    const int parent_priority = GetThreadPriority(GetCurrentThread());
+    int observed = -1, worker_priority = THREAD_PRIORITY_ERROR_RETURN;
     std::thread worker([&] {
         ready.wait();
+        set_compute_worker_priority();
+        worker_priority = GetThreadPriority(GetCurrentThread());
         observed = current_cpu();
     });
     check(!pin_thread_to_cpus(worker, {}), "Windows rejects an empty processor set");
@@ -73,6 +76,8 @@ int main() {
     start.set_value();
     worker.join();
     check(observed == cpu, "the pinned worker runs on the requested logical processor");
+    check(worker_priority == THREAD_PRIORITY_BELOW_NORMAL && GetThreadPriority(GetCurrentThread()) == parent_priority,
+          "only the compute worker yields priority to desktop threads");
 #endif
 
 #if defined(__linux__)

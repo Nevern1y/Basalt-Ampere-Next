@@ -42,6 +42,7 @@
 #endif
 #ifdef BASALT_MODEL_MUSEGLIMMER
 #include "museglimmer/pack.hpp"
+#include "museglimmer/prompt.hpp"
 #endif
 
 #include <algorithm>
@@ -194,7 +195,9 @@ std::string capabilities_json(const PackCheck* pack) {
              ",\"layers\":" + std::to_string(pack->layers) + ",\"width\":" + std::to_string(pack->width) +
              ",\"experts\":" + std::to_string(pack->experts) + ",\"single_gpu\":" + yes(pack->single_gpu) +
              ",\"mtp\":" + yes(pack->mtp) + ",\"dflash2\":" + yes(pack->dflash2) +
-             ",\"vision\":" + yes(pack->vision) + ",\"drafter\":" + json_quote(pack->drafter) + "}";
+             ",\"vision\":" + yes(pack->vision) + ",\"drafter\":" + json_quote(pack->drafter) +
+             (pack->atx ? ",\"atx_activations\":[\"fp16\",\"int8\"]" : "") +
+             (pack->idle_stage_cells ? ",\"inline_int8_kv\":true,\"idle_stage_cells\":" + std::to_string(pack->idle_stage_cells) : "") + "}";
     }
     return s + '}';
 }
@@ -387,16 +390,26 @@ bool tensors(PackCheck& p, const GgufFile& g, const Json& table) {
         const Json* label = item.get("type");
         const bool raw = (p.arch == "hy4flash" || p.arch == "deepseek41") && t.type == 43 && t.name == "per_layer_token_embd.weight";
         const bool muse_stq = muse && t.type >= 192 && t.type <= 212;
+        const bool muse_s4 = muse_native && museglimmer::atx::is_s4g64((int) t.type);
         const char* atx = muse_native ? museglimmer::atx::name((int) t.type) : nullptr;
-        const std::string_view type = raw ? "F8_E4M3_RAW" : muse_stq ? "STQ_PAIR1" : atx ? atx : ggml_type_name(t.type);
+        const std::string_view type = raw ? "F8_E4M3_RAW" : muse_stq ? "STQ_PAIR1" : muse_s4 ? museglimmer::atx::s4g64_name()
+                                          : atx ? atx : ggml_type_name(t.type);
         if (type == "?" || (label && (!label->is_string() || label->s != type)))
             return refuse(p, "unknown or conflicting tensor type for " + t.name, "unsupported_quant");
         uint64_t bytes = tensor_payload_bytes(t);
         if (atx) {
-            if ((&t != head && !t.name.starts_with("blk.")) || t.shape.size() != 2 || t.shape[0] > (1u << 20) ||
+            const bool draft_atx = (int) t.type == museglimmer::atx::ait2 &&
+                                   (t.name.starts_with("dflash.fc.") || t.name.starts_with("dflash.blk."));
+            if ((&t != head && !t.name.starts_with("blk.") && !draft_atx) || t.shape.size() != 2 || t.shape[0] > (1u << 20) ||
                 t.shape[1] > (1u << 20) || t.shape[1] % 16)
                 return refuse(p, "invalid ATX projection for " + t.name);
             bytes = t.shape[1] * museglimmer::atx::row_bytes((int) t.type, (int) t.shape[0]);
+        } else if (muse_s4) {
+            const bool conv_role = t.name.starts_with("dflash.blk.") &&
+                                   (t.name.ends_with(".attn_conv.weight") || t.name.ends_with(".ffn_conv.weight"));
+            if (!conv_role || t.shape.size() != 2 || t.shape[0] > (1u << 20) || t.shape[1] > (1u << 20))
+                return refuse(p, "invalid S4G64 projection for " + t.name);
+            bytes = museglimmer::atx::s4g64_bytes((int64_t) t.shape[1], (int64_t) t.shape[0]);
         } else if (raw && t.shape.size() == 2 && t.shape[0] && t.shape[1] <= UINT64_MAX / t.shape[0]) {
             // The same historical id denotes bare E4M3 codes for one Engram reader and scaled 32-value blocks for the other.
             bytes = t.shape[0] * t.shape[1];
@@ -514,7 +527,12 @@ bool loader_check(PackCheck& p, const GgufFile& g) {
     CHECK_READER(inkling2)
 #endif
 #ifdef BASALT_MODEL_MUSEGLIMMER
-    CHECK_READER(museglimmer)
+    if (p.arch == "museglimmer") {
+        museglimmer::Pack pack;
+        if (!museglimmer::open_pack(path, pack, err)) return refuse(p, err);
+        p.atx = pack.geo.atx;
+        if (pack.geo.atx_only) p.idle_stage_cells = museglimmer::PromptPath::idle_stage_cells(pack.geo);
+    }
 #endif
 #undef CHECK_READER
     return true;
@@ -719,6 +737,8 @@ PackCheck check_pack(const std::string& path) {
 std::string check_pack_flags(const PackCheck& pack, program::CommonOptions& options) {
     if (options.vision && !policy(pack.arch)->vision) return "this adapter has no vision path";
     if (options.vision && !pack.vision) return "this pack has no vision projector";
+    if (!pack.atx && !options.atx_activations.empty()) return "--atx-activations requires an ATX target";
+    if (pack.atx && options.atx_activations.empty()) options.atx_activations = "fp16";
     // Adapters with a different default (DeepSeek and ERNIE) resolve it in finish_flags.
     if (options.kv.empty() && *policy(pack.arch)->kv) options.kv = "fp16";
 #ifdef BASALT_MODEL_QWEN4EXP

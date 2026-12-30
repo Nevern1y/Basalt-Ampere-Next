@@ -95,7 +95,7 @@ model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
     auto spec = split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, kv_, n, flags_.vision, draft),
                               card_fixed_bytes(g, split_want_, n, draft, pack_.has_stq, pack_.mx8), main_reserve(flags_));
     if (extra) spec.fixed[0] += core::cuda_malloc_bytes(extra);
-    if (g.native)
+    if (g.native && !g.atx_only)
         for (size_t i = 1; i < c.cards.size(); ++i)
             spec.fixed[i] += native_prompt_bytes(c.diag_same ? c.cards.front().device : c.cards[i].device);
     return spec;
@@ -143,7 +143,7 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
     const auto scratch = [&](int card) {
         if (!card) return shared_bytes(pack_, kStageCells, kv_, n_sess, has_drafter()) + kSessionOwn;
         return later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8) + kCardSlack +
-               (g.native ? native_prompt_bytes(device_of(card)) : 0);
+               (g.native && !g.atx_only ? native_prompt_bytes(device_of(card)) : 0);
     };
     for (int c = 0; c < cut_.cards(); ++c) {
         size_t free_b = 0, total_b = 0;

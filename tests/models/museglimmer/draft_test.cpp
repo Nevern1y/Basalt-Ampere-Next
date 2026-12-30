@@ -152,11 +152,14 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, bool stq
         for (const auto* table : {loaded.drafter().pred, loaded.drafter().succ}) {
             cudaPointerAttributes attrs{};
             check(cudaPointerGetAttributes(&attrs, table) == cudaSuccess, "selector address is CUDA accessible");
-            if (attrs.type == cudaMemoryTypeHost) host += (uint64_t) loaded.geo().n_vocab * loaded.drafter().g.rank * 2;
+            if (attrs.type == cudaMemoryTypeHost) {
+                const auto elements = (uint64_t) loaded.geo().n_vocab * loaded.drafter().g.rank;
+                host += loaded.drafter().q4_selector ? elements / 32 * 18 : elements * 2;
+            }
         }
-        check(loaded.host_selector_bytes() == host, "only mapped BF16 table payload is charged to host RAM");
+        check(loaded.host_selector_bytes() == host, "only the mapped selector's stored payload is charged to host RAM");
     }
-    const int vocab = solo.model->desc().n_vocab;
+    const int vocab = loaded.geo().n_vocab;
     std::vector<float> ref((size_t) vocab * 64), row(vocab);
     int32_t tokens[64], picks[64];
     for (int i = 0; i < 64; ++i) tokens[i] = 1 + (i * 3967) % vocab;
@@ -168,6 +171,18 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, bool stq
     for (int pos = 0; pos < 64; pos += 16) {
         read(pos, 16);
         for (int i = 0; i < 16; ++i) need(s.copy_logits(i, ref.data() + (size_t) (pos + i) * vocab), "copy block logits");
+    }
+    if (loaded.geo().draft.atx) {
+        check(loaded.drafter().q4_selector && s.max_verify_window() == mg::kRows, "ATX keeps packed selectors and trained block width");
+        for (int n : {1, 2, 4, 7, 8, 9, 15, 16}) {
+            read(0, n);
+            for (int i = 0; i < n; ++i) {
+                need(s.copy_logits(i, row.data()), "copy prefix logits");
+                check(!std::memcmp(row.data(), ref.data() + (size_t) i * vocab, row.size() * sizeof(float)),
+                      "ATX target does not depend on rejected suffix rows");
+            }
+        }
+        return;
     }
     const int widths[] = {17, 31, 32, 33, 48, 63, 64, 64};
     for (int n : widths) {
@@ -258,18 +273,22 @@ int main(int argc, char** argv) {
         return 77;
     }
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
-    bool own_rounding = false, stq = false;
+    bool own_rounding = false, stq = false, atx = false;
     {
         models::museglimmer::Pack pk;
         std::string perr;
         if (models::museglimmer::open_pack(pack, pk, perr)) {
-            own_rounding = pk.has_stq || pk.mx8;
+            atx = pk.geo.draft.atx;
+            own_rounding = pk.has_stq || pk.mx8 || atx;
             stq = pk.has_stq && !pk.mx8 && !pk.geo.native;
         }
     }
     {
         program::CommonOptions o;
         o.model = pack;
+        o.spec_given = true;
+        o.spec = 16;
+        if (a->finish_flags(o)) return 1;
         if (a->planned_spec(o) == 0) {
             std::printf("skip: %s carries no drafter\n", pack.c_str());
             return 77;
@@ -281,7 +300,9 @@ int main(int argc, char** argv) {
     req.sessions = 2;
     req.draft = true;
     req.spec = 16;
-    if (!own_rounding || stq) check_lookup(*a, req, stq);
+    req.vram_reserve_given = true;
+    req.vram_reserve_mib = 1024;
+    if (!own_rounding || stq || atx) check_lookup(*a, req, stq);
     model::Started started;
     need(a->start(req, started), "start");
     check(started.sessions.size() == 2, "two sessions start");
@@ -327,6 +348,17 @@ int main(int argc, char** argv) {
     }
     check(n[1] == n[0] && std::memcmp(ids[0], ids[1], sizeof ids[0]) == 0 && std::memcmp(conf[0], conf[1], sizeof conf[0]) == 0,
           "both sessions' paths are the same bit for bit");
+    if (atx) {
+        int32_t solo[16] = {};
+        float probabilities[16] = {};
+        int offered = 0;
+        need(ss[0]->draft_begin(next[0], 5, 15), "ATX solo block");
+        need(ss[0]->draft_end(solo, probabilities, 15, offered, {}), "ATX linear proposal");
+        check(offered == n[0] && std::memcmp(solo, ids[0], sizeof solo) == 0 &&
+                  std::memcmp(probabilities, conf[0], sizeof probabilities) == 0,
+              "ATX proposal and confidences match the corresponding batch without an extra tree");
+        return g_failures ? 1 : 0;
+    }
     // the tree: one session's block alone, twice
     int32_t tids[2][16] = {};
     float tconf[2][16] = {};

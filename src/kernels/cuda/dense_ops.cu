@@ -836,14 +836,30 @@ __device__ __forceinline__ float candidate_score(const float* row, int k, float 
     return cand >= 0 ? us * row[3 + 2 * k] + cs * v : -INFINITY;
 }
 
+template <bool Q4>
+__device__ __forceinline__ float selector_elem(const void* table, int rank, int32_t row, int i) {
+    if constexpr (!Q4) {
+        return __uint_as_float((uint32_t) reinterpret_cast<const uint16_t*>(table)[(size_t) row * rank + i] << 16);
+    } else {
+        const int blk = i >> 5;
+        const int off = i & 31;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(table) + ((size_t) row * (rank >> 5) + blk) * 18;
+        const uint16_t dh = (uint16_t) p[0] | ((uint16_t) p[1] << 8);
+        const uint8_t b = p[2 + (off & 15)];
+        const int q = (int) (off < 16 ? (b & 0x0Fu) : (b >> 4)) - 8;
+        return __half2float(__ushort_as_half(dh)) * (float) q;
+    }
+}
+
 // the selector's dot of candidate `cand` after `prev` at position p, on one warp: lane L adds its ranks L, L + 32, ..
 // in order (ph = pred * h rounded, then one FMA), then the warp's xor tree
-__device__ __forceinline__ float candidate_dot(const float* h, const uint16_t* pred, const uint16_t* succ, int rank,
+template <bool Q4>
+__device__ __forceinline__ float candidate_dot(const float* h, const void* pred, const void* succ, int rank,
                                                int32_t prev, int32_t cand, int p, int lane) {
     float v = 0.0f;
     for (int i = lane; i < rank; i += 32) {
-        const float ph = __fmul_rn(__uint_as_float((uint32_t) pred[(size_t) prev * rank + i] << 16), h[(size_t) p * rank + i]);
-        v = __fmaf_rn(ph, __uint_as_float((uint32_t) succ[(size_t) cand * rank + i] << 16), v);
+        const float ph = __fmul_rn(selector_elem<Q4>(pred, rank, prev, i), h[(size_t) p * rank + i]);
+        v = __fmaf_rn(ph, selector_elem<Q4>(succ, rank, cand, i), v);
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -911,8 +927,9 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
 
 // One block of `rank` threads walks the positions: each warp scores its candidates after the pick before (a warp sum
 // over the rank), then one thread picks.  Two barriers a position.
+template <bool Q4>
 __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
-                                      const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
+                                      const void* __restrict__ pred, const void* __restrict__ succ, int rank,
                                       const int32_t* __restrict__ anchor, int n, int32_t* __restrict__ ids,
                                       float* __restrict__ conf, CandidateDraw draw,
                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale) {
@@ -926,7 +943,7 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
         const int32_t prev = prev_s;
         for (int k = warp; k < top; k += warps) {
             const int32_t cand = __float_as_int(row[2 + 2 * k]);
-            const float v = cand >= 0 && prev >= 0 ? candidate_dot(h, pred, succ, rank, prev, cand, p, lane) : 0.0f;
+            const float v = cand >= 0 && prev >= 0 ? candidate_dot<Q4>(h, pred, succ, rank, prev, cand, p, lane) : 0.0f;
             if (lane == 0) score[k] = candidate_score(row, k, v, p, u_scale, c_scale);
         }
         __syncthreads();
@@ -941,8 +958,9 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
 // The walk's selector dots for every predecessor it could take, all at once: block (k', p) takes the predecessor
 // row p - 1's candidate k' (the anchor at p = 0), warp k candidate k of row p; pairs[p][k'][k] (unset where either
 // is missing).  The walk then only reads them.
+template <bool Q4>
 __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
-                                       const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
+                                       const void* __restrict__ pred, const void* __restrict__ succ, int rank,
                                        const int32_t* __restrict__ anchor, float* __restrict__ pairs) {
     const int kp = blockIdx.x, p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
     if (p == 0 && kp > 0) return;
@@ -953,7 +971,7 @@ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int st
     for (int k = warp; k < top; k += warps) {
         const int32_t cand = __float_as_int(row[2 + 2 * k]);
         if (cand < 0) continue;
-        const float v = candidate_dot(h, pred, succ, rank, prev, cand, p, lane);
+        const float v = candidate_dot<Q4>(h, pred, succ, rank, prev, cand, p, lane);
         if (lane == 0) out[k] = v;
     }
 }
@@ -1357,9 +1375,9 @@ void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float
     check("dyn_conv2_add");
 }
 
-void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+void candidate_path(const float* lp_rows, int stride, int top, const float* h, const void* pred, const void* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
-                    void* stream, const float* u_scale, const float* c_scale, float* pairs) {
+                    void* stream, const float* u_scale, const float* c_scale, float* pairs, bool q4_tables) {
     if (n <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_path: %d candidates of rank %d", top, rank);
@@ -1367,20 +1385,29 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     }
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
-        candidate_pairs_kernel<<<dim3((unsigned) top, (unsigned) n), (unsigned) (std::min(top, 32) * 32), 0, st>>>(
-            lp_rows, stride, top, h, pred, succ, rank, anchor, pairs);
+        if (q4_tables)
+            candidate_pairs_kernel<true><<<dim3((unsigned) top, (unsigned) n), (unsigned) (std::min(top, 32) * 32), 0, st>>>(
+                lp_rows, stride, top, h, pred, succ, rank, anchor, pairs);
+        else
+            candidate_pairs_kernel<false><<<dim3((unsigned) top, (unsigned) n), (unsigned) (std::min(top, 32) * 32), 0, st>>>(
+                lp_rows, stride, top, h, pred, succ, rank, anchor, pairs);
         candidate_walk_kernel<<<1, 32, 0, st>>>(lp_rows, stride, top, anchor, n, pairs, ids, conf, draw, u_scale, c_scale);
     } else {
-        candidate_path_kernel<<<1, rank, 0, st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw,
-                                                  u_scale, c_scale);
+        if (q4_tables)
+            candidate_path_kernel<true><<<1, rank, 0, st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw,
+                                                            u_scale, c_scale);
+        else
+            candidate_path_kernel<false><<<1, rank, 0, st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw,
+                                                             u_scale, c_scale);
     }
     check("candidate_path");
 }
 
 size_t candidate_path_pair_floats(int n, int top) { return (size_t) n * top * top; }
 
+template <bool Q4>
 __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
-                                      const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
+                                      const void* __restrict__ pred, const void* __restrict__ succ, int rank,
                                       const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
                                       DraftTree* __restrict__ out, const float* __restrict__ u_scale,
                                       const float* __restrict__ c_scale) {
@@ -1418,14 +1445,14 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
         const int p = expand_dep;
         const int32_t prev = expand_tok;
         const float* row = lp_rows + (size_t) p * stride;
-        ph[r] = prev >= 0 ? __uint_as_float((uint32_t) pred[(size_t) prev * rank + r] << 16) * h[(size_t) p * rank + r] : 0.0f;
+        ph[r] = prev >= 0 ? selector_elem<Q4>(pred, rank, prev, r) * h[(size_t) p * rank + r] : 0.0f;
         __syncthreads();
         for (int k = warp; k < top; k += warps) {
             const int32_t cand = __float_as_int(row[2 + 2 * k]);
             float v = 0.0f;
             if (cand >= 0) {
                 for (int i = lane; i < rank; i += 32)
-                    v += ph[i] * __uint_as_float((uint32_t) succ[(size_t) cand * rank + i] << 16);
+                    v += ph[i] * selector_elem<Q4>(succ, rank, cand, i);
             }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -1533,15 +1560,19 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
     }
 }
 
-void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const void* pred, const void* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale, const float* c_scale) {
+                    const float* u_scale, const float* c_scale, bool q4_tables) {
     if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
         std::exit(1);
     }
-    candidate_tree_kernel<<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(
-        lp_rows, stride, top, h, pred, succ, rank, anchor, max_depth, n_nodes, out, u_scale, c_scale);
+    if (q4_tables)
+        candidate_tree_kernel<true><<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(
+            lp_rows, stride, top, h, pred, succ, rank, anchor, max_depth, n_nodes, out, u_scale, c_scale);
+    else
+        candidate_tree_kernel<false><<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(
+            lp_rows, stride, top, h, pred, succ, rank, anchor, max_depth, n_nodes, out, u_scale, c_scale);
     check("candidate_tree");
 }
 

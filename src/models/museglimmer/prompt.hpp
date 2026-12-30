@@ -46,6 +46,8 @@ public:
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
     /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
     static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    /// Number of compact K/V cells the full-size ATX prompt can stage without extra scratch.
+    static uint64_t idle_stage_cells(const Geometry& g);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
@@ -100,6 +102,7 @@ private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, cudaStream_t st, int slot = -1);
     float* dacc_at(int slot) const;
+    void *stage_k_ = nullptr, *stage_v_ = nullptr;  // live only inside attend(), never across a projection
     size_t stage_bytes_ = 0;
     size_t loan_bytes_ = 0;   // ephemeral buffers only: the cached MX plan and cuBLAS scalars stay intact
     struct Carve;

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from serve.engine.flags import checkpoint_base_mib
 
 MIB = 1 << 20
+MIN_HOST_MIB = 4096  # admission floor even if the engine's runtime guard is set lower
 STREAM_MIN = 20480  # qsa_kv_resident_min(): the stream resolver needs the entire working set
 WINDOW_MAX = 8      # kVerifySegMaxT
 
@@ -26,7 +27,7 @@ def plan(meta: dict, sizes: dict[str, int], total_mib: int, free_mib: int, avail
          scenario: str, context: int = 0, kv_resident: int | None = None, spec: int | None = None,
          reserve_mib: int | None = None, vision: str = 'auto', q8_index: bool = False, slots: int = 1,
          mode: str = '', fractions: tuple[float, ...] = (1.,), device_free: tuple[int, ...] = (),
-         modern: dict | None = None) -> Plan:
+         modern: dict | None = None, host_floor_mib: int = MIN_HOST_MIB) -> Plan:
     """Choose ceilings, not placements. Explicit limits must fit; never truncate a request to make it fit."""
     kv = meta.get('gguf_kv') or {}
     if not isinstance(kv, dict) or kv.get('general.architecture') != 'qwen4exp':
@@ -102,10 +103,9 @@ def plan(meta: dict, sizes: dict[str, int], total_mib: int, free_mib: int, avail
         channels = state * (2 * dim('ssm.group_count') + rank)
         recurrent = (layers - qsa) * (state * rank * state + channels * (dim('ssm.conv_kernel') - 1)) * 4
         fixed += (slots - 1) * (recurrent + 16 * MIB)
-    # The native RAM planner keeps 2 GiB for the OS, 2 for late allocations, and a file-cache floor
-    # when experts spill. Include staging and the checkpoint estimate before budgeting KV.
+    # Keep the host floor, staging, mapped weights and checkpoint estimate out of the streamed KV budget.
     file_floor = min(1024 * MIB, sizes.get('experts', 0))
-    host = (4096 + 512) * MIB + file_floor + embed + (sizes['vision/mmproj'] if use_vision else 0)
+    host = (host_floor_mib + 512) * MIB + file_floor + embed + (sizes['vision/mmproj'] if use_vision else 0)
     host += checkpoint_base_mib(scenario) * MIB
     mtp = ('mtp/dense', 'mtp/dense.index', 'mtp/experts')
     draft = ''

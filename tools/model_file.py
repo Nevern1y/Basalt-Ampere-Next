@@ -74,6 +74,15 @@ def _within_dir(child: str, base_dir: str) -> bool:
         return False
 
 
+def _unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
 class ModelWriter:
     """Sections are appended in order; the header and table are written by close()."""
 
@@ -569,7 +578,7 @@ class ModelFile:
             return
 
         # ---- Basalt v3: composite manifest sidecar or sibling multi-part pack
-        if part_index < 1 or part_count < 1 or part_index > part_count:
+        if not 1 <= part_index <= part_count <= MAX_SECTIONS:
             raise ValueError(f"{path}: invalid v3 part_index/part_count ({part_index}/{part_count})")
         if part_index != 1:
             raise ValueError(f"{path}: part {part_index} of {part_count}; open part 1")
@@ -601,10 +610,11 @@ class ModelFile:
                 raw_manifest = f.read(parts_entry[2])
             if len(raw_manifest) != parts_entry[2] or hashlib.sha256(raw_manifest).digest() != parts_entry[3]:
                 raise ValueError(f"{path}: 'parts' manifest SHA-256 mismatch")
-            mj = json.loads(raw_manifest)
-            if not isinstance(mj, dict) or mj.get("version") != 1 or not isinstance(mj.get("parts"), list):
+            mj = json.loads(raw_manifest, object_pairs_hook=_unique_keys)
+            if (not isinstance(mj, dict) or type(mj.get("version")) is not int or mj["version"] != 1
+                    or not isinstance(mj.get("parts"), list) or len(mj["parts"]) != part_count - 1):
                 raise ValueError(f"{path}: unsupported 'parts' manifest schema")
-            base_dir = os.path.dirname(os.path.abspath(path))
+            base_dir = os.path.realpath(os.path.dirname(os.path.abspath(path)))
             for item in mj["parts"]:
                 if not isinstance(item, dict):
                     raise ValueError(f"{path}: invalid entry in 'parts' manifest")
@@ -615,17 +625,18 @@ class ModelFile:
                 if (type(pnum) is not int or not 2 <= pnum <= part_count or self.part_paths[pnum - 1]
                         or not isinstance(rpath, str) or not rpath or "\0" in rpath
                         or type(tbytes) is not int or tbytes < HEADER_BYTES
-                        or not isinstance(tsha, str) or not _HEX64.match(tsha)):
+                        or not isinstance(tsha, str) or not _HEX64.fullmatch(tsha)):
                     raise ValueError(f"{path}: malformed part descriptor in 'parts' manifest")
-                if os.path.isabs(rpath):
-                    resolved = os.path.realpath(rpath)
-                else:
-                    parts_comp = rpath.replace("\\", "/").split("/")
-                    if ".." in parts_comp:
-                        raise ValueError(f"{path}: relative path traversal rejected in 'parts' manifest")
-                    resolved = os.path.realpath(os.path.join(base_dir, rpath))
-                    if not _within_dir(resolved, base_dir):
-                        raise ValueError(f"{path}: relative part path escapes directory: {rpath}")
+                if ".." in rpath.replace("\\", "/").split("/"):
+                    raise ValueError(f"{path}: path traversal rejected in 'parts' manifest")
+                candidate = os.path.join(base_dir, rpath)
+                resolved = os.path.realpath(candidate)
+                if not os.path.isabs(rpath) and not _within_dir(resolved, base_dir):
+                    raise ValueError(f"{path}: relative part path escapes directory: {rpath}")
+                if os.path.normcase(os.path.abspath(candidate)) != os.path.normcase(resolved):
+                    raise ValueError(f"{path}: symlink in 'parts' manifest: {rpath}")
+                if not os.path.isfile(resolved):
+                    raise ValueError(f"{path}: missing or invalid referenced part: {rpath}")
                 t_actual, t_head = _read_header(resolved)
                 if t_actual < tbytes:
                     raise ValueError(f"{resolved}: truncated referenced part")
@@ -636,7 +647,9 @@ class ModelFile:
                         or t_fbytes < HEADER_BYTES or t_actual < t_fbytes or t_fbytes != tbytes):
                     raise ValueError(f"{resolved}: invalid or mismatched referenced .basalt header")
                 for j in range(t_n):
-                    ename, eoff, esize, edigest, *_ = ENTRY.unpack_from(t_head, HEADER.size + j * ENTRY.size)
+                    ename, eoff, esize, edigest, ep, *_ = ENTRY.unpack_from(t_head, HEADER.size + j * ENTRY.size)
+                    if t_ver == VERSION_V3 and ep > 1:
+                        continue  # Only local bytes can be referenced through this header.
                     ekey = ename.rstrip(b"\0").decode()
                     if not ekey or not ename.endswith(b"\0") or "\0" in ekey:
                         raise ValueError(f"{resolved}: invalid section name in referenced .basalt")
@@ -692,7 +705,7 @@ class ModelFile:
             if sec_part >= 2:
                 table = ext_tables[sec_part - 1]
                 if self.is_manifest:
-                    if not any(to == off and ts == size and td == digest for _, to, ts, td in table):
+                    if (key, off, size, digest) not in table:
                         raise ValueError(f"{path}: external section {key} does not match any section in {self.part_paths[sec_part - 1]}")
                 else:
                     if not any(tn == key and to == off and ts == size and td == digest for tn, to, ts, td in table):

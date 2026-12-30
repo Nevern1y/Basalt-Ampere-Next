@@ -461,6 +461,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.draft_experts = o.draft_experts;
         lreq.diag_tier_frozen = o.diag_tier_frozen;
         lreq.kv = o.kv;
+        lreq.atx_int8 = o.atx_activations == "int8";
         lreq.ple_io = o.ple_io;
         lreq.rope = o.rope;
         lreq.route = o.route;

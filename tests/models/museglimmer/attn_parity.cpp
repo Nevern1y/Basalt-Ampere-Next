@@ -37,7 +37,7 @@ double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
 void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std,
-         mg::KvType type = mg::KvType::F16, bool decode = false) {
+         mg::KvType type = mg::KvType::F16, bool decode = false, bool packed = false) {
     constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
@@ -49,7 +49,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     for (float& x : vf) x = nd(rng);
     const int64_t cell_bytes = mg::kv_cell_bytes(type, KV, HD);
     // Leave different amounts of padding between K and V cells to catch a copy using the other plane's stride.
-    const int64_t ks = cell_bytes + (decode ? 16 : 0), vs = cell_bytes + (decode ? 32 : 0);
+    const int64_t ks = cell_bytes + (decode && !packed ? 16 : 0), vs = cell_bytes + (decode && !packed ? 32 : 0);
     // Keep the values actually stored in the cache for the double reference.
     auto pack = [&](std::vector<float>& x, int64_t stride) {
         std::vector<uint8_t> cache((size_t) (cap * stride));
@@ -61,10 +61,11 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
                     const __half v = __float2half_rn(value);
                     std::memcpy(cell + i * 2, &v, 2);
                 } else {
-                    const int group = i / mg::kKvGroup;
+                    const int width = type == mg::KvType::I8G32 ? 32 : 64;
+                    const int group = i / width;
                     const float scale = (4 + group) / 128.f;
                     const __half sc = __float2half_rn(scale);
-                    if (i % mg::kKvGroup == 0) std::memcpy(cell + KV * HD + group * 2, &sc, 2);
+                    if (i % width == 0) std::memcpy(cell + KV * HD + group * 2, &sc, 2);
                     const int code = std::clamp((int) std::round(value / scale), -127, 127);
                     cell[i] = (uint8_t) code;
                     value = (float) code * scale;
@@ -89,7 +90,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = (int64_t) H * HD, a.out = dout;
     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = 0, a.sh.window = window;
     a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap;
-    a.kv_type = type, a.kv.cs = ks, a.kv.vcs = vs;
+    a.kv_type = type, a.kv.cs = packed ? 0 : ks, a.kv.vcs = packed ? 0 : vs;
     auto attend = [&](int n, float* dst) {
         const size_t count = (size_t) n * H * HD;
         if (!decode) {
@@ -187,6 +188,14 @@ int main() {
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
     run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);
+    run("native FP16 full prompt tile across two wraps", 2048, 2304, 4607, 256, 0.25);
+    run("native int8 through wrap and final partial tile", 2048, 2304, 2297, 17, 0.25, mg::KvType::I8, true);
+    run("FP16 split changes at 256", 0, 257, 254, 3, 0.25, mg::KvType::F16, true);
+    run("global int8 split at 2048", 0, 2049, 2046, 3, 0.25, mg::KvType::I8, true);
+    run("int8 implicit stride includes scales", 0, 128, 61, 17, 0.25, mg::KvType::I8, true, true);
+    run("ATX int8 32-wide groups, packed decode", 0, 128, 61, 17, 0.25, mg::KvType::I8G32, true, true);
+    run("ATX int8 32-wide groups, separate K/V stride and wrap", 2048, 2304, 4606, 4, 0.25, mg::KvType::I8G32, true);
+    run("ATX int8 32-wide groups, prompt", 0, 128, 29, 68, 0.25, mg::KvType::I8G32);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

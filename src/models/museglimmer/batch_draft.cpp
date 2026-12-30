@@ -28,7 +28,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const DraftGeometry& dg = w.g;
     const int B = dg.block, E = g_.n_embd;
     const int64_t V = g_.n_vocab;
-    const bool tree = count == 1 && !m_.cut().split();
+    const bool tree = count == 1 && !m_.cut().split() && !dg.atx;
     struct Block {
         int slot, drafts, row;
     };
@@ -47,7 +47,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             return b;
         }
         // A batch needs only the requested prefix. A solo tree scores the whole block.
-        const int drafts = count > 1 ? std::min(width - 1, n[i]) : width - 1;
+        const int drafts = tree ? width - 1 : std::min(width - 1, n[i]);
         act.push_back({i, drafts, total});
         total += tree ? B - 1 : drafts;
     }
@@ -137,11 +137,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             if (tree) {
                 // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
-                                   b.drafts + 1, ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes);
+                                   b.drafts + 1, ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, w.q4_selector);
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
             } else {
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
-                                   ds.anchor, depth, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
+                                   ds.anchor, depth, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs, w.q4_selector);
                 cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
                 cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
             }

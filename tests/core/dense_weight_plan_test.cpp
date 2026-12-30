@@ -282,6 +282,32 @@ void test_exact_small_budget() {
 }
 
 // 7. compute_dense_host_budget edge cases (Windows WDDM pin < RAM, Linux unknown pin, user cap, zero).
+void test_packed_cost() {
+    // Two allocations would cost 4 MiB. A one-byte overrun of their shared page must
+    // not slip through, and removing a mapped peer must reprice the remaining arena.
+    std::vector<DenseTensorDesc> d{make_desc(0, kMiB + 1, 0, true), make_desc(1, kMiB - 256, 1, false, true)};
+    for (auto& t : d) t.packed = true;
+    DenseOffloadBudget b;
+    b.vram_required = 257;
+    b.vram_free = 2 * kMiB + b.vram_required;
+    const auto p = plan_dense_offload(d, b);
+    check(p.fits && p.arena_bytes == 2 * kMiB && p.vram_weights_bytes == p.arena_bytes, "last 256-byte slice fits in shared page");
+    --b.vram_free;
+    auto q = plan_dense_offload(d, b);
+    check(!q.fits && q.vram_shortfall == 1 && q.host_shortfall == d.front().bytes, "one byte short with no host pin");
+    b.host_budget = d.front().bytes;
+    q = plan_dense_offload(d, b);
+    check(q.fits && q.mapped_ids == std::vector<uint32_t>{0} && q.arena_bytes == kMiB - 256 &&
+          q.vram_weights_bytes == kMiB, "spill recalculates small allocation charge");
+    b.host_budget = 0;
+    b.vram_free += 2;
+    ++d[1].bytes;
+    q = plan_dense_offload(d, b);
+    check(!q.fits && q.vram_shortfall == 2 * kMiB - 1, "alignment crosses shared page by one byte");
+    d[0].bytes = UINT64_MAX - 1;
+    check(!plan_dense_offload(d, b).fits, "arena overflow must refuse before allocation");
+}
+
 void test_host_budget_math() {
     check(compute_dense_host_budget(20 * kGiB, true, 12 * kGiB, true, 0) == 12 * kGiB,
           "Windows pin_budget < ram_budget selects pin_budget");
@@ -313,6 +339,7 @@ int main() {
     test_vram_refusal();
     test_ring_vram_cap_floor();
     test_host_budget_math();
+    test_packed_cost();
     test_staging_charge();
     test_exact_small_budget();
     std::printf("dense_weight_plan_test: %s\n", g_failures ? "FAILED" : "all ok");

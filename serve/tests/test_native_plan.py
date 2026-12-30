@@ -52,6 +52,8 @@ class NativePlan(unittest.TestCase):
             EngineStartError('out of device memory')))
         self.assertTrue(ProcessEngine.is_non_retryable_start_error(
             EngineStartError('inkling2: spill plan: even with every expert in RAM the card is 4917 MiB short (--max-context 4096)')))
+        self.assertTrue(ProcessEngine.is_non_retryable_start_error(
+            EngineStartError('--resident-budget-gib 4.0 too high: 16.1 GiB free, 12.2 GiB reserve; max 3.8')))
         self.assertFalse(ProcessEngine.is_non_retryable_start_error(
             EngineStartError('engine exited before READY')))
         eng = object.__new__(ProcessEngine)
@@ -127,7 +129,7 @@ class NativePlan(unittest.TestCase):
         args = arguments(['--spec', '16', '--max-context', '32768', '--vision', 'on'])
         g = {'context_length': 65536, 'attention.sliding_window_pattern': [True, False],
              'attention.sliding_window': 2048, 'attention.head_count_kv': 2, 'attention.key_length': 128}
-        pack = dict(arch='museglimmer', prefix='museglimmer', layers=2, experts=0, vision=True)
+        pack = dict(arch='museglimmer', prefix='museglimmer', layers=2, experts=0, vision=True, dflash2=True)
         mib = 1 << 20
         tensors = {'blk.0.ffn_down.weight': dict(section='stq', bytes=11000*mib, shape=[2048, 4096]),
                    'output.weight': dict(bytes=700*mib), 'token_embd.weight': dict(bytes=700*mib),
@@ -169,6 +171,152 @@ class NativePlan(unittest.TestCase):
         estimate()
         self.assertGreater(card['load_mib'], card['free_mib'])
 
+    def test_muse_precision_requests_are_not_generic_native_or_external_options(self):
+        from launch import arguments
+        from serve.local.catalog import _features
+        for flag in ('--kv', '--atx-activations'):
+            args = arguments([flag, 'fp16'])
+            for backend in ('llama', 'transformers'):
+                with self.subTest(flag=flag, backend=backend), self.assertRaisesRegex(Problem, flag):
+                    _features(args, backend)
+            for arch in ('qwen4exp', 'gemma4'):
+                with self.subTest(flag=flag, arch=arch), self.assertRaisesRegex(Problem, flag):
+                    basalt._check_precision(args, dict(arch=arch), {'kv': ['fp16']})
+        with self.assertRaisesRegex(Problem, 'ATX pack'):
+            basalt._check_precision(arguments(['--atx-activations', 'int8']), dict(arch='museglimmer'), {})
+        with self.assertRaisesRegex(Problem, '--kv'):
+            basalt._check_precision(arguments(['--kv', 'nvfp4']), dict(arch='museglimmer'), {'kv': ['fp16']})
+
+    def test_muse_cache_prices_aligned_scales_and_hybrid_window(self):
+        from serve.models.admission import _cache
+        g = {'attention.sliding_window_pattern': [True, False], 'attention.sliding_window': 2048,
+             'attention.head_count_kv': 2, 'attention.key_length': 128, 'native_gguf': True}
+        for mode, full, window in [('fp16', 512, 512), ('fp8', 256, 256), ('int8', 272, 272), ('nvfp4', 144, 512)]:
+            with self.subTest(kv=mode):
+                self.assertEqual(_cache('museglimmer', g, 2, 65536, 0, mode),
+                                 (2 * (65536 * full + 2304 * window), 0))
+
+    def test_atx_companion_is_optional_and_charged_only_when_active(self):
+        from launch import arguments
+        mib = 1 << 20
+        g = {'context_length': 65536, 'embedding_length': 6656, 'native_gguf': True,
+             'attention.sliding_window_pattern': [True] * 4 + [False], 'attention.sliding_window': 2048,
+             'attention.head_count_kv': 2, 'attention.key_length': 128, 'dflash.block_count': 5,
+             'dflash.sliding_window': 2048, 'dflash.attention.head_count_kv': 8, 'dflash.attention.key_length': 128}
+        target = {'blk.0.ffn_down.weight': dict(bytes=9000*mib, shape=[2048, 4096]),
+                  'output.weight': dict(bytes=700*mib), 'token_embd.weight': dict(bytes=700*mib)}
+        draft = {'dflash.fc.0.weight': dict(bytes=600*mib, shape=[6656, 6656], type='AIT2_U2_512'),
+                 'dflash.selector.pred': dict(bytes=28*mib, type='Q4_0'),
+                 'dflash.selector.succ': dict(bytes=28*mib, type='Q4_0')}
+        adapter = dict(max_slots=64, vision=False, kv=['fp16', 'int8', 'nvfp4'])
+        defaults = dict(kv='fp16', spec=0, drafter='', atx_activations='fp16')
+        def estimate(*flags, companion=True, available=22000, **facts_from_pack):
+            args = arguments(['--max-context', '65536', '--vram-reserve-mib', '1024', *flags])
+            pack = dict(arch='museglimmer', prefix='museglimmer', layers=5, experts=0, vision=False,
+                        dflash2=companion, drafter='dflash2' if companion else '', atx_activations=['fp16', 'int8'],
+                        **facts_from_pack)
+            meta = dict(gguf_kv={}, geometry=g, tensors={**target, **draft} if companion else target)
+            card = dict(share=1., free_mib=8000, capacity_mib=10000)
+            facts = budget(args, pack, meta, {'dflash': 656*mib} if companion else {}, [card], available, None, adapter, defaults)
+            return facts, card['load_mib']
+
+        base, floor = estimate(companion=False)
+        # RAM reserved for the OS cannot double as spill storage. Moving the budget one MiB
+        # across the joint boundary must change the required GPU floor, not truncate context.
+        required = base['host_mib'] + 2048
+        raised, exact = estimate('--ram-reserve-mib', '6144', available=required)
+        self.assertEqual((raised['host_mib'], raised['phases']['host']['os_floor_mib'], exact), (required, 6144, 8000))
+        limited, short = estimate('--ram-reserve-mib', '6144', available=required - 1)
+        self.assertEqual((limited['context'], short), (65536, 8001))
+        self.assertEqual(estimate('--ram-reserve-mib', '0')[0]['host_mib'], base['host_mib'])
+        for flags in ([], ['--spec', '0']):
+            off, price = estimate(*flags)
+            self.assertEqual((off['host_mib'], price, off['spec'], off['drafter']), (base['host_mib'], floor, 0, ''))
+        # One global layer saves 46 MiB, but staging adds 51 MiB beyond the shared prompt planes.
+        compact, price = estimate('--kv', 'nvfp4')
+        self.assertEqual((price - floor, compact['host_mib'] - base['host_mib']), (5, 5))
+        # With 45.25 MiB reusable, only 18.75 MiB additional staging remains for the same active KV.
+        compact, price = estimate('--kv', 'nvfp4', idle_stage_cells=46336)
+        self.assertEqual((price - floor, compact['host_mib'] - base['host_mib']), (-27, -27))
+        staged, price = estimate('--kv', 'int8', idle_stage_cells=46336)
+        tiled, target_price = estimate('--kv', 'int8', idle_stage_cells=46336, inline_int8_kv=True)
+        self.assertEqual((price - target_price, staged['host_mib'] - tiled['host_mib']), (19, 19))
+        self.assertEqual((tiled['kv'], tiled['context']), ('int8', 65536))
+        # A different format still needs its staging workspace on the same binary.
+        self.assertEqual(estimate('--kv', 'nvfp4', idle_stage_cells=46336, inline_int8_kv=True)[0]['host_mib'],
+                         compact['host_mib'])
+        active, price = estimate('--spec', '16')
+        self.assertEqual((active['spec'], active['drafter']), (16, 'dflash2'))
+        # Five FP16 draft rings occupy 41.25 MiB. The packed selector can move; FC cannot.
+        self.assertEqual(price - floor, 642)
+        self.assertEqual(active['host_mib'] - base['host_mib'], 698)
+        with self.assertRaisesRegex(Problem, 'DFlash'):
+            estimate('--spec', '2', companion=False)
+        with self.assertRaisesRegex(Problem, '16'):
+            estimate('--spec', '17')
+
+    def test_atx_plan_must_confirm_the_mode_and_isolate_restarts(self):
+        import json
+        from unittest.mock import patch
+        from launch import arguments
+        from serve.config import build_parser, parse_settings
+        from serve.engine.flags import flag_value
+        from serve.local import catalog
+        from tools.model_file import ModelWriter
+
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'target.basalt'
+        writer = ModelWriter(str(path))
+        writer.add_bytes('meta', json.dumps(dict(gguf_kv={'general.architecture': 'museglimmer'},
+                         geometry={'context_length': 65536, 'embedding_length': 6656, 'native_gguf': True,
+                                   'attention.sliding_window_pattern': [False], 'attention.sliding_window': 2048,
+                                   'attention.head_count_kv': 2, 'attention.key_length': 128},
+                         tensors={'output.weight': dict(offset=0, bytes=16, shape=[4, 4], type='AIT2_U2_512')})).encode())
+        writer.add_bytes('gguf', bytes(16))
+        writer.add_bytes('tokenizer/vocab.json', b'{"a":0}')
+        writer.add_bytes('tokenizer/merges.txt', b'a a')
+        writer.add_bytes('tokenizer/token_type.json', b'[1]')
+        writer.close()
+        pack = dict(arch='museglimmer', prefix='museglimmer', layers=1, experts=0, width=6656, model='ATX',
+                    quant='AIT2_U2_512', mtp=False, dflash2=False, vision=False, atx_activations=['fp16', 'int8'])
+        adapter = dict(arch='museglimmer', registered=True, max_slots=64, vision=False, kv=['fp16', 'nvfp4'])
+        cap = dict(schema=1, version='test', build_archs='86', models=[adapter], pack=pack)
+        defaults = dict(kv='fp16', atx_activations='fp16', spec=0, drafter='', max_context=4096, slots=1,
+                        cards=[dict(token='GPU-0', visible=0, smi=0)], build_archs='86', mode='', shares=[])
+        card = dict(index=0, uuid='GPU-0', pci='0', compute_cap='8.6', total_mib=10000, free_mib=8000)
+        self.enterContext(patch.object(basalt.devices, 'select', return_value=[card]))
+        self.enterContext(patch.object(basalt.psutil, 'virtual_memory', return_value=Namespace(total=32 << 30, available=22 << 30)))
+
+        def select(mode, answer):
+            options = ['--kv', 'nvfp4', '--atx-activations', mode] if mode else []
+            args = arguments(['--model', str(path), '--engine-bin', __file__, '--max-context', '4096', '--gpu', '0', *options])
+            with patch.object(basalt, '_probe', side_effect=[cap, defaults, answer]):
+                return catalog.plan(path, args)
+
+        original = select(None, defaults)
+        self.assertIsNone(original.facts['requested']['atx_activations'])
+        self.assertIsNone(original.facts['requested']['kv'])
+        self.assertEqual((original.facts['atx_activations'], original.facts['kv']), ('fp16', 'fp16'))
+        planned = dict(defaults, kv='nvfp4')
+        with self.assertRaisesRegex(Problem, '--atx-activations'):
+            select('int8', planned)
+        with self.assertRaisesRegex(Problem, '--atx-activations'):
+            select('fp16', {k: v for k, v in planned.items() if k != 'atx_activations'})
+        with self.assertRaisesRegex(Problem, 'KV'):
+            select('fp16', defaults)
+        fp = select('fp16', planned)
+        quant = select('int8', dict(planned, atx_activations='int8'))
+        self.assertNotEqual(original.state_key, fp.state_key)
+        self.assertNotEqual(fp.state_key, quant.state_key)
+        self.assertNotEqual(basalt.environment(path, fp.args, fp.facts)['BASALT_RUNTIME_KEY'],
+                            basalt.environment(path, quant.args, quant.facts)['BASALT_RUNTIME_KEY'])
+        for key, value in [('atx_activations', 'int8'), ('kv', 'nvfp4')]:
+            self.assertEqual(quant.facts['requested'][key], value)
+            self.assertEqual(quant.facts[key], value)
+        cmd = basalt.command(path, quant.args, quant.facts, 12345)
+        _, _, file_flags, cli_flags = parse_settings(build_parser(), cmd[3:])
+        self.assertEqual(flag_value(file_flags + cli_flags, '--atx-activations'), 'int8')
+        self.assertEqual(flag_value(file_flags + cli_flags, '--kv'), 'nvfp4')
+
     def test_launch_config_v2_and_cli_override(self):
         import json
         from launch import arguments
@@ -177,13 +325,16 @@ class NativePlan(unittest.TestCase):
             cfg.write_text(json.dumps({
                 'version': 2,
                 'server': {'port': 19950},
-                'engine': {'scenario': 'interactive', 'vision': 'dynamic'},
+                'engine': {'scenario': 'interactive', 'vision': 'dynamic', 'kv': 'nvfp4', 'atx_activations': 'int8'},
                 'models': [{'model': 'm.basalt', 'alias': 'demo', 'max-running': 2, 'max-context': 4096}],
             }), encoding='utf-8')
             parsed = arguments(['--config', str(cfg), '--entry', 'demo'])
             self.assertEqual((parsed.port, parsed.scenario, parsed.vision, parsed.alias, parsed.max_running, parsed.max_context),
                              (19950, 'interactive', 'on', 'demo', 2, 4096))
-            over = arguments(['--config', str(cfg), '--entry', 'demo', '--max-context', '8192', '--vision', 'off', '--spec', '0'])
+            self.assertEqual((parsed.kv, parsed.atx_activations), ('nvfp4', 'int8'))
+            over = arguments(['--config', str(cfg), '--entry', 'demo', '--max-context', '8192', '--vision', 'off',
+                              '--spec', '0', '--kv', 'int8', '--atx-activations', 'fp16'])
+            self.assertEqual((over.kv, over.atx_activations), ('int8', 'fp16'))
             self.assertEqual((over.max_context, over.vision, over.spec), (8192, 'off', 0))
 
     def test_loop_passes_own_their_kv_and_convolution_state(self):

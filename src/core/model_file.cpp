@@ -293,7 +293,7 @@ bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
 
 namespace {
 
-std::array<uint8_t, 32> sha256_bytes(const void* data, size_t len) {
+struct Sha256 {
     static constexpr uint32_t kK[64] = {
         0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
         0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -303,10 +303,15 @@ std::array<uint8_t, 32> sha256_bytes(const void* data, size_t len) {
         0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
         0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
         0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
-    auto rotr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); };
     uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
                      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
-    auto compress = [&](const uint8_t* blk) {
+    uint8_t buf[64] = {};
+    size_t buf_len = 0;
+    uint64_t total = 0;
+
+    static uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+    void compress(const uint8_t* blk) {
         uint32_t w[64];
         for (int i = 0; i < 16; ++i) {
             w[i] = ((uint32_t) blk[4 * i] << 24) | ((uint32_t) blk[4 * i + 1] << 16) |
@@ -330,30 +335,57 @@ std::array<uint8_t, 32> sha256_bytes(const void* data, size_t len) {
         }
         h[0] += a; h[1] += b; h[2] += c; h[3] += d;
         h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-    };
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    size_t rem = len;
-    while (rem >= 64) {
-        compress(p);
-        p += 64;
-        rem -= 64;
     }
-    uint8_t tail[128] = {};
-    if (rem) std::memcpy(tail, p, rem);
-    tail[rem] = 0x80;
-    const size_t total_blk = (rem < 56) ? 64 : 128;
-    const uint64_t bits = static_cast<uint64_t>(len) * 8u;
-    for (int i = 0; i < 8; ++i) tail[total_blk - 1 - i] = static_cast<uint8_t>(bits >> (8 * i));
-    compress(tail);
-    if (total_blk == 128) compress(tail + 64);
-    std::array<uint8_t, 32> out{};
-    for (int i = 0; i < 8; ++i) {
-        out[4 * i] = static_cast<uint8_t>(h[i] >> 24);
-        out[4 * i + 1] = static_cast<uint8_t>(h[i] >> 16);
-        out[4 * i + 2] = static_cast<uint8_t>(h[i] >> 8);
-        out[4 * i + 3] = static_cast<uint8_t>(h[i]);
+
+    void update(const void* data, size_t len) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        total += len;
+        if (buf_len > 0) {
+            const size_t take = std::min(64 - buf_len, len);
+            std::memcpy(buf + buf_len, p, take);
+            buf_len += take;
+            p += take;
+            len -= take;
+            if (buf_len == 64) {
+                compress(buf);
+                buf_len = 0;
+            }
+        }
+        while (len >= 64) {
+            compress(p);
+            p += 64;
+            len -= 64;
+        }
+        if (len > 0) {
+            std::memcpy(buf, p, len);
+            buf_len = len;
+        }
     }
-    return out;
+
+    std::array<uint8_t, 32> finish() {
+        uint8_t tail[128] = {};
+        if (buf_len) std::memcpy(tail, buf, buf_len);
+        tail[buf_len] = 0x80;
+        const size_t total_blk = (buf_len < 56) ? 64 : 128;
+        const uint64_t bits = total * 8u;
+        for (int i = 0; i < 8; ++i) tail[total_blk - 1 - i] = static_cast<uint8_t>(bits >> (8 * i));
+        compress(tail);
+        if (total_blk == 128) compress(tail + 64);
+        std::array<uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) {
+            out[4 * i] = static_cast<uint8_t>(h[i] >> 24);
+            out[4 * i + 1] = static_cast<uint8_t>(h[i] >> 16);
+            out[4 * i + 2] = static_cast<uint8_t>(h[i] >> 8);
+            out[4 * i + 3] = static_cast<uint8_t>(h[i]);
+        }
+        return out;
+    }
+};
+
+std::array<uint8_t, 32> sha256_bytes(const void* data, size_t len) {
+    Sha256 s;
+    s.update(data, len);
+    return s.finish();
 }
 
 bool parse_hex32(const std::string& s, std::array<uint8_t, 32>& out) {
@@ -473,6 +505,8 @@ bool parse_target_header_sections(const std::string& target_path, uint64_t actua
             err = target_path + ": invalid section name in referenced .basalt";
             return false;
         }
+        // An external offset is meaningful only in the file whose header we just verified.
+        if (th.version == kModelVersionV3 && e.part_index > 1) continue;
         TargetSection ts;
         ts.name = std::move(nm);
         ts.offset = e.offset;
@@ -613,7 +647,7 @@ bool ModelFile::open(const std::string& path, std::string& err) {
         const Json* ver = mj.get("version");
         const Json* parr = mj.get("parts");
         if (!ver || ver->type != Json::Type::Int || ver->neg || ver->u64() != 1 || !parr || !parr->is_array() ||
-            parr->count != parr->items.size()) {
+            parr->count != parr->items.size() || parr->count != h.part_count - 1) {
             err = path + ": unsupported 'parts' manifest schema";
             return false;
         }
@@ -645,25 +679,19 @@ bool ModelFile::open(const std::string& path, std::string& err) {
                 return false;
             }
             const fs::path ref_p = path_from_utf8(jpath->s);
-            fs::path resolved;
-            if (ref_p.is_relative()) {
-                for (const auto& comp : ref_p) {
-                    if (comp == "..") {
-                        err = path + ": relative path traversal rejected in 'parts' manifest";
-                        return false;
-                    }
-                }
-                resolved = fs::canonical(base_dir / ref_p, ec);
-                if (ec || !is_within_dir(resolved, base_dir)) {
-                    err = path + ": relative part path escapes directory or is missing: " + jpath->s;
-                    return false;
-                }
-            } else {
-                resolved = fs::canonical(ref_p, ec);
-                if (ec) {
-                    err = path + ": referenced part missing: " + jpath->s;
-                    return false;
-                }
+            if (std::find(ref_p.begin(), ref_p.end(), "..") != ref_p.end()) {
+                err = path + ": path traversal rejected in 'parts' manifest";
+                return false;
+            }
+            const fs::path candidate = ref_p.is_relative() ? base_dir / ref_p : ref_p;
+            const fs::path resolved = fs::canonical(candidate, ec);
+            if (ec || !fs::is_regular_file(resolved, ec) || (ref_p.is_relative() && !is_within_dir(resolved, base_dir))) {
+                err = path + ": part path escapes directory or is missing: " + jpath->s;
+                return false;
+            }
+            if (resolved != candidate.lexically_normal()) {
+                err = path + ": symlink in 'parts' manifest: " + jpath->s;
+                return false;
             }
             const std::string resolved_str = path_to_utf8(resolved);
             uint64_t t_actual = 0;
@@ -777,7 +805,7 @@ bool ModelFile::open(const std::string& path, std::string& err) {
             const auto& table = ext_tables[sec_part - 1];
             if (has_manifest) {
                 const auto it = std::find_if(table.begin(), table.end(), [&](const TargetSection& ts) {
-                    return ts.offset == s.offset && ts.bytes == s.bytes &&
+                    return ts.name == s.name && ts.offset == s.offset && ts.bytes == s.bytes &&
                            std::memcmp(ts.sha256.data(), s.sha256, 32) == 0;
                 });
                 if (it == table.end()) {
@@ -832,10 +860,47 @@ bool ModelFile::read(const std::string& name, std::vector<uint8_t>& out, std::st
     return read_range_at(FileRange(s->path, s->offset, s->bytes), 0, out.data(), s->bytes, err);
 }
 
+bool ModelFile::verify_section(const std::string& name, std::string& err) const {
+    const Section* s = find(name);
+    if (s == nullptr) { err = path_ + " has no '" + name + "' section"; return false; }
+    const int fd = platform::open_fd_utf8(s->path);
+    if (fd < 0) { err = "cannot open " + s->path; return false; }
+    constexpr uint64_t kChunk = 16ull << 20;
+    std::vector<uint8_t> buf((size_t) std::min<uint64_t>(s->bytes, kChunk));
+    Sha256 h;
+    uint64_t done = 0;
+    bool ok = true;
+    while (done < s->bytes) {
+        const uint64_t len = std::min<uint64_t>(buf.size(), s->bytes - done);
+        if (!platform::pread_all(fd, buf.data(), len, s->offset + done)) {
+            err = "short read verifying section '" + name + "' of " + s->path;
+            ok = false;
+            break;
+        }
+        h.update(buf.data(), (size_t) len);
+        done += len;
+    }
+    platform::close_fd(fd);
+    if (!ok) return false;
+    const auto sum = h.finish();
+    if (std::memcmp(sum.data(), s->sha256, 32) != 0) {
+        err = path_ + ": section '" + name + "' SHA-256 mismatch";
+        return false;
+    }
+    return true;
+}
+
 bool ModelFile::load_meta(std::string& err) {
     if (meta_loaded_) return true;
     std::vector<uint8_t> raw;
     if (!read("meta", raw, err)) return false;
+    if (version_ == kModelVersionV3) {
+        const auto digest = sha256_bytes(raw.data(), raw.size());
+        if (std::memcmp(digest.data(), find("meta")->sha256, digest.size()) != 0) {
+            err = path_ + ": meta section SHA-256 mismatch";
+            return false;
+        }
+    }
     if (!parse_json((const char*) raw.data(), raw.size(), meta_, err)) { err = path_ + ": meta: " + err; return false; }
     if (!meta_.is_object()) { err = path_ + ": meta is not a JSON object"; return false; }
     meta_loaded_ = true;

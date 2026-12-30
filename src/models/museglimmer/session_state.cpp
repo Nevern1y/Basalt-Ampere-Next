@@ -1,6 +1,8 @@
 // src/models/museglimmer/session_state.cpp - a Muse Glimmer session's state out of the forward: the rings' checkpoints, the
 // global layers' cells, the KV pool's growth and trim.
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/phase_budget.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -17,8 +19,11 @@ size_t Session::running_bytes_at(int64_t pos) const {
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (save && stale_) return stale();
-    if (save && (int64_t) hist_.size() - pos > kChunk)
-        return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
+    if (pos < 0 || pos > m_.context()) return {model::Status::Error, "museglimmer: checkpoint outside the context"};
+    const int64_t margin = prompt_chunk(g_);
+    const int64_t written = std::max<int64_t>((int64_t) hist_.size(), tail_pos_ + 1);
+    if (save && written - pos > margin)
+        return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(margin) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "museglimmer: a checkpoint past the session's position"};
     st.head.clear();
     st.regions.clear();
@@ -63,6 +68,15 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     }
     st.stream = stream_;
     return {};
+}
+
+bool Session::rewind_reply(int64_t prefix) {
+    // A linear verification can have written more cells than the batch returned to the
+    // client. Count *all* those writes against the ring margin, not just accepted rows.
+    if (!g_.atx_only || stale_ || tail_pos_ >= 0 || prefix < 1 || prefix > (int64_t) hist_.size() ||
+        (int64_t) hist_.size() - prefix > prompt_chunk(g_)) return false;
+    head_rows_ = 0;
+    return running_restored(prefix, nullptr).ok();
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
@@ -123,18 +137,21 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
+    // Reject an incompatible last layer before touching even the first live cell.
+    const size_t run = (size_t) positions * cell_bytes();
+    const size_t global = (size_t) std::count(g_.swa.begin(), g_.swa.end(), false);
+    if (kv.size() != global || std::any_of(kv.begin(), kv.end(), [&](const auto& layer) {
+            return layer.format != cell_format() || layer.cells != positions || layer.heads != g_.n_kv ||
+                   layer.head_dim != g_.hd || layer.page_size != 1 || layer.k.size() != run || layer.v.size() != run;
+        })) return {model::Status::Error, "museglimmer: a parked conversation has other caches"};
     if (model::Result b = kv_back(positions); !b.ok()) return b;
-    cudaStreamSynchronize(stream_);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || !split_sync())
+        return {model::Status::Error, "museglimmer: a card's stream failed"};
+    tail_pos_ = -1;
     draft_reset(positions);
-    if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
-        const LayerShape s = g_.shape(l);
-        const size_t run = (size_t) positions * cell_bytes();
-        if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != s.n_kv ||
-            kv[i].head_dim != s.hd || kv[i].k.size() < run || kv[i].v.size() < run)
-            return {model::Status::Error, "museglimmer: a parked conversation has other caches"};
         const int64_t cs = caches_[(size_t) l].cs;
         const size_t row = cell_bytes();
         const auto up = [&](void* dev, const core::ConversationBuffer& from) {
@@ -156,16 +173,26 @@ model::Result Session::kv_back(int64_t positions) {
     auto* trace = core::window_trace::active;
     const auto t = trace ? core::window_trace::Clock::now() : core::window_trace::Clock::time_point{};
     auto& sm = m_.streamer();
-    if (sm.loan_bytes() && positions > pooled_[0].backed()) {
+    const uint64_t reserve = !m_.cut().split() && (sm.active() || g_.atx_only) ? m_.card_spare() : 0;
+    if (positions > pooled_[0].backed() && (reserve || sm.loan_bytes())) {
         const uint64_t growth = pooled_[0].growth(positions);
-        if (growth && sm.reclaim_if_needed(m_.projection_room(growth), m_.card_spare() + growth) != cudaSuccess)
+        if (growth && sm.loan_bytes() && sm.reclaim_if_needed(m_.projection_room(growth), reserve + growth) != cudaSuccess)
             return {model::Status::Error, "museglimmer: cannot return projection memory to KV"};
+        // The attach-time quota can outlive the desktop budget. Even returning the last
+        // loan need not cover a new mapping. Refuse before changing any range or graph.
+        if (growth && reserve && platform::gpu_memory_pages()) {
+            const core::PhaseBudget room{core::gpu_placement_budget().spendable, reserve};
+            if (const auto missing = room.shortfall(growth))
+                return {model::Status::Refused, "museglimmer: insufficient VRAM for KV growth (" +
+                        std::to_string(1 + ((missing - 1) >> 20)) + " MiB short beside the " +
+                        std::to_string(reserve >> 20) + " MiB reserve)"};
+        }
     }
     for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
         bool refused = false;
         std::string err;
         const core::OnDevice on(m_.device_of(c));
-        if (!pooled_[(size_t) c].back(positions, m_.kv_pool(c), m_.clear_stream(c), refused, err))
+        if (!pooled_[(size_t) c].back(positions, m_.kv_pool(c), m_.clear_stream(c), refused, err, reserve))
             return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
     }
     if (trace && sm.active()) trace->w.dense.kv_us += core::window_trace::us(t, core::window_trace::Clock::now());

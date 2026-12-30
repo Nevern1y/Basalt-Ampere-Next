@@ -125,8 +125,8 @@ protected:
         if (synced == cudaSuccess) m_.streamer().profile_collect();
         return synced == cudaSuccess;
     }
-    // A split submits the per-card graphs and optional head in split_window; streamed weights run direct so DMA events stay ordered.
-    bool batch_captured() const override { return !m_.cut().split() && !m_.streamer().active(); }
+    // A split submits the per-card graphs and optional head in split_window; streamed or profiled passes run direct.
+    bool batch_captured() const override { return !m_.cut().split() && !m_.streamer().active() && !m_.streamer().profiling(); }
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
@@ -150,11 +150,13 @@ public:
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     int max_verify_window() const override { return m_.verify_rows(); }
-    int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, m_.verify_rows()) : 1; }
+    int max_window() const override {
+        return (m_.has_drafter() || m_.flags().spec >= 2) ? std::clamp(m_.flags().spec, 1, m_.verify_rows()) : 1;
+    }
     int max_neural_path() const override { return m_.has_drafter() ? std::min(g_.draft.block, max_window()) : 1; }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
-    bool streamed_verification() const override { return m_.streamer().active() && max_window() > 1; }
+    bool streamed_verification() const override { return m_.streamer().active() && m_.has_drafter() && max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
@@ -164,17 +166,18 @@ public:
 
     // ---- conversations: the global layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
-    // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
+    // row at `pos` or later reads; the ring holds them up to prompt_chunk(g_) rows past `pos`, including a prepared tail.
     // session_state.cpp
     size_t running_bytes() const override { return running_bytes_at(m_.context()); }
     size_t running_bytes_at(int64_t pos) const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
+    bool rewind_reply(int64_t prefix) override;
 
-    /// The parked cells' format (ConversationKv::format: 3 fp16, 1 E4M3, 4 scaled int8, 5 NVFP4) and a global layer's cell bytes
+    /// Parked cells with the same stride but a different group width must never be restored interchangeably.
     int cell_format() const {
         const KvType t = m_.kv_type();
-        return t == KvType::N4 ? 5 : t == KvType::I8 ? 4 : t == KvType::F8 ? 1 : 3;
+        return t == KvType::I8G32 ? 6 : t == KvType::N4 ? 5 : t == KvType::I8 ? 4 : t == KvType::F8 ? 1 : 3;
     }
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
@@ -184,7 +187,7 @@ public:
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
+    int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_chunk(g_); }
     // A DMA ring has a single producer. Admit the prompt between decode rounds, never on a second host thread.
     int prefill_beside_rows() const override { return m_.beside() ? 1 : std::numeric_limits<int>::max(); }
 
@@ -260,6 +263,7 @@ private:
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: global layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
+    uint64_t graph_gen_ = 0;                           // streamer placement generation bound by graphs_
     std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, including the optional head
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;

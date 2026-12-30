@@ -20,12 +20,14 @@ struct DraftGeometry {
     int conv_kernel = 0, conv_group = 0, rank = 0, top_k = 0;
     float eps = 1e-5f, rope_base = 0.f;
     std::vector<int> targets;   ///< the target layers whose outputs it reads, in its fc's order
+    bool atx = false;           ///< AIT2 matrices, S4G64 convolutions and packed Q4_0 selector tables
 };
 
 struct Geometry {
     bool native = false;   // native GGUF blocks with folded norms and separate attention projections
     bool channel_norm = false;   // per-layer Q/K gain vectors rather than scalar Q and unit K
     bool atx = false;            // prompt scratch for H256 activations
+    bool atx_only = false;       // every projection of every target block uses H256
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv = 0, hd = 0, window = 0;
     float rms_eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.f, rope_base = 5e5f, out_mult = 1.f, softcap = 0.f;
@@ -53,9 +55,10 @@ struct TensorRef {
     std::string name;
     int type = 0;
     std::vector<uint64_t> shape;     ///< GGUF order, innermost first
-    uint64_t offset = 0;             ///< absolute file offset
+    uint64_t offset = 0;             ///< absolute file offset in `part`
     uint64_t bytes = 0;
     std::string section = "gguf";    ///< the pack section holding the tensor
+    uint32_t part = 1;               ///< 1-based backing file part index in ModelFile::part_paths()
     int rate_n = 0;                  ///< STQ_PAIR1 rate n (24..64 even), 0 for other types
 };
 

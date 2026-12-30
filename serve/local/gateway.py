@@ -215,6 +215,7 @@ class Gateway(RequestBody):
                 'max_context': facts.get('context'),
                 'slots': facts.get('slots'),
                 'kv': facts.get('kv'),
+                **{k: facts[k] for k in ('atx_activations', 'lossy') if k in facts},
                 'spec': facts.get('spec'),
                 'drafter': facts.get('drafter') or None,
                 'vision': facts.get('vision'),

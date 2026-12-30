@@ -98,7 +98,7 @@ def identify(path: Path) -> str:
 def _features(args, backend):
     if backend == 'basalt':
         return
-    native = ('expert_profile', 'kv_resident', 'pool_workers', 'adapt_swaps', 'queue_cost', 'short_read',
+    native = ('expert_profile', 'kv', 'atx_activations', 'kv_resident', 'pool_workers', 'adapt_swaps', 'queue_cost', 'short_read',
               'resident_budget_gib', 'ram_reserve_mib')
     flags = [name for name in native if getattr(args, name) not in (None, '')]
     flags += [name for name in ('dm_a3b', 'vram_value', 'q8_index', 'ampere_top8', 'no_branch_cache') if getattr(args, name)]
@@ -165,21 +165,17 @@ def plan(path: Path, options) -> Selection:
     if args.vision == 'on' and 'vision' not in facts['features']:
         raise Problem('unsupported_feature', 'Vision requires a supported processor/projector and backend')
     if fmt == 'basalt':
-        from tools.model_file import ModelFile
-        try:
-            mf = ModelFile(str(path))
-            size_b = mf.total_bytes
-            n_parts = 1 if mf.is_manifest else mf.part_count
-        except (OSError, ValueError):
-            size_b = path.stat().st_size
-            n_parts = 1
-        facts.update(size_bytes=size_b, shards=n_parts, topology='moe' if facts['experts'] else 'dense')
+        facts.update(topology='moe' if facts['experts'] else 'dense')
     elif fmt == 'safetensors':
         facts.update(size_bytes=facts['weight_bytes'])
     facts.setdefault('slots', args.max_running or 1)
     facts.update(schema=1, estimate=True, requested=dict(context=args.max_context or None, slots=args.max_running,
                  spec=args.spec, kv_resident=args.kv_resident, vision=args.vision, gpu=args.gpu,
                  gpu_mode=args.gpu_mode, gpu_share=args.gpu_share))
+    if facts['architecture'] == 'museglimmer':
+        facts['requested']['kv'] = args.kv
+        if 'atx_activations' in facts:
+            facts['requested']['atx_activations'] = args.atx_activations
     facts.update(alias=args.alias, scenario=args.scenario, selection='explicit' if args.backend != 'auto' else 'auto',
                  reason=f'{fmt} container; {backend} implements its local execution path', alternatives=[])
     return Selection(path, args, facts)

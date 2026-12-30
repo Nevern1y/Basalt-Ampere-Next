@@ -78,6 +78,24 @@ int main(int argc, char** argv) {
               "a wider PAIR1 verification has independent space for every target node");
         check(mg::verify_rows(p, 1, 32, true) == mg::kRows,
               "a split does not advertise a wider tree than it can back");
+        mg::LayerWeights layer;
+        using Precision = mg::atx::Activations;
+        layer.q.type = mg::atx::ait2;
+        layer.k.type = mg::atx::ait4;
+        layer.v.type = mg::atx::ai65;
+        layer.attn_gate.type = mg::atx::aif25;
+        layer.o.activations = layer.down.activations = Precision::Int8;
+        for (bool enabled : {true, false}) {
+            for (int window : {2048, 0, 2048}) {
+                layer.sh.window = window;
+                layer.attention_activations(enabled);
+                for (const auto* input : {&layer.q, &layer.attn_gate, &layer.k, &layer.v})
+                    check(input->activations == (enabled && window ? Precision::Int8 : Precision::Fp16),
+                          "mixed ATX Q/gate/K/V must share the global or sliding precision");
+                check(layer.o.activations == Precision::Int8 && layer.down.activations == Precision::Int8,
+                      "attention input precision must not change independent products");
+            }
+        }
         mg::Mat sm;
         check(!sm.present(), "empty Mat is not present");
         sm.stream_id = 0;
@@ -106,6 +124,12 @@ int main(int argc, char** argv) {
         check(bytes(32768, mg::KvType::N4) == (5 + 144 + 65) * page, "NVFP4 keeps the window in FP16 and caps it at the ring");
         check(bytes(8192, mg::KvType::I8) - bytes(4096 + 32, mg::KvType::I8) == 33 * page,
               "only global cells grow after the sliding ring fills");
+        g.native = true;
+        const int cap = (int) mg::ring_cells(g);
+        check(cap % 32 == 0 && cap % 48 == 0 && cap - g.window >= mg::prompt_chunk(g),
+              "one in-flight chunk must not overwrite the previous window before its snapshot");
+        check(bytes(cap + 1, mg::KvType::F16) - bytes(cap, mg::KvType::F16) == page,
+              "the next cell maps only the global layer beyond a native ring");
     }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
@@ -124,12 +148,16 @@ int main(int argc, char** argv) {
             const int block = gg.get("museglimmer.dflash.block_size") ? 16 : 0;
             program::CommonOptions o;
             o.model = pack;
-            check(!a->finish_flags(o).has_value() && o.spec == block && a->planned_spec(o) == block,
-                  "a pack with the drafter runs windows of its block (16) by default, one without plain decode");
+            const auto* fc = gg.find("dflash.fc.0.weight");
+            const int by_default = fc && fc->type == mg::atx::ait2 ? 0 : block;
+            check(!a->finish_flags(o).has_value() && o.spec == by_default && a->planned_spec(o) == by_default,
+                  "a packed ATX drafter is opt-in, older drafters keep their default");
             o.spec_given = true;
-            o.spec = mg::kTreeNodes;
-            check(!a->finish_flags(o).has_value() && o.spec == (block ? mg::kTreeNodes : 0), "maximum target width with a drafter");
-            o.spec = mg::kTreeNodes + 1;
+            const auto* native = gg.get("museglimmer.native_gguf");
+            const int limit = native && native->u ? mg::kRows : mg::kTreeNodes;
+            o.spec = limit;
+            check(!a->finish_flags(o).has_value() && o.spec == (block ? limit : 0), "maximum target width with a drafter");
+            o.spec = limit + 1;
             check(a->finish_flags(o).has_value(), "refuse an extra node before filling the tree arrays");
         }
     }

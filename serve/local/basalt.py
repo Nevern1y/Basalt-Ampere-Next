@@ -233,6 +233,16 @@ def _cold_profile(state, facts):
             stage.replace(path)
     return path
 
+
+def _check_precision(args, pack, adapter):
+    # Reject options the selected backend cannot implement before probing any hardware.
+    muse = pack['arch'] == 'museglimmer'
+    if args.kv is not None and (not muse or args.kv not in adapter['kv']):
+        raise Problem('unsupported_feature', '--kv requires a native Muse Glimmer adapter supporting the requested format')
+    if args.atx_activations is not None and (not muse or args.atx_activations not in pack.get('atx_activations', ())):
+        raise Problem('unsupported_feature', '--atx-activations requires a Muse Glimmer ATX pack and a compatible engine')
+
+
 def _plan(path, args):
     mf = modelfile.ModelFile(str(path))
     meta = modelfile.metadata(mf)
@@ -244,6 +254,7 @@ def _plan(path, args):
     adapter = next((m for m in cap['models'] if m['arch'] == pack['arch'] and m['registered']), None)
     if not adapter:
         raise Problem('not_built', 'Install a Basalt build with this adapter registered')
+    _check_precision(args, pack, adapter)
     sizes = {k: v[1] for k, v in mf.sections.items()}
     kinds, quants, largest_layer = _layout(mf, meta, pack, sizes)
     dialect, tokenizer, features = admission.protocol(meta, modelfile.tokenizer_files(mf))
@@ -296,8 +307,12 @@ def _plan(path, args):
         raise Problem('unsupported_feature', 'Native adapter did not preserve the requested devices or context')
     result['slots'] = answer.get('slots', args.max_running or 1)
     if (result['slots'] != (args.max_running or 1) or answer.get('vision', result['vision']) != result['vision']
-            or (answer['kv'] or 'adapter') != result['kv']):
+            or (answer.get('kv') or 'adapter') != result['kv']):
         raise Problem('unsupported_feature', 'Native adapter changed the slot, vision or KV settings')
+    if answer.get('atx_activations') != result.get('atx_activations'):
+        raise Problem('unsupported_feature', 'Native adapter did not confirm the planned --atx-activations mode')
+    if 'atx_activations' in result and (answer.get('drafter') or '') != result['drafter']:
+        raise Problem('unsupported_feature', 'Native adapter did not confirm the planned DFlash 2 setting')
     if answer['spec'] != result['spec']:
         raise Problem('unsupported_feature', 'Speculation not supported for this pack or window; use --spec 0')
     if 'drafter' in answer:
@@ -311,6 +326,8 @@ def _plan(path, args):
     features.append('json_schema')
     requirements = dict(architecture=pack['arch'], quant=pack['quant'], context=result['context'], devices=cards,
                         host_mib=result['host_mib'], available_mib=available, estimate=True)
+    if pack['arch'] == 'museglimmer':
+        requirements.update((k, result[k]) for k in ('kv', 'atx_activations', 'spec', 'drafter') if k in result)
     for card in cards:
         room = min(card['free_mib'], card['capacity_mib'])
         if card['load_mib'] > room:
@@ -321,6 +338,12 @@ def _plan(path, args):
         raise Problem('insufficient_ram', f"Need {result['host_mib']} MiB RAM; {available} available. Try --scenario low-ram or a shorter context",
                       details=requirements)
     warnings = list(answer.get('notes') or [])
+    if result.get('atx_activations') == 'int8':
+        warnings.append('ATX INT8 activations may produce different tokens from FP16.')
+    if answer.get('lossy'):
+        result['lossy'] = answer['lossy']
+    if mf.is_manifest:
+        result['external_section_bytes'] = sum(size for name, (_, size, _) in mf.sections.items() if mf.section_parts[name] > 1)
     if pack['arch'] == 'museglimmer' and modelfile.stq_prompt_q8(mf.sections):
         warnings.append('Experimental STQ INT8 prefill: extra VRAM per card, and tokens may differ from FP16.')
     if answer.get('warning'):
@@ -336,6 +359,7 @@ def _plan(path, args):
     warnings.append('Admission estimate only: CUDA workspace, graph capture and tier placement are finalized at load.')
     return dict(backend='basalt', format='basalt', architecture=pack['arch'], version=cap['version'],
                 build_archs=cap['build_archs'], format_version=mf.version, name=meta.get('name') or pack['model'],
+                size_bytes=mf.total_bytes, shards=1 if mf.is_manifest else mf.part_count,
                 adapter=adapter, mtp=pack['mtp'], dflash2=pack['dflash2'],
                 artifact_id=modelfile.artifact_id(mf), layers=pack['layers'], width=pack['width'],
                 quant=pack['quant'], tensor_types=kinds, expert_type_ids=quants, profile_digest=digest,

@@ -32,9 +32,10 @@
 namespace basalt::models::museglimmer {
 
 struct DraftLayer {
-    Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released (or native GGUF)
+    Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released (or native GGUF / ATX AIT2)
     StqMat stq_gate, stq_up, stq_down;                   ///< Optional STQ_PAIR1 FFN compression for compact VRAM footprint
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
+    const uint8_t *conv_a_s4 = nullptr, *conv_f_s4 = nullptr;  ///< S4G64_TEST [4 E / group][E]: quantized conv projections
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
 };
@@ -44,7 +45,8 @@ struct DraftWeights {
     Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E]
     const float *hidden_norm = nullptr, *norm = nullptr;
     const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
-    const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
+    const void *pred = nullptr, *succ = nullptr;          ///< BF16 or packed Q4_0 [vocab][rank]
+    bool q4_selector = false;
     std::vector<DraftLayer> layers;
     bool has_stq = false;
     uint64_t bytes = 0;
@@ -156,6 +158,11 @@ struct DraftOps {
         kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
             const int64_t dyn = ld_dyn();
+            const uint8_t* s4 = (k == spec::dflash2::Kind::ConvA) ? L.conv_a_s4 : L.conv_f_s4;
+            if (s4 != nullptr) {
+                atx::s4g64_product(s4, a, true, g.n_embd, (int) dyn, R, y, (int) dyn, ws.partial, s);
+                return;
+            }
             c.fmt = kernels::wgemm::Format::Bf16;
             c.K = g.n_embd;
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
@@ -174,6 +181,13 @@ struct DraftOps {
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (atx::supported(L.q.type) && atx::supported(L.k.type) && atx::supported(L.v.type)) {
+            const auto x = atx::rotate_input(a, true, g.n_embd, R, ws.partial, s, L.q.activations);
+            atx::product_rotated(L.q.type, L.q.w, x, (int) L.q.rows, q, (int) L.q.rows, false, s);
+            atx::product_rotated(L.k.type, L.k.w, x, (int) L.k.rows, k, (int) L.k.rows, false, s);
+            atx::product_rotated(L.v.type, L.v.w, x, (int) L.v.rows, v, (int) L.v.rows, false, s);
+            return;
+        }
         if (L.q.native()) {
             native_product(L.q, a, q, R, ws, s);
             native_product(L.k, a, k, R, ws, s);
@@ -207,6 +221,12 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (atx::supported(L.k.type) && atx::supported(L.v.type)) {
+            const auto x = atx::rotate_input(a, true, g.n_embd, n, ws.partial, s, L.k.activations);
+            atx::product_rotated(L.k.type, L.k.w, x, (int) L.k.rows, k, (int) L.k.rows, false, s);
+            atx::product_rotated(L.v.type, L.v.w, x, (int) L.v.rows, v, (int) L.v.rows, false, s);
+            return;
+        }
         if (L.k.native()) {
             native_product(L.k, a, k, n, ws, s);
             return native_product(L.v, a, v, n, ws, s);

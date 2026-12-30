@@ -1,5 +1,8 @@
 #pragma once
 #include "basalt/core/diag.hpp"
+#include "basalt/log.hpp"
+#include <cerrno>
+#include <system_error>
 #include "basalt/platform/file.hpp"
 #include <algorithm>
 #include <array>
@@ -96,7 +99,7 @@ public:
         if (!d.profile || d.draft_log.empty()) return;
         file = basalt::platform::open_file_utf8(d.draft_log + ".jsonl", "a");
         if (file) entries.reset(new Entry[capacity]);
-        else std::perror("basalt: opening window trace");
+        else log::warn("basalt", "opening window trace: %s", std::generic_category().message(errno).c_str());
     }
     WindowTrace* begin(long long pos, int width) {
         active = nullptr;
@@ -176,7 +179,8 @@ public:
         flush();
         std::fprintf(file, "{\"end_request\":true,\"windows\":%d,\"dropped\":%d,\"dropped_layers\":%d}\n", written, dropped, lost_layers);
         const bool error = std::ferror(file) != 0;
-        if (std::fclose(file) || error) std::perror("basalt: writing window trace");
+        if (std::fclose(file)) log::warn("basalt", "closing window trace: %s", std::generic_category().message(errno).c_str());
+        else if (error) log::warn("basalt", "writing window trace failed; output is incomplete");
     }
 };
 } // namespace basalt::core::window_trace

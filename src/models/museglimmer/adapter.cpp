@@ -13,6 +13,9 @@
 #include "models/museglimmer/split.hpp"
 #include "pretok_cased.hpp"
 
+#include <charconv>
+#include <string_view>
+
 namespace basalt::models::museglimmer {
 namespace {
 
@@ -66,14 +69,30 @@ public:
     int max_slots() const override { return kMaxSlots; }
     int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool ? kMaxSlots : 1; }
     // --kv: attention caches as fp16 (default), fp8, int8 or nvfp4; --spec, --suffix-draft, --draft-log: drafter windows
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
+    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (a == "--kv") {
             o.kv = args.next("--kv");
-        } else if (a == "--spec") {
-            o.spec = std::atoi(args.next("--spec"));
-            o.spec_given = true;
-        } else if (a == "--suffix-draft") {
-            o.suffix_draft = std::atoi(args.next("--suffix-draft"));
+        } else if (a == "--atx-activations") {
+            o.atx_activations = args.next("--atx-activations");
+            if (o.atx_activations != "fp16" && o.atx_activations != "int8") {
+                basalt::log::error("basalt museglimmer", "--atx-activations: fp16 or int8");
+                code = 2;
+            }
+        } else if (a == "--spec" || a == "--suffix-draft") {
+            const std::string_view raw = args.next(a.c_str());
+            int n = 0;
+            const auto end = raw.data() + raw.size();
+            const auto parsed = std::from_chars(raw.data(), end, n);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || n < 0) {
+                basalt::log::error("basalt museglimmer", "%s needs a non-negative integer", a.c_str());
+                code = 2;
+            } else if (a == "--spec") {
+                o.spec = n;
+                o.spec_given = true;
+            } else {
+                o.suffix_draft = n;
+                o.suffix_draft_given = true;
+            }
         } else if (a == "--profile") {
             core::diagnostics().profile = true;
         } else if (a == "--draft-log") {
@@ -83,24 +102,35 @@ public:
         }
         return true;
     }
-    // The default is the neural block, not the target's wider tree/lookup capacity.
-    int planned_spec(const program::CommonOptions& o) const override {
-        if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
-        return draft_block(o.model);
-    }
+    int planned_spec(const program::CommonOptions& o) const override { return o.spec >= 2 ? o.spec : 0; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (o.kv.empty()) o.kv = "fp16";
         if (o.kv != "fp16" && o.kv != "fp8" && o.kv != "int8" && o.kv != "nvfp4") {
             basalt::log::error("basalt museglimmer", "--kv %s: the attention caches are fp16 (the default), fp8, int8 or nvfp4", o.kv.c_str());
             return 2;
         }
-        const int block = draft_block(o.model);
-        if (o.spec_given && (o.spec < 0 || o.spec > kTreeNodes)) {
-            basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kTreeNodes);
+        if (o.atx_activations == "int8")
+            o.lossy.push_back({"--atx-activations=int8", "quantizes rotated activations except global Q/gate/K/V; logits and tokens may change"});
+        core::ModelFile file;
+        std::string err;
+        const auto* kv = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
+        const auto* size = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
+        const auto* native = kv ? kv->get("museglimmer.native_gguf") : nullptr;
+        const int block = size ? std::min(kRows, (int) size->num()) : 0;
+        const bool lookup_only = !block && o.suffix_draft_given && o.suffix_draft > 0;
+        const int limit = lookup_only || (native && native->b) ? kRows : kTreeNodes;
+        if (o.spec_given && (o.spec < 0 || o.spec > limit)) {
+            basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d for this target", o.spec, limit);
             return 2;
         }
-        if (!o.spec_given) o.spec = block;
-        if (o.spec >= 2 && block == 0) {
+        if (!o.spec_given) {
+            const auto* tensors = kv ? file.meta().get("tensors") : nullptr;
+            const auto* fc = tensors ? tensors->get("dflash.fc.0.weight") : nullptr;
+            const auto* type = fc ? fc->get("type_id") : nullptr;
+            // An ATX drafter competes with the target for resident pages. Never enable it implicitly.
+            o.spec = lookup_only ? kRows : type && type->num() == atx::ait2 ? 0 : block;
+        }
+        if (o.spec >= 2 && !block && !lookup_only && o.spec_oracle.empty()) {
             basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);
             o.spec = 0;
         }
@@ -115,14 +145,6 @@ public:
 
 private:
     static constexpr int kMaxSlots = 64;
-    // The drafter's trained block width when the pack holds one, else 0.
-    static int draft_block(const std::string& path) {
-        core::ModelFile file;
-        std::string err;
-        const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
-        const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
-        return n ? std::min(kRows, (int) n->num()) : 0;
-    }
 };
 
 }  // namespace

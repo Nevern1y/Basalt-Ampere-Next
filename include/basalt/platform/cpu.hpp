@@ -51,6 +51,9 @@ std::vector<std::vector<int>> cpu_l3_groups();
 /// Pins `th` to the listed logical processors. False on failure or where the OS does not expose per-set pinning.
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
 
+/// Give desktop work priority over the calling compute worker on Windows. Does not affect the host or affinity.
+void set_compute_worker_priority();
+
 /// The logical processor the calling thread is running on, or -1 when unknown.
 int current_cpu();
 

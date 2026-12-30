@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from model_file import ModelFile  # noqa: E402
 from serve.models import chat_protocol, dialect_for  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
+from serve.util.paths import filesystem_path  # noqa: E402
 
 VISION_EXE = "basalt-vision"
 # llama.cpp's sampling keys in the GGUF metadata -> the request field each one defaults
@@ -46,7 +47,8 @@ def cache_dir(mf: ModelFile, spec: ModelSpec, engine: str) -> Path:
              spec.engine_words, spec.gpu, spec.vision, os.environ.get("CUDA_VISIBLE_DEVICES")]
     if stq_prompt_q8(mf.sections):
         facts.append('stq-prompt-q8')  # a saved FP16 prefix must not supply INT8 activations or vice versa
-    return cache_root() / hashlib.sha256(json.dumps(facts).encode()).hexdigest()
+    directory = cache_root() / hashlib.sha256(json.dumps(facts).encode()).hexdigest()
+    return filesystem_path(directory)
 
 
 def checked_section(mf: ModelFile, name: str, limit: int) -> bytes:

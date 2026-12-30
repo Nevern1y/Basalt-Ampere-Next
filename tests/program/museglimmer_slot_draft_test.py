@@ -65,7 +65,7 @@ def _read_reply(eng, limit, *, cancel=False):
 def _check_cancel(eng, trace, prompt):
     start = trace.stat().st_size
     eng.send(f'BGEN 0 80 {prompt}')
-    _, _, _, windows = _read_reply(eng, 80, cancel=True)
+    tokens, _, _, windows = _read_reply(eng, 80, cancel=True)
     # Inspect the fresh R now, before another command or QUIT could flush stale windows.
     with trace.open('rb') as log:
         log.seek(start)
@@ -75,6 +75,14 @@ def _check_cancel(eng, trace, prompt):
     logged = sum(r.startswith(b'W ') for r in records)
     if logged != windows:
         raise AssertionError(f'BSTOP: last request logged {logged} windows, DONE + BDONE reported {windows}')
+    # The transport may have already delivered a multi-ID window. Keep one ID and
+    # replace the rest; an ATX ring still backs that exact prefix, including the anchor.
+    if 'atx_activations' in eng.info:
+        kept = prompt + ',' + str(tokens[0])
+        eng.send(f'BGEN 0 3 {kept},954')
+        _, _, reused, _ = _read_reply(eng, 3)
+        if reused is None or reused < len(kept.split(',')) - 1:
+            raise AssertionError(f'cancelled BT discarded the client prefix: reused={reused}')
 
 
 def main(engine):
@@ -96,6 +104,7 @@ def main(engine):
         log = Path(folder) / 'engine.log'
         trace = Path(folder) / 'draft.log'
         eng = Engine([*base, '--serve', '--max-running', '1', '--max-context', '4096', '--spec', '16',
+                      '--vram-reserve-mib', '1152', '--ram-reserve-mib', '4096', '--reproducible',
                       '--kv', 'int8', '--prompt-cache', '2', '--draft-log', str(trace)], log)
         try:
             if 'dense streamer:' not in log.read_text(encoding='utf-8'):

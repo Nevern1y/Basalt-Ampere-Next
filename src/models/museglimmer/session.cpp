@@ -32,18 +32,30 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
         s.act_h = a(std::max<size_t>(wg::act_bytes(g.n_ff), (size_t) std::max<int64_t>(R, kRows) * g.n_ff * 2));
     }
     const int64_t attn_scratch = (int64_t) attn_scratch_floats(kRows, g.n_head, g.hd);
-    // ZHA can use the split-attention scratch for PAIR1's FP32 input rows.
-    s.attn_scr = f(attn_scratch);
-    s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
+    // The raw head runs after the last attention merge. Its input workspace and output
+    // must be disjoint, but both may reuse attention scratch in a plain ATX forward.
+    const bool share = g.atx_only && !drafter;
+    const int64_t head_floats = head ? R * g.vocab_rows() : 0;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) R * (kTreeSlots + 1) * 4);
     if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, blog ? R : kRows, a);   // (the drafter runs on the main card)
-    window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
+    window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8, drafter, (int) R);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
-    s.ws.partial_floats *= (size_t) groups;
+    // The native workspace already includes every row. Only window_gemm's per-group
+    // partial sums/tickets must be multiplied for a shared batch.
+    if (!share) s.ws.partial_floats *= (size_t) groups;
     s.ws.tickets_n *= (size_t) groups;
-    if (s.ws.partial_floats) s.ws.partial = f((int64_t) s.ws.partial_floats);
+    if (share) {
+        const auto partial = (int64_t) s.ws.partial_floats;
+        s.attn_scr = f(std::max(attn_scratch, head_floats + partial));
+        s.hraw = head ? s.attn_scr : nullptr;
+        s.ws.partial = a.base ? s.attn_scr + head_floats : nullptr;  // dry run has no backing
+    } else {
+        s.attn_scr = f(attn_scratch);
+        s.hraw = head ? f(head_floats) : nullptr;
+        if (s.ws.partial_floats) s.ws.partial = f((int64_t) s.ws.partial_floats);
+    }
     if (s.ws.tickets_n) {
         s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
     }
@@ -71,6 +83,19 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
     ds->tree_scale = (float*) a(2 * kTreeNodes * 4);
 }
 
+// Carve buffers from one 256-byte-aligned allocation so Shared::init and attach_bytes agree without per-buffer rounding.
+struct SharedCarve {
+    uint8_t* base = nullptr;
+    size_t at = 0;
+    void* operator()(size_t bytes) {
+        alignas(16) static uint8_t mark[16];
+        at = (at + 255) & ~(size_t) 255;
+        void* p = base ? static_cast<void*>(base + at) : static_cast<void*>(mark);
+        at += std::max<size_t>(bytes, 16);
+        return p;
+    }
+};
+
 }  // namespace
 
 uint64_t native_prompt_bytes(int device) {
@@ -82,50 +107,57 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     const bool use_draft = drafter && g.draft.layers > 0;
     const bool stq_scr = pack.has_stq;  // open_pack includes STQ drafter tensors
     uint64_t sum = 0;
+    {
+        Shared s;
+        SharedCarve main;
+        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, main, true, use_draft, stq_scr, pack.mx8);
+        sum += core::cuda_malloc_bytes(std::max<size_t>(main.at, 256));
+        if (sessions > 1 && !streamed) {
+            SharedCarve side;
+            lay_shared(s, g, kRows, false, side, true, use_draft, stq_scr, pack.mx8);
+            sum += core::cuda_malloc_bytes(std::max<size_t>(side.at, 256));
+        }
+    }
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, prompt_stage_cells(g, kv, context), pack.mx8));
+    if (g.native && !g.atx_only) sum += native_prompt_bytes(-1);
+    int32_t* pick = nullptr;
+    float* lp = nullptr;
+    DraftState ds;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
         sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
         return mark;
     };
-    {
-        Shared s;
-        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, stq_scr, pack.mx8);
-        if (sessions > 1 && !streamed) lay_shared(s, g, kRows, false, count, true, use_draft, stq_scr, pack.mx8);
-    }
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0, pack.mx8));
-    if (g.native) sum += native_prompt_bytes(-1);
-    int32_t* pick = nullptr;
-    float* lp = nullptr;
-    DraftState ds;
     for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, use_draft ? &ds : nullptr, g, rows, count);
     return sum;
 }
 
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8) {
-    uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
-    const auto count = [&](size_t bytes) -> void* {
-        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
-        return mark;
-    };
     Shared s;
-    lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq, mx8);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, 0, mx8));
+    SharedCarve carve;
+    lay_shared(s, g, window_rows(sessions), false, carve, false, false, has_stq, mx8);
+    return core::cuda_malloc_bytes(std::max<size_t>(carve.at, 256)) +
+           core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, 0, mx8));
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
     R = rows;
-    bool ok = true;
-    auto a = [&](size_t bytes) -> void* {
-        void* p = nullptr;
-        if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 256)) != cudaSuccess) {
-            ok = false;
-            return nullptr;
-        }
-        bufs.push_back(p);
-        return p;
-    };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq || m.drafter_has_stq(), m.pack().mx8);
+    const bool batch_logits = main && m.sessions() > 1;
+    const bool stq_scr = m.pack().has_stq || m.drafter_has_stq();
+    SharedCarve dry;
+    lay_shared(*this, m.geo(), R, batch_logits, dry, head, m.has_drafter(), stq_scr, m.pack().mx8);
+    void* base = nullptr;
+    bool ok = cudaMalloc(&base, std::max<size_t>(dry.at, 256)) == cudaSuccess;
+    if (ok) {
+        bufs.push_back(base);
+        SharedCarve bind{static_cast<uint8_t*>(base)};
+        lay_shared(*this, m.geo(), R, batch_logits, bind, head, m.has_drafter(), stq_scr, m.pack().mx8);
+    }
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for the shared forward arena";
+        return false;
+    }
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {

@@ -10,6 +10,7 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -45,6 +46,26 @@ int main(int argc, char** argv) {
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
         return 77;
+    }
+    // A pool may have logical room even when another application has taken the
+    // physical headroom. Reject the new extent, not the already committed prefix.
+    if (core::vmm::supported()) {
+        core::SharedKvPool shared;
+        core::PooledKv kv;
+        std::string err;
+        bool refused = false;
+        const auto page = core::vmm::granularity();
+        shared.pool.set_budget(2 * page);
+        auto* base = static_cast<uint8_t*>(kv.add(page, 2, err));
+        if (!base || !kv.back(1, shared, nullptr, refused, err)) return 1;
+        const uint8_t marker = 93;
+        check(cudaMemcpy(base, &marker, 1, cudaMemcpyHostToDevice) == cudaSuccess, "seed committed KV prefix");
+        check(!kv.back(2, shared, nullptr, refused, err, UINT64_MAX) && refused && err.find("reserve") != std::string::npos &&
+                  shared.pool.taken() == page && kv.backed() == 1 && kv.usable(), "a physical reserve refusal does not leak quota");
+        uint8_t result = 0;
+        check(kv.back(2, shared, nullptr, refused, err) && shared.pool.taken() == 2 * page &&
+                  cudaMemcpy(&result, base, 1, cudaMemcpyDeviceToHost) == cudaSuccess && result == marker,
+              "retry after pressure retains the previous KV cells");
     }
     // Counting the shared workspace queries the device's window GEMM occupancy.
     {
@@ -151,6 +172,32 @@ int main(int argc, char** argv) {
         check(place(1, false).weights.fits, "native solo fits at the complete working-set boundary");
         --budget.vram_free;
         check(!place(1, false).weights.fits, "native solo never pays loader overhead out of the user's VRAM reserve");
+        g.atx_only = true;
+        g.hd = 128;
+        const auto short_read = mg::PromptPath::bytes(g, false);
+        const auto fixed_bytes = mg::attach_bytes(synthetic, 65536, mg::KvType::F16, 1, false);
+        for (auto fmt : {mg::KvType::I8, mg::KvType::I8G32}) {
+            check(mg::attach_bytes(synthetic, 1048576, fmt, 1, false) == fixed_bytes &&
+                      mg::attach_bytes(synthetic, 65536, fmt, 1, false) == fixed_bytes,
+                  "INT8 tiles use no per-position scratch beyond the actual K/V cells");
+        }
+        const auto attention = mg::attn_scratch_floats(mg::kRows, g.n_head, g.hd) * sizeof(float);
+        const auto head = (uint64_t) mg::kRows * g.n_vocab * sizeof(float);
+        check(fixed_bytes < short_read + attention + head, "ATX attention and head share one decode workspace");
+        const auto compact = [&](int cells) { return mg::PromptPath::bytes(g, false, false, cells); };
+        check(compact(32768) == short_read, "compact K/V overlap dead ATX scratch at 32K");
+        g.context_length = 65536;
+        const int boundary = (int) mg::PromptPath::idle_stage_cells(g);
+        check(boundary > 32768 && boundary < g.context_length && compact(boundary) == short_read &&
+                  compact(boundary + 1) == short_read + 1024,
+              "registration reports exactly the last compact cell that fits the existing workspace");
+        const auto live = 2ull * mg::kChunk * sizeof(int32_t) + 256ull * (6656 + 4 * 4096 + 2 * 256) * sizeof(float);
+        check(compact(65536) == live + (64ull << 20) && compact(65537) == compact(65536) + 1024,
+              "the final cell extends both live staging planes without overwriting the last projection");
+        g.draft.layers = 5;
+        g.draft.atx = true;
+        check(mg::PromptPath::bytes(g, true, false, 65536) == compact(65536) + 256ull * g.n_embd * sizeof(float),
+              "the draft sum survives attention on compact long prefixes");
     }
     const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
     bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the frozen tokens' NVFP4
@@ -163,6 +210,8 @@ int main(int argc, char** argv) {
     req.paths = {pack};
     req.max_context = 1024;
     req.sessions = 1;
+    req.vram_reserve_given = true;
+    req.vram_reserve_mib = 1024;
     if (argc > 2) {
         req.vision = true;
         req.max_context = 65536;
@@ -353,6 +402,29 @@ int main(int argc, char** argv) {
                   "mixed tail has all the ordinary logits bits at " + std::to_string(size));
             check(loaded.streamer().stats().passes == before + (prepared ? 1 : 2), "only eligible rows save a target pass");
             check(mixed.decode_tail(row).status == model::Status::Refused, "consuming the prepared row twice is refused");
+        }
+    }
+    if (loaded.geo().atx_only) {
+        auto& paired = dynamic_cast<model::PromptTailSession&>(s);
+        for (int count : {1, 14, 15, 16, 17, 254, 255, 256, 257}) {
+            text.resize((size_t) count + 1);
+            for (int i = 0; i <= count; ++i) text[i] = 1000 + i * 71;
+            read(0, count);
+            const auto prefix = save_state(count);
+            int32_t normal = -1, got = -1;
+            window(&text.back(), 1, count, normal, &whole);
+            model::PrefillRequest pre;
+            pre.tokens = text.data(); pre.n_tokens = pre.total_tokens = count;
+            bool prepared = false;
+            check(paired.prefill_tail(pre, text.back(), prepared).ok() && prepared == (count < 16 || count == 257),
+                  "ATX tail must stay within a BF16 decode window");
+            check(prefix == save_state(count), "ATX prepared tail changed a checkpoint");
+            model::DecodeRequest row;
+            row.tokens = &text.back(); row.pos = count; row.n_tokens = 1; row.next_token = &got; row.logits = cut.data();
+            const auto result = prepared ? paired.decode_tail(row) : s.decode_window(row);
+            check(result.ok() && normal == got && !std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)),
+                  "ATX last token: all logits agree with unfused execution");
+            check(paired.decode_tail(row).status == model::Status::Refused, "ATX prepared row is consumed exactly once");
         }
     }
     if (req.kv == "zha") {

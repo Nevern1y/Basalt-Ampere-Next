@@ -17,11 +17,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 
 model::Result Session::prefill_tail(const model::PrefillRequest& r, int32_t token, bool& prepared) {
     prepared = false;
-    // The last row retains ordinary one-row decode arithmetic. Only a fully PAIR1 target
-    // supports co-scheduling all five projections; a mixed-format pack stays on its old path.
-    const bool eligible = alone() && m_.streamer().active() && !m_.cut().split() && !r.beside && !r.others &&
-                          !r.more && !r.yield && r.n_tokens > 0 && r.pos + r.n_tokens < m_.context() &&
-                          m_.mixed_prompt();
+    // A short ATX prefix already uses BF16 decode rows. The prepared row must fit in
+    // the same window. Longer FP32 prompt tiles must not acquire decode rounding.
+    const auto last = (r.pos + r.n_tokens - 1) % prompt_chunk(g_);
+    const bool short_atx = g_.atx_only && last < kRows && std::min<int64_t>(r.n_tokens, last + 1) < m_.verify_rows();
+    const bool eligible = alone() && !m_.cut().split() && !r.beside && !r.others && !r.more && !r.yield &&
+                          r.n_tokens > 0 && r.pos + r.n_tokens < m_.context() &&
+                          (short_atx || (m_.streamer().active() && m_.mixed_prompt()));
     return prefill(r, eligible ? &token : nullptr, prepared);
 }
 

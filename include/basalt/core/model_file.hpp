@@ -102,6 +102,8 @@ public:
     /// The section as a range of its backing file; an empty range when there is no such section.
     FileRange range(const std::string& name) const;
     bool read(const std::string& name, std::vector<uint8_t>& out, std::string& err) const;
+    /// Streams `name` from its backing file and checks its SHA-256 against the section table.
+    bool verify_section(const std::string& name, std::string& err) const;
 
     /// Parses the `meta` section (once).
     bool load_meta(std::string& err);

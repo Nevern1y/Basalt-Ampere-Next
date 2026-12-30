@@ -164,6 +164,40 @@ void write_format(int rows) {
     for (void* x : {(void*) dq, (void*) dk, (void*) dv, (void*) dout, (void*) dp, (void*) ck_, (void*) cv_, (void*) dlo, (void*) dhi}) cudaFree(x);
 }
 
+// The next 32 channels can be much smaller than an adjacent outlier. Recover their
+// signed codes with no growth of the cell, even across a wrap with implicit stride.
+void scaled_bytes(mg::KvType type, int width) {
+    constexpr int cap = 4, rows = 3, codes = KV * HD, bytes = 272;
+    static_assert(mg::kv_cell_bytes(mg::KvType::I8G32, KV, HD) == bytes);
+    static_assert(mg::kv_cell_bytes(mg::KvType::I8, KV, HD) == bytes);
+    std::vector<float> q(rows * H * HD, 1.f), k(rows * codes, 1.f), v(rows * codes);
+    std::vector<int32_t> pos{3, 4, 5};
+    std::vector<uint8_t> blank(cap * bytes, 0xA5), expected = blank;
+    for (int r = 0; r < rows; ++r) {
+        auto* cell = expected.data() + (pos[r] % cap) * bytes;
+        for (int i = 0; i < codes; i += width) {
+            const float scale = i == 0 && r == 1 ? 0.f : std::ldexp(1.f, (i / width + r) % 8 - 8);
+            const auto bits = __half_as_ushort(__float2half_rn(scale));
+            std::memcpy(cell + codes + i / width * 2, &bits, 2);
+            for (int j = 0; j < width; ++j) {
+                const int code = j == 0 ? -127 : j == width - 1 ? 127 : j - 16;
+                v[r * codes + i + j] = code * scale;
+                cell[i + j] = scale == 0 ? 0 : (uint8_t) code;
+            }
+        }
+    }
+    auto* dq = up(q); auto* dk = up(k); auto* dv = up(v); auto* dp = up(pos);
+    auto* kc = up(blank); auto* vc = up(blank);
+    mg::Prep p;
+    p.q = p.q_out = dq; p.k = dk; p.v = dv; p.pos = dp;
+    p.ldq = H * HD; p.ldk = p.ldv = codes;
+    p.sh.n_head = H; p.sh.n_kv = KV; p.kv_type = type;
+    p.kv.c[0] = {kc, vc, cap};
+    mg::attn_prep(p, rows, nullptr);
+    check(down(vc, blank.size()) == expected, "INT8: distinguish adjacent scales, preserve padding, zero group and unvisited cell");
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dp); cudaFree(kc); cudaFree(vc);
+}
+
 // ---- the decode attention over a random NVFP4 cache against the same values held as fp16
 void decode(int rows, int window, int pos0) {
     constexpr int cap = 8192;
@@ -210,7 +244,7 @@ void decode(int rows, int window, int pos0) {
     mg::attn_decode(a, rows, nullptr);
     // each row alone over the NVFP4 cache
     a.kv_type = mg::KvType::N4;
-    a.kv.c[0].k = d4k, a.kv.c[0].v = d4v, a.kv.c[0].cs = a.kv.c[0].vcs = cb;
+    a.kv.c[0].k = d4k, a.kv.c[0].v = d4v, a.kv.c[0].cs = a.kv.c[0].vcs = 0;   // implicit stride must include scales
     for (int r = 0; r < rows; ++r) {
         mg::Attn o = a;
         o.q = dq + (size_t) r * H * HD, o.pos = dp + r, o.gate = dg + (size_t) r * H * HD, o.act = one + (size_t) r * H * HD;
@@ -309,11 +343,13 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
         uint8_t* kp = kc.data() + (size_t) c * stride;
         uint8_t* vp = vc.data() + (size_t) c * stride;
         for (int64_t i = 0; i < cb; ++i) kp[i] = (uint8_t) bd(g), vp[i] = (uint8_t) bd(g);
-        if (kt == mg::KvType::I8) {
-            const uint16_t sc = __half_as_ushort(__float2half(0.02f));
+        if (mg::scaled_i8(kt)) {
             auto* sk = reinterpret_cast<uint16_t*>(kp + KV * HD);
             auto* sv = reinterpret_cast<uint16_t*>(vp + KV * HD);
-            for (int i = 0; i < KV * (HD / mg::kKvGroup); ++i) sk[i] = sv[i] = sc;
+            for (int i = 0; i < KV * (HD / mg::i8_group(kt)); ++i) {
+                sk[i] = __half_as_ushort(__float2half(0.004f * (i + 1)));
+                sv[i] = __half_as_ushort(__float2half(0.003f * (i + 2)));
+            }
         } else if (kt == mg::KvType::N4) {
             uint8_t* sk = kp + KV * (HD / 2);
             uint8_t* sv = vp + KV * (HD / 2);
@@ -414,6 +450,8 @@ int main(int argc, char** argv) {
         return 77;
     }
     for (int rows : {1, 7, 40}) write_format(rows);
+    scaled_bytes(mg::KvType::I8, 64);
+    scaled_bytes(mg::KvType::I8G32, 32);
     for (int rows : {1, 3, 4, 16})
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000}) decode(rows, window, pos0);
@@ -421,11 +459,14 @@ int main(int argc, char** argv) {
     prompt(2048, 300);
     prompt(3000, 777);
     struct Case { mg::KvType kt; const char* label; };
-    for (const Case c : {Case{mg::KvType::I8, "int8"}, Case{mg::KvType::N4, "nvfp4"}, Case{mg::KvType::F8, "fp8"}}) {
+    for (const Case c : {Case{mg::KvType::I8, "int8"}, Case{mg::KvType::I8G32, "int8-g32"},
+                         Case{mg::KvType::N4, "nvfp4"}, Case{mg::KvType::F8, "fp8"}}) {
         prompt_staged_bitwise(c.kt, c.label, 0, 4096 + 256, 4096, 256, "global strided");
         prompt_staged_bitwise(c.kt, c.label, 0, 6144, 4096, 2048, "global, a whole chunk");
         prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 4093, 99, "sliding ring wrap");
         prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 0, 129, "short ring partial tile");
+        prompt_staged_bitwise(c.kt, c.label, 2048, 2304, 4607, 256, "native two wraps, alternating FP16 stages");
+        prompt_staged_bitwise(c.kt, c.label, 0, 8193, 7938, 255, "single mapped cell in the final tile");
     }
     if (argc > 1 && std::string(argv[1]) == "--bench")
         for (const int64_t keys : {16384, 65536, 131072}) bench(mg::KvType::I8, "int8", keys), bench(mg::KvType::N4, "nvfp4", keys);

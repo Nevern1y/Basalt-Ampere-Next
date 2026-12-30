@@ -47,7 +47,7 @@ class Library:
             return dict(current, items=items, transfer=self.transfer, downloads=self.args.allow_downloads,
                         examples=hub.EXAMPLES, backends=['auto', *RUNNERS.values()], scenarios=SCENARIOS,
                         defaults={key: getattr(self.args, key) for key in ('alias', 'backend', 'scenario', 'gpu', 'gpu_mode',
-                                  'gpu_share', 'max_context', 'max_running', 'spec', 'vision')})
+                                  'gpu_share', 'max_context', 'max_running', 'spec', 'vision', 'kv', 'atx_activations')})
 
     def _selection(self, data):
         key = data.get('id')
@@ -75,6 +75,12 @@ class Library:
                 value = data[field]
                 if value is not None and (type(value) is not int or not low <= value <= high):
                     raise Problem('invalid_request', f'Invalid {field}')
+                setattr(args, field, value)
+        for field, modes in (('kv', ('fp16', 'int8', 'fp8', 'nvfp4')), ('atx_activations', ('fp16', 'int8'))):
+            if field in data:
+                value = data[field]
+                if value is not None and value not in modes:
+                    raise Problem('invalid_request', f'Invalid --{field.replace("_", "-")} mode')
                 setattr(args, field, value)
         if 'vision' in data:
             if data['vision'] not in ('auto', 'on', 'off'):

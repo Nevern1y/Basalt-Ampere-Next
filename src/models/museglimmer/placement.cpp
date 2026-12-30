@@ -31,7 +31,7 @@ Placement plan_placement(const Pack& pack, const model::LoadRequest& req, int64_
         Placement p;
         p.slots = slots;
         p.rows = verify_rows(pack, slots, draft ? req.spec : 0, false, streamed);
-        const uint64_t graphs = streamed ? 0 : kSessionGraphs;
+        const uint64_t graphs = streamed && !g.atx_only ? 0 : kSessionGraphs;
         const auto backing = [&](int64_t positions) {
             return pool_bytes(g, kv, positions, draft, p.rows, gran, 0, g.n_layers) + graphs;
         };

@@ -5,11 +5,170 @@
 
 #include "basalt/model/pack_json.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <tuple>
+
 namespace basalt::models::museglimmer {
 namespace {
 
 using core::Json;
 using namespace basalt::model::pack_json;
+
+bool natural(const Json* j) { return j && j->type == Json::Type::Int && !j->neg; }
+
+bool equals(const Json* j, const char* value) { return j && j->is_string() && j->s == value; }
+
+bool sha256_text(const Json* j) {
+    return j && j->is_string() && j->s.size() == 64 && j->s.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+// Json retains only a sample of large arrays. Compare complete tokenizer sections separately.
+bool same_field(const Json& a, const Json* b) {
+    if (!b || a.type != b->type || a.b != b->b || a.neg != b->neg || a.u != b->u || a.f != b->f || a.s != b->s ||
+        a.count != b->count || a.members.size() != b->members.size() || a.items.size() != b->items.size()) return false;
+    for (size_t i = 0; i < a.items.size(); ++i)
+        if (!same_field(a.items[i], &b->items[i])) return false;
+    for (const auto& [key, field] : a.members)
+        if (!same_field(field, b->get(key))) return false;
+    return true;
+}
+
+bool companion(const Pack& p, std::string& err) {
+    const auto& file = p.file;
+    const auto& meta = file.meta();
+    const auto* ref = meta.get("sections_from");
+    const auto* gg = file.find("gguf");
+    const auto* df = file.find("dflash");
+    err = file.path() + ": invalid Muse companion reference";
+    if (!ref || !gg || gg->part != 2 || !df || df->part != 1 || file.part_paths().size() != 2 ||
+        !file.find("parts") || !file.find("meta") || file.find("meta")->part != 1 || !natural(ref->get("size")) ||
+        !sha256_text(ref->get("header_sha256")) || !sha256_text(ref->get("fingerprint_sha256_first_last_64mib_and_size")))
+        return false;
+    std::vector<uint8_t> raw;
+    Json manifest;
+    if (!file.read("parts", raw, err) || !core::parse_json((const char*) raw.data(), raw.size(), manifest, err)) return false;
+    const Json* parts = manifest.get("parts");
+    if (!parts || parts->items.size() != 1 || !same_field(*ref->get("header_sha256"), parts->items[0].get("header_sha256")))
+        return false;
+    const auto* filename = parts->items[0].get("path");
+    if (!filename || !filename->is_string() || !equals(ref->get("path"), filename->s.substr(filename->s.find_last_of("/\\") + 1).c_str()))
+        return false;
+    core::ModelFile base;
+    if (!base.open(gg->path, err) || base.part_paths().size() != 1 || base.file_bytes() != ref->get("size")->u64() ||
+        !base.verify_section("meta", err) || !base.load_meta(err)) return false;
+    const auto* source = base.meta().get("sources");
+    const auto* paired = meta.get("sources");
+    const auto* kv = base.meta().get("gguf_kv");
+    const auto* tensors = base.meta().get("tensors");
+    if (!equals(base.meta().get("arch"), "museglimmer") || !kv || !kv->is_object() || !tensors || !tensors->is_object() ||
+        !source || source->items.size() != 1 || !paired || paired->items.size() != 2 || !base.find("gguf") ||
+        base.find("dflash") || kv->get("museglimmer.dflash.block_count")) return false;
+    for (const auto& [key, field] : source->items[0].members)
+        if (!same_field(field, paired->items[0].get(key))) return false;
+    for (const auto& [key, field] : kv->members)
+        if (key != "general.name" && !same_field(field, meta.get("gguf_kv")->get(key))) return false;
+    for (const auto& [name, field] : tensors->members)
+        if (!same_field(field, meta.get("tensors")->get(name))) return false;
+    for (const auto& [name, t] : p.tensors)
+        if (t.section == "gguf" && !tensors->get(name)) return false;
+    for (const auto& s : base.sections()) {
+        if (!s.name.starts_with("tokenizer/")) continue;
+        const auto* local = file.find(s.name);
+        if (!local || local->part != 1 || local->bytes != s.bytes || std::memcmp(local->sha256, s.sha256, 32) ||
+            !file.verify_section(s.name, err)) return false;
+    }
+    for (const auto& s : file.sections())
+        if (s.name.starts_with("tokenizer/") && !base.find(s.name)) return false;
+    err.clear();
+    return true;
+}
+
+bool atx_drafter(const Pack& p, const Json& kv, size_t n_draft, std::string& err) {
+    const auto& g = p.geo;
+    const auto& d = g.draft;
+    const auto* section = p.file.find("dflash");
+    const auto* sources = p.file.meta().get("sources");
+    const auto* causal = kv.get("museglimmer.dflash.attention.causal");
+    const auto* pattern = kv.get("museglimmer.dflash.attention.sliding_window_pattern");
+    const auto* taps = kv.get("museglimmer.dflash.target_layers");
+    err = p.file.path() + ": invalid ATX DFlash geometry or source binding";
+    if (!g.atx || !g.channel_norm || !section || section->part != 1 || d.layers != kTaps || d.block != kRows ||
+        d.top_k != 16 || d.mask_id != 201818 || d.rope_base != g.rope_base || d.eps != g.rms_eps ||
+        !causal || causal->type != Json::Type::Bool || causal->b || !pattern || pattern->count != (uint64_t) d.layers ||
+        !sources || sources->count != (kv.get("museglimmer.vision.block_count") ? 3u : 2u) || !taps) return false;
+    for (const auto& s : sources->items) {
+        if (!natural(s.get("size")) || !s.get("size")->u64() || !s.get("path") || !s.get("path")->is_string() ||
+            s.get("path")->s.empty() || !sha256_text(s.get("fingerprint_sha256_first_last_64mib_and_size")) ||
+            (s.get("sha256") && !sha256_text(s.get("sha256")))) return false;
+    }
+    for (const auto& x : pattern->items)
+        if (x.type != Json::Type::Bool || !x.b) return false;
+    for (const auto& x : taps->items)
+        if (!natural(&x)) return false;
+    for (int i = 0; i < g.n_layers; ++i)
+        if (g.swa[(size_t) i] != ((i + 1) % 4 != 0)) return false;
+    for (const char* key : {"context_length", "embedding_length", "attention.value_length", "attention.sliding_window",
+                            "rope.freq_base", "attention.layer_norm_rms_epsilon"}) {
+        const auto* value = kv.get(std::string("museglimmer.") + key);
+        if (!value || !same_field(*value, kv.get(std::string("museglimmer.dflash.") + key))) return false;
+    }
+    const auto matches = [&](const char* key, int expected) {
+        const auto* j = kv.get(std::string("museglimmer.dflash.") + key);
+        return natural(j) && j->u64() == (uint64_t) expected;
+    };
+    if (!matches("attention.value_length", d.hd) || !matches("conv_kernel_size", d.conv_kernel) ||
+        !matches("conv_group_size", d.conv_group)) return false;
+    // The draft has a closed role set. Require canonical offsets as well as non-overlap: swapping two
+    // same-sized FC cuts or K and V must not silently change which matrix a role consumes.
+    uint64_t end = 0;
+    size_t count = 0;
+    const auto want = [&](const std::string& name, int type, std::initializer_list<uint64_t> dims, const char* how) {
+        const auto* t = p.find(name);
+        const auto* desc = p.file.meta().get("tensors")->get(name);
+        const char* label = type == atx::ait2 ? atx::name(type) : type == atx::s4g64 ? atx::s4g64_name() : type == 2 ? "Q4_0" : "BF16";
+        const uint64_t start = (end + core::kTensorAlign - 1) & ~(core::kTensorAlign - 1);
+        uint64_t elements = 1;
+        for (auto dim : dims) elements *= dim;
+        const uint64_t bytes = type == 2 ? elements / 32 * 18 : type == 30 ? elements * 2 :
+                               type == atx::ait2 ? elements / 512 * 130 : elements / 64 * 34;
+        if (!t || t->section != "dflash" || t->offset != section->offset + start || t->type != type || t->bytes != bytes ||
+            !std::equal(t->shape.begin(), t->shape.end(), dims.begin(), dims.end()) || !equals(desc->get("type"), label) ||
+            !equals(desc->get("how"), how)) {
+            err = p.file.path() + ": invalid ATX DFlash tensor, layout or role: " + name;
+            return false;
+        }
+        end = start + bytes;
+        ++count;
+        return true;
+    };
+    const uint64_t e = g.n_embd, f = g.n_ff, q = d.n_head * d.hd, k = d.n_kv * d.hd, hd = d.hd, r = d.rank, v = g.n_vocab;
+    for (int j = 0; j < kTaps; ++j)
+        if (!want("dflash.fc." + std::to_string(j) + ".weight", atx::ait2, {e, e}, "fc_slab_slice")) return false;
+    if (!want("dflash.hidden_norm.weight", 30, {e}, "to_bf16") || !want("dflash.norm.weight", 30, {e}, "to_bf16") ||
+        !want("dflash.selector.hidden.weight", 30, {e, r}, "to_bf16") || !want("dflash.selector.pred", 2, {r, v}, "as_stored") ||
+        !want("dflash.selector.succ", 2, {r, v}, "as_stored")) return false;
+    for (int l = 0; l < d.layers; ++l) {
+        const std::string b = "dflash.blk." + std::to_string(l) + ".";
+        for (const auto& [key, cols, rows] : {std::tuple{"attn_q", e, q}, {"attn_k", e, k}, {"attn_v", e, k}, {"attn_output", q, e},
+                                             {"ffn_gate", e, f}, {"ffn_up", e, f}, {"ffn_down", f, e}})
+            if (!want(b + key + ".weight", atx::ait2, {cols, rows}, "as_stored")) return false;
+        for (const char* block : {"attn", "ffn"}) {
+            if (!want(b + block + "_conv.weight", atx::s4g64, {e, 4 * e / d.conv_group}, "as_stored") ||
+                !want(b + block + "_conv.base", 30, {e, 2, 2}, "to_bf16") ||
+                !want(b + (block[0] == 'a' ? "attn_norm.weight" : "post_attention_norm.weight"), 30, {e}, "to_bf16")) return false;
+        }
+        if (!want(b + "attn_q_norm.weight", 30, {hd}, "to_bf16") || !want(b + "attn_k_norm.weight", 30, {hd}, "to_bf16")) return false;
+    }
+    if (count != n_draft || end != section->bytes) {
+        err = p.file.path() + ": unexpected DFlash tensor count or section length";
+        return false;
+    }
+    err.clear();
+    return true;
+}
 
 }  // namespace
 
@@ -48,6 +207,7 @@ bool text_table(Pack& p, std::string& err) {
 }
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
+    p = Pack{};
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
     const Json& meta = p.file.meta();
     const Json* arch = meta.get("arch");
@@ -69,7 +229,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     };
     auto num = [&](const std::string& s) {
         const Json* j = k(s);
-        return j && j->is_number() ? j->num() : 0.0;
+        if (!j || !j->is_number() || !std::isfinite(j->num())) {
+            if (missing.empty()) missing = "museglimmer." + s;
+            return 0.0;
+        }
+        return j->num();
     };
     Geometry& g = p.geo;
     if (const Json* native = kv->get("museglimmer.native_gguf")) g.native = native->b;
@@ -146,14 +310,36 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": expected Glimmer 1.5 DFlash GGUF geometry";
             return false;
         }
+        if (const Json* causal = kv->get("museglimmer.dflash.attention.causal"); causal && causal->b) {
+            err = path + ": DFlash drafter attention must be non-causal";
+            return false;
+        }
     }
+    size_t n_draft = 0, n_atx = 0;
+    const bool split_draft = p.file.find("dflash") != nullptr;
+    std::vector<std::tuple<uint32_t, uint64_t, uint64_t>> spans;
+    if (g.native) spans.reserve(tj->members.size());
     for (const auto& [name, t] : tj->members) {
         TensorRef r;
         r.name = name;
-        r.type = t.get("type_id") ? (int) t.get("type_id")->num() : 0;
-        if (const Json* sh = t.get("shape"))
-            for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
-        r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
+        const auto* ty = t.get("type_id");
+        const auto* sh = t.get("shape");
+        const auto* bytes = t.get("bytes");
+        if (!natural(ty) || ty->u64() > (uint64_t) std::numeric_limits<int>::max() || !natural(bytes) || !bytes->u64() ||
+            !sh || !sh->is_array() || sh->count < 1 || sh->count > 4 || !natural(t.get("offset")) ||
+            (t.get("section") && !t.get("section")->is_string())) {
+            err = path + ": invalid tensor descriptor for " + name;
+            return false;
+        }
+        r.type = (int) ty->u64();
+        r.bytes = bytes->u64();
+        for (const Json& dd : sh->items) {
+            if (!natural(&dd) || !dd.u64()) {
+                err = path + ": invalid dimension for " + name;
+                return false;
+            }
+            r.shape.push_back(dd.u64());
+        }
         std::string section = "gguf";
         if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
         r.section = section;
@@ -162,16 +348,33 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
-        if (atx::supported(r.type)) {
-            const Json* off = t.get("offset");
-            if (!g.native || section != "gguf" || r.shape.size() != 2 || !r.shape[0] || !r.shape[1] ||
-                r.shape[0] > (uint64_t) g.n_ff || r.shape[1] > (uint64_t) g.n_vocab || r.shape[1] % 16 ||
-                !r.bytes || r.bytes != r.shape[1] * atx::row_bytes(r.type, (int) r.shape[0]) ||
-                !off || off->u64() % 32 || off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+        r.part = sec->part;
+        const Json* off = t.get("offset");
+        if (!off || off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+            err = path + ": tensor " + name + " extends past section " + section;
+            return false;
+        }
+        const bool draft = name.starts_with("dflash.");
+        if (draft) ++n_draft;
+        if (g.native) {
+            if (section != (draft && split_draft ? "dflash" : "gguf") || off->u64() % core::kTensorAlign) {
+                err = path + ": invalid native tensor placement for " + name;
+                return false;
+            }
+            const uint64_t start = sec->offset + off->u64();
+            spans.emplace_back(r.part, start, start + r.bytes);
+        }
+        if (atx::supported(r.type) || atx::is_s4g64(r.type)) {
+            const bool conv = atx::is_s4g64(r.type);
+            if (!g.native || (conv && !draft) || (draft && (!split_draft || !g.draft.layers)) ||
+                r.shape.size() != 2 || r.shape[0] > (uint64_t) g.n_ff || r.shape[1] > (uint64_t) g.n_vocab ||
+                r.shape[1] % 16 || r.bytes != (conv ? atx::s4g64_bytes((int64_t) r.shape[1], (int64_t) r.shape[0]) :
+                                               r.shape[1] * atx::row_bytes(r.type, (int) r.shape[0]))) {
                 err = path + ": invalid ATX slab or section extent for " + name;
                 return false;
             }
-            g.atx = true;
+            if (draft) g.draft.atx = true;
+            else ++n_atx;
         }
         int n = 0;
         if (stq_pair_type(r.type, n)) {
@@ -200,11 +403,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                       " does not match type_id rate " + std::to_string(n);
                 return false;
             }
-            if (const Json* off = t.get("offset"); !off || off->u64() % 256 != 0) {
+            if (off->u64() % 256 != 0) {
                 err = path + ": STQ_PAIR1 tensor " + name + " offset is not 256-byte aligned";
-                return false;
-            } else if (off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
-                err = path + ": STQ_PAIR1 tensor " + name + " extends past section stq";
                 return false;
             }
             r.rate_n = n;
@@ -212,6 +412,21 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
+    }
+    if (g.native) {
+        std::sort(spans.begin(), spans.end());
+        for (size_t i = 1; i < spans.size(); ++i) {
+            if (std::get<0>(spans[i - 1]) == std::get<0>(spans[i]) && std::get<2>(spans[i - 1]) > std::get<1>(spans[i])) {
+                err = path + ": overlapping Muse tensor payloads";
+                return false;
+            }
+        }
+        if ((n_draft > 0) != (g.draft.layers > 0) || (split_draft && !n_draft)) {
+            err = path + ": DFlash section and metadata disagree";
+            return false;
+        }
+        if ((p.file.find("parts") || meta.get("sections_from")) && !companion(p, err)) return false;
+        if (split_draft && p.file.version() == core::kModelVersion && !p.file.verify_section("meta", err)) return false;
     }
     if (g.channel_norm) {
         for (int l = 0; l < g.n_layers; ++l) {
@@ -230,6 +445,33 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": " + err;
         return false;
     }
+    if (n_atx) {
+        const uint64_t e = g.n_embd, q = g.n_head * g.hd, kv_rows = g.n_kv * g.hd, f = g.n_ff;
+        size_t found = 0;
+        const auto projection = [&](const std::string& name, uint64_t cols, uint64_t rows) {
+            const auto* t = p.find(name);
+            if (!t || t->shape.size() != 2 || t->shape[0] != cols || t->shape[1] != rows) {
+                err = path + ": missing or malformed target projection " + name;
+                return false;
+            }
+            if (atx::supported(t->type)) ++found;
+            return true;
+        };
+        if (!projection("output.weight", e, g.n_vocab)) return false;
+        for (int l = 0; l < g.n_layers; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            for (const auto& [key, cols, rows] : {std::tuple{"attn_q", e, q}, {"attn_gate", e, q}, {"attn_k", e, kv_rows}, {"attn_v", e, kv_rows},
+                                                  {"attn_output", q, e}, {"ffn_gate", e, f}, {"ffn_up", e, f}, {"ffn_down", f, e}})
+                if (!projection(b + key + ".weight", cols, rows)) return false;
+        }
+        if (found != n_atx) {
+            err = path + ": ATX tensor in a non-projection role";
+            return false;
+        }
+        g.atx = true;
+        g.atx_only = found == 1 + 8 * (size_t) g.n_layers;
+    }
+    if (g.draft.atx && !atx_drafter(p, *kv, n_draft, err)) return false;
     if (p.has_stq) {
         const Json* sm = meta.get("stq");
         if (!sm || !sm->is_object()) {

@@ -83,8 +83,12 @@ def _state_bytes(g, layers):
     return layers * (state * rank * state + channels * (g['ssm.conv_kernel'] - 1)) * 4
 
 
-def _cache(arch, g, layers, context, resident):
-    """Device and pinned host state per slot, using each adapter's default KV representation."""
+def _muse_chunk(g):
+    return 256 if g.get('native_gguf') else 2048
+
+
+def _cache(arch, g, layers, context, resident, kv='fp16'):
+    """Device and pinned host state per slot, before device page rounding."""
     if arch in ('qwen35', 'qwen35moe'):
         recurrent = g.get('attention.recurrent_layers', ())
         full = layers - sum(recurrent) if len(recurrent) == layers else layers // g['full_attention_interval']
@@ -99,10 +103,18 @@ def _cache(arch, g, layers, context, resident):
         local = sum(pattern)
         heads, dim = g['attention.head_count_kv'], g['attention.key_length']
         if arch == 'museglimmer':
-            # Default --kv is fp16 (4 bytes K+V per element).
-            cell = 4 * heads * dim
-            cells = (g['attention.sliding_window'] + 16) * local + context * (layers - local)
-            return cells * cell, 0
+            # kv_cell_bytes: each K or V includes inline scales and is aligned to 16 bytes.
+            if kv == 'int8':
+                cell = heads * (dim + 2 * (dim // 64))
+            elif kv == 'nvfp4':
+                cell = heads * (dim // 2 + dim // 16)
+            else:
+                cell = heads * dim * (1 if kv == 'fp8' else 2)
+            cell = (cell + 15) // 16 * 16
+            swa = 2 * heads * dim if kv == 'nvfp4' else cell
+            # A window plus one full prompt chunk, aligned to both 32- and 48-row tiles.
+            ring = (g['attention.sliding_window'] + _muse_chunk(g) + 95) // 96 * 96
+            return 2 * (swa * ring * local + cell * context * (layers - local)), 0
         if arch == 'inkling2':
             # loop_visits(), visit_cells() and session_bytes(): each pass has independent KV and convolution rings.
             extra = g['loop.count'] - 1
@@ -129,7 +141,8 @@ def _cache(arch, g, layers, context, resident):
     return context * layers * row, 0
 
 
-def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, vision_bytes, spec, adapter, native_context):
+def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, vision_bytes, spec, kv, adapter,
+             native_context, host_floor_mib):
     dense_stack = arch in ('qwen35', 'qwen35moe')
     if args.kv_resident is not None and not dense_stack:
         raise Problem('unsupported_feature', '--kv-resident is unavailable for this adapter')
@@ -159,7 +172,7 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
     # Muse indexes the STQ projections in the tensor table itself. Its embedded tower is staged in host RAM.
     muse = arch == 'museglimmer'
     weights = sum(t['bytes'] for n, t in tensors.items() if n != 'token_embd.weight'
-                  and t.get('section', 'gguf') not in ('engram', 'experts') and not (muse and n.startswith('v.'))
+                  and t.get('section', 'gguf') not in ('engram', 'experts') and not (muse and n.startswith(('v.', 'dflash.')))
                   and (spec >= 2 or not n.startswith(('assistant.', 'mtp.', 'dflash.', 'dspark.'))))
     weights += sizes.get('dense', 0) + (0 if muse else sizes.get('stq', 0))
     experts = sizes.get('experts', 0)
@@ -177,11 +190,22 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
     if dense_stack:
         weights += experts
         tier = 0
-    host = (4096 + checkpoint_base_mib(args.scenario)) * MIB + embed
+    host = (host_floor_mib + checkpoint_base_mib(args.scenario)) * MIB + embed
     if not dense_stack and not spill_to_ram:
         host += min(1024 * MIB, experts)
     host += vision_bytes
-    draft = sum(v for k, v in sizes.items() if k.startswith(('mtp/', 'dspark', 'dfly'))) if spec >= 2 else 0
+    draft = 0
+    if spec >= 2 and not muse:
+        draft = sum(v for k, v in sizes.items() if k.startswith(('mtp/', 'dspark', 'dfly')))
+    elif spec >= 2:
+        # DFlash lives on the main card even in a split. Count indexed payloads once, whether
+        # embedded or in a v3 companion. Norms and convolution bases expand from BF16 to F32.
+        draft = sum(t['bytes'] * (2 if t.get('type') == 'BF16' and len(t['shape']) != 2 else 1)
+                    for name, t in tensors.items() if name.startswith('dflash.'))
+        if g.get('dflash.block_count'):
+            # The drafter keeps FP16 rings independent of the target KV format, plus a batch window.
+            draft += (4 * g['dflash.block_count'] * (g['dflash.sliding_window'] + 64)
+                      * g['dflash.attention.head_count_kv'] * g['dflash.attention.key_length'])
     fixed = (reserve + 1024 + 16 * slots) * MIB + tier
     split = args.gpu_mode == 'split'
     # Admission checks the joint lower bounds, not a GPU placement. Count sparse selector rows
@@ -198,7 +222,14 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
             movable = min(movable, max(0, int(limit * 1024 * MIB) - embed))
 
     def price(n, *, allow_streaming=True):
-        state, pinned = _cache(arch, g, layers, n, resident)
+        state, pinned = _cache(arch, g, layers, n, resident, kv)
+        if muse and not split and kv != 'fp16':
+            # ATX carves the two planes from dead projection buffers. Older workers and mixed
+            # layouts stage in the two FP32 embedding planes instead.
+            pair = 4 * g['attention.head_count_kv'] * g['attention.key_length']
+            idle = adapter.get('idle_stage_cells')
+            reused = idle * pair if idle is not None else 8 * _muse_chunk(g) * g['embedding_length']
+            state += max(0, n * pair - reused)
         # The shared pool guarantees one full context, not a full context per idle session.
         stack = weights + state * (1 if muse and not split else slots)
         costs = []
@@ -244,6 +275,9 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
 
 def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults):
     arch, layers, experts = pack['arch'], pack['layers'], pack['experts']
+    requested_kv = getattr(args, 'kv', None)
+    requested_atx = getattr(args, 'atx_activations', None)
+    atx = pack.get('atx_activations') if arch == 'museglimmer' else None
     prefix = pack['prefix'] + '.'
     g = {k[len(prefix):]: v for k, v in meta['gguf_kv'].items() if k.startswith(prefix)}
     g.update(meta.get('geometry') or {})
@@ -266,6 +300,8 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
     if vision and arch == 'museglimmer':
         vision_bytes += sum(t['bytes'] for n, t in meta['tensors'].items() if n.startswith('v.'))
     free = tuple(min(c['free_mib'], c['capacity_mib']) for c in cards)
+    # A larger runtime reserve is not available for offloaded weights or pinned history.
+    host_floor_mib = max(ampere.MIN_HOST_MIB, getattr(args, 'ram_reserve_mib', None) or 0)
     fractions = tuple(c['share'] for c in cards)
     if args.vram_reserve_mib is not None and not 0 <= args.vram_reserve_mib < min(c['capacity_mib'] for c in cards):
         raise Problem('unsupported_feature', 'Invalid --vram-reserve-mib for selected GPU capacity')
@@ -283,7 +319,7 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
                              context=args.max_context, kv_resident=args.kv_resident, spec=args.spec,
                              reserve_mib=args.vram_reserve_mib, vision='on' if vision else 'off', q8_index=args.q8_index,
                              slots=args.max_running or 1, mode=args.gpu_mode or '', fractions=fractions, device_free=free,
-                             modern=modern)
+                             modern=modern, host_floor_mib=host_floor_mib)
         flags = _optimized(args, result, profile, modern,
                            win_small_wddm=(os.name == 'nt' and cards[0]['capacity_mib'] <= 12800))
         if args.max_running:
@@ -295,12 +331,26 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
                 or args.dm_a3b or args.q8_index or args.ampere_top8 or args.no_branch_cache):
             raise Problem('unsupported_feature', 'This adapter has no local expert scheduler, verify reads or branch cache controls')
         spec = defaults['spec'] if args.spec is None else args.spec
+        if atx and spec > 16:
+            raise Problem('unsupported_feature', 'Muse Glimmer ATX supports --spec up to 16')
+        if arch == 'museglimmer' and spec >= 2 and not pack['dflash2']:
+            raise Problem('unsupported_feature', 'No DFlash 2 drafter in this pack; use --spec 0')
+        kv = requested_kv or defaults['kv'] or 'adapter'
+        if atx and kv == 'int8' and pack.get('inline_int8_kv'):
+            # No context-sized staging planes for this binary/pack. The live tiles are in shared memory.
+            adapter = dict(adapter, idle_stage_cells=limit)
+        elif atx and 'idle_stage_cells' in pack:
+            adapter = dict(adapter, idle_stage_cells=pack['idle_stage_cells'])
         context, reserve, costs, ram, flags = _generic(args, arch, g, layers, sizes, meta['tensors'], free,
-                                                      fractions, available, vision_bytes, spec, adapter, defaults.get('max_context'))
-        kv = defaults['kv'] or 'adapter'
+                                                      fractions, available, vision_bytes, spec, kv, adapter, defaults.get('max_context'),
+                                                      host_floor_mib)
+        if requested_kv is not None:
+            flags += ['--kv', requested_kv]
+        if requested_atx is not None:
+            flags += ['--atx-activations', requested_atx]
         drafter = (defaults.get('drafter') or pack.get('drafter') or 'adapter') if spec >= 2 else ''
     flags += ['--max-context', str(context)]
-    if args.spec is not None or arch == 'qwen4exp':
+    if args.spec is not None or arch == 'qwen4exp' or (atx and pack['dflash2'] and not spec):
         flags += ['--spec', str(spec)]
     flags += ['--vram-reserve-mib', str(reserve)]
     if spec < 2:
@@ -326,11 +376,12 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
     return dict(context=context, context_limit=limit, host_mib=max(ram, (args.min_free_ram_gib or 0) * 1024),
                 profile=profile, profile_layers=ranked,
                 vision=vision, kv=kv, drafter=drafter, spec=spec, flags=flags,
+                **({'atx_activations': requested_atx or 'fp16'} if atx else {}),
                 phases=dict(
                     devices=[dict(index=c.get('index', i), reserve_mib=reserve, total_mib=cost)
                              for i, (c, cost) in enumerate(zip(cards, costs))],
                     host=dict(
-                        os_floor_mib=4096,
+                        os_floor_mib=host_floor_mib,
                         checkpoint_pool_mib=checkpoint_base_mib(args.scenario),
                         checkpoint_pool_auto=args.scenario != 'benchmark',
                         embed_mib=(meta.get('tensors', {}).get('token_embd.weight', {}).get('bytes', 0) + (1 << 20) - 1) >> 20,

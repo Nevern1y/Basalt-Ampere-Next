@@ -26,6 +26,12 @@
 
 namespace basalt::platform {
 
+void set_compute_worker_priority() {
+#if defined(_WIN32)
+    (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+}
+
 std::string arm_cpu_name(const std::string& cpuinfo) {
     struct Part { unsigned impl, part; const char* name; };
     static const Part kParts[] = {

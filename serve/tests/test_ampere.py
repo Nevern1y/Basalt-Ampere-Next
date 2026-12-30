@@ -46,6 +46,15 @@ class AmpereAdmission(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'VRAM'):
             self.fit(context=524288, kv_resident=0)
 
+    def test_large_reserve_is_not_available_for_pinned_history(self):
+        options = dict(context=393216, kv_resident=STREAM_MIN)
+        required = self.fit(**options).host_mib + 2048
+        exact = self.fit(ram=required, host_floor_mib=6144, **options)
+        self.assertEqual((exact.context, exact.host_mib), (393216, required))
+        with self.assertRaisesRegex(ValueError, 'RAM'):
+            self.fit(ram=required - 1, host_floor_mib=6144, **options)
+        self.assertEqual(self.fit(ram=16000, host_floor_mib=6144).context, self.fit(ram=13952).context)
+
     def test_pinned_history_competes_with_experts_only_in_auto(self):
         first = self.fit(ram=24000)
         self.sizes['experts'] //= 4

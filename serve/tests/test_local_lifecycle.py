@@ -84,13 +84,32 @@ class Loopback(unittest.TestCase):
             self.assertEqual(self.send('/api/library/plan', payload, status=400)['error']['code'], 'invalid_artifact')
         self.assertEqual(self.send('/api/library/describe', {'repo': 'owner/model'}, status=400)['error']['code'], 'unsupported_feature')
         entry = {'id': self.library.add(self.options.state)}
-        for field, value in (('max_running', True), ('max_running', 65), ('spec', -1), ('spec', '0'), ('vision', 'yes')):
+        for field, value in (('max_running', True), ('max_running', 65), ('spec', -1), ('spec', '0'), ('vision', 'yes'),
+                             ('kv', 'q8'), ('kv', True), ('atx_activations', 'nvfp4'), ('atx_activations', ['int8'])):
             reply = self.send('/api/library/plan', {**entry, field: value}, status=400)
             self.assertEqual(reply['error']['code'], 'invalid_request')
         self.assertEqual(self.send('/v1/models')['data'], [])
         with self.assertRaises(OSError):
             with Server(self.server.server_port, self.library):
                 self.fail('port was not exclusive')
+
+    def test_picker_can_clear_muse_precision_when_changing_backend(self):
+        # A model-specific launcher override must not follow a picker change to a different backend.
+        self.options.kv = self.options.atx_activations = 'int8'
+        folder = self.options.state.resolve()
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / 'test.gguf'
+        path.write_bytes(b'GGUF' + bytes(64))
+        item = dict(id=self.library.add(path))
+        for field in ('kv', 'atx_activations'):
+            data = {**item, field: None}
+            error = self.send('/api/library/plan', data, status=400)['error']
+            self.assertEqual(error['code'], 'unsupported_feature')
+            self.assertNotIn('--' + field.replace('_', '-'), error['message'])
+            other = 'kv' if field == 'atx_activations' else 'atx-activations'
+            self.assertIn('--' + other, error['message'])
+        defaults = self.send('/api/library/status')['defaults']
+        self.assertEqual((defaults['kv'], defaults['atx_activations']), ('int8', 'int8'))
 
     def choose(self, path, backend):
         entry = {'id': self.library.add(path)}
@@ -177,6 +196,27 @@ class Loopback(unittest.TestCase):
         self.assertNotEqual(evidence[0][0], evidence[1][0])
         self.assertFalse(self.send('/v1/unload', {})['loaded'])
         self.assertFalse(psutil.wait_procs(tree, timeout=2)[1])
+
+
+class NativeLoad(unittest.TestCase):
+    def test_worker_cannot_drop_a_planned_atx_mode_or_drafter(self):
+        from unittest.mock import Mock
+        expected = dict(context=4096, slots=1, vision=False, spec=8, drafter='dflash2', kv='nvfp4', atx_activations='int8')
+        for missing in ('atx_activations', 'kv', 'spec', 'drafter'):
+            with self.subTest(missing=missing):
+                item = Mock(backend='basalt', facts=dict(expected, devices=[]))
+                item.refresh.return_value = item
+                worker = Mock()
+                actual = {k: v for k, v in expected.items() if k != missing}
+                worker.fetch.return_value = (200, dict(loaded=True, context={'native': 4096}, actual=actual))
+                manager = Manager()
+                self.addCleanup(manager.close)
+                manager.worker_type = Mock(return_value=worker)
+                with self.assertRaisesRegex(Problem, missing):
+                    manager.register(item, load=True)
+                self.assertEqual(manager.status()['state'], 'error')
+                self.assertIsNone(manager.status()['actual_at_load'])
+                worker.close.assert_called_once()
 
 
 class ManagerIdleLock(unittest.TestCase):

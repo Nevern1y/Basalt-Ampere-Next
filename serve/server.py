@@ -291,6 +291,17 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 "gpu_mode": plan.get("mode") or "single",
                 "devices": plan.get("devices"),
             }
+            requested_kv = cfg["requested"]["kv"]
+            if cfg.get("arch") == "museglimmer" and requested_kv is not None and plan.get("kv") != requested_kv:
+                raise ModelError(f"{a.model}: native plan did not confirm --kv {requested_kv}")
+            requested_atx = flag_value(raw_words, "--atx-activations")
+            if requested_atx is not None and plan.get("atx_activations") != requested_atx:
+                raise ModelError(f"{a.model}: native plan did not confirm --atx-activations {requested_atx}")
+            if "atx_activations" in plan:
+                cfg["requested"]["atx_activations"] = requested_atx
+                cfg["launch_plan"]["atx_activations"] = plan["atx_activations"]
+            if plan.get("lossy"):
+                cfg["launch_plan"]["lossy"] = plan["lossy"]
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
             if "pool_plans" not in cfg:
                 cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]

@@ -5,6 +5,7 @@
 // it: captured graphs and kernel arguments hold addresses into these ranges, so only the backing moves.
 #pragma once
 
+#include "basalt/platform/memory.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -16,11 +17,7 @@ bool supported();
 uint64_t granularity();
 /// Bound each pin/map/unmap on WDDM, where the display shares the driver with the
 /// loader. Elsewhere only the driver's single-allocation limit constrains a piece.
-#if defined(_WIN32)
-inline constexpr uint64_t kHostPieceBytes = 64ull << 20;
-#else
-inline constexpr uint64_t kHostPieceBytes = 2ull << 30;
-#endif
+inline constexpr uint64_t kHostPieceBytes = platform::kBoundHostRegistration ? 64ull << 20 : 2ull << 30;
 /// The minimum host allocation granularity on the current device, or 0 without host VMM.
 uint64_t host_granularity();
 /// CUDA-pinned system memory accessible to the CPU and current GPU; other GPUs may copy through host endpoints.

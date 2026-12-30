@@ -7,6 +7,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -277,6 +280,36 @@ void test_borrowed_cache(int dev, cudaStream_t s, uint32_t* bad) {
     cudaFree(scratch);
 }
 
+// Five 3 MiB payloads take 16 MiB in a single arena but 20 MiB in 4 MiB regions.
+// The first pass must use the available headroom for rounding, not fetch the tail twice.
+void test_fragmented_loan(int dev, cudaStream_t st, uint32_t* bad) {
+    auto descs = make_descs(5);
+    for (auto& d : descs) d.bytes = 3 * kMiB;
+    auto plan = make_manual_plan(descs, 2);
+    plan.loan_region_bytes = 4 * kMiB;
+    DenseWeightStreamer sm;
+    std::string err;
+    check(init_and_fill(sm, dev, plan, descs, err), "fragmented loan init");
+    if (!sm.active()) return;
+    check(sm.borrow(20 * kMiB, 0, 0, st) == cudaSuccess && sm.all_cached() && sm.loan_bytes() == 20 * kMiB,
+          "each independent region charges its own pages on the first pass");
+    const auto generation = sm.generation();
+    sm.reset_stats();
+    cudaMemsetAsync(bad, 0, sizeof(*bad), st);
+    for (int pass = 0; pass < 2; ++pass) {
+        check(sm.borrow(20 * kMiB, 0, 0, st) == cudaSuccess, "steady-state fragmented budget");
+        sm.begin_pass();
+        for (const auto& d : descs) {
+            ScopedStreamWeight w(&sm, d.id, nullptr, st);
+            check(launch_verify(w.get(), d.bytes, d.id + 7, bad, st), "fragmented cached payload");
+        }
+    }
+    check(read_bad(bad, st) == 0 && !sm.stats().bytes_transferred && sm.generation() == generation,
+          "no extra transfer or graph invalidation on the second window");
+    check(sm.reclaim_if_needed(20 * kMiB - 1, 0) == cudaSuccess && sm.loan_bytes() == 16 * kMiB,
+          "one byte of pressure releases the last rounded allocation only");
+}
+
 void test_sparse_leases(int dev, cudaStream_t st, uint32_t* bad) {
     auto descs = make_descs(9);
     for (auto& d : descs) d.bytes = d.id == 0 ? 3 * kMiB : kMiB;
@@ -335,7 +368,26 @@ void test_sparse_leases(int dev, cudaStream_t st, uint32_t* bad) {
               sm.generation() > gen, "one page of growth retains the unneeded region");
     const auto smaller = sm.generation();
     check(sm.borrow(10 * kMiB, 0, 2 * kMiB, st) == cudaSuccess && smaller == sm.generation(), "hysteresis after growth");
+    check(sm.reclaim_if_needed(4 * kMiB, 0) == cudaSuccess && sm.loan_bytes() == 4 * kMiB, "keep the first live region");
     pass(0);
+    const auto retained = sm.acquire(0, nullptr, st);
+    sm.release_tensor(0, st);
+    const auto partial = sm.generation();
+    check(sm.borrow(10 * kMiB - 1, 0, 2 * kMiB, st) == cudaSuccess && sm.generation() == partial,
+          "one byte below a whole region plus headroom must not churn the plan");
+    check(sm.borrow(10 * kMiB + 1, 0, 2 * kMiB, st) == cudaSuccess && sm.loan_bytes() == 8 * kMiB && sm.generation() > partial,
+          "a recovered budget refills without first revoking every region");
+    check(sm.acquire(0, nullptr, st) == retained, "partial refill keeps existing projection addresses");
+    sm.release_tensor(0, st);
+    const auto restored = sm.generation();
+    pass(0);
+    sm.reset_stats();
+    for (int i = 0; i < 4; ++i) {
+        check(sm.borrow(10 * kMiB, 0, 2 * kMiB, st) == cudaSuccess && sm.generation() == restored,
+              "no repeated refill at a stable budget");
+        pass(0);
+    }
+    check(sm.stats().bytes_transferred == 0, "the remaining three projections stay in the ring");
     check(sm.reclaim_if_needed(10 * kMiB, UINT64_MAX) == cudaSuccess, "external pressure without KV growth");
     check(sm.reclaim() == cudaSuccess, "return the remaining loan");
     pass(0);
@@ -343,6 +395,98 @@ void test_sparse_leases(int dev, cudaStream_t st, uint32_t* bad) {
     check(read_bad(bad, st) == 0, "sparse, D2D, partial reclaim and cancellation byte parity");
     cudaStreamDestroy(alt);
     cudaFree(buffer);
+}
+
+// A new consumer is free to use another stream immediately after a promotion. Keep the
+// original writer pending until the reader is enqueued, so missing dependencies are observable.
+void test_async_promotion(int dev, cudaStream_t st, uint32_t* bad) {
+    auto descs = make_descs(12);
+    for (auto& d : descs) d.bytes = kMiB, d.packed = true;
+    auto plan = make_manual_plan(descs, 2);
+    plan.arena_bytes = 8 * kMiB;
+    plan.loan_region_bytes = 4 * kMiB;
+    DenseWeightStreamer sm;
+    std::string err;
+    check(init_and_fill(sm, dev, plan, descs, err), "promotion ring init");
+    if (!sm.active()) return;
+    uint8_t* scratch = nullptr;
+    cudaStream_t other = nullptr;
+    check(cudaMalloc(&scratch, 8 * kMiB) == cudaSuccess, "promotion storage");
+    if (!scratch) return;
+    check(cudaStreamCreateWithFlags(&other, cudaStreamNonBlocking) == cudaSuccess, "promotion reader");
+    cudaMemsetAsync(scratch, 0, 8 * kMiB, st);
+    cudaMemsetAsync(bad, 0, sizeof(*bad), st);
+    cudaStreamSynchronize(st);
+    std::atomic<bool> release{false};
+    auto hold = [](void* p) {
+        auto& done = *static_cast<std::atomic<bool>*>(p);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!done.load() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    };
+    check(cudaLaunchHostFunc(st, hold, &release) == cudaSuccess, "pause refill stream");
+    check(sm.cache_region(scratch, 8 * kMiB, st) == cudaSuccess, "publish eight complete matrices");
+    const auto* first = sm.acquire(0, nullptr, other);
+    check(first == scratch && cudaStreamQuery(other) == cudaErrorNotReady, "a cache hit waits for the publishing stream");
+    release = true;
+    check(launch_verify(first, kMiB, 7, bad, other), "first promoted pattern");
+    sm.release_tensor(0, other);
+    sm.begin_pass();
+    int last_miss = -1;
+    for (const auto& d : descs) {
+        const auto total = sm.stats().bytes_from_cache;
+        ScopedStreamWeight w(&sm, d.id, nullptr, other);
+        if (total == sm.stats().bytes_from_cache) {
+            check(last_miss < 0 || (int) d.id > last_miss + 1, "promotion must not leave a consecutive DMA burst");
+            last_miss = (int) d.id;
+        }
+        check(launch_verify(w.get(), d.bytes, d.id + 7, bad, other), "non-contiguous cached matrices");
+    }
+    check(!read_bad(bad, other) && sm.stats().bytes_transferred == sm.host_bytes(), "one upload per ID across streams");
+    check(sm.drop_cache() == cudaSuccess && sm.sync(), "drain both streams before returning storage");
+    cudaStreamSynchronize(st);
+    cudaStreamDestroy(other);
+    cudaFree(scratch);
+}
+
+// The workspace fits one remaining matrix, then a loan gives back four more.
+// Its address and size stay constant; the old selection is no longer complete.
+void test_reprice_after_trim(int dev, cudaStream_t st, uint32_t* bad) {
+    auto descs = make_descs(9);
+    for (auto& d : descs) d.bytes = kMiB;
+    auto plan = make_manual_plan(descs, 2);
+    plan.loan_region_bytes = 4 * kMiB;
+    DenseWeightStreamer sm;
+    std::string err;
+    check(init_and_fill(sm, dev, plan, descs, err), "reprice ring init");
+    if (!sm.active()) return;
+    uint8_t* scratch = nullptr;
+    constexpr uint64_t room = 5 * kMiB;
+    check(cudaMalloc(&scratch, room) == cudaSuccess, "reprice scratch");
+    if (!scratch) return;
+    cudaMemsetAsync(bad, 0, sizeof(*bad), st);
+    check(sm.borrow(8 * kMiB, 0, 0, st) == cudaSuccess && sm.loan_payload() == 8 * kMiB &&
+              sm.cache_region(scratch, room, st) == cudaSuccess && sm.all_cached(), "fill the last matrix from prompt scratch");
+    const auto* tail = sm.acquire(8, nullptr, st);
+    sm.release_tensor(8, st);
+    check(tail == scratch && sm.reclaim_if_needed(8 * kMiB - 1, 0) == cudaSuccess && !sm.all_cached(),
+          "one byte of KV growth revokes a complete region");
+    sm.reset_stats();
+    check(sm.cache_region(scratch, room, st) == cudaSuccess && sm.all_cached() && sm.loan_bytes() == 4 * kMiB &&
+              sm.stats().refill_bytes == 4 * kMiB, "revoked matrices fit the untouched idle tail without a new allocation");
+    const auto generation = sm.generation();
+    for (int i = 0; i < 3; ++i) {
+        check(sm.cache_region(scratch, room, st) == cudaSuccess, "retain idle workspace");
+        sm.begin_pass();
+        for (const auto& d : descs) {
+            ScopedStreamWeight w(&sm, d.id, nullptr, st);
+            check((d.id != 8 || w.get() == tail) && launch_verify(w.get(), d.bytes, d.id + 7, bad, st),
+                  "retained pointer and evicted payloads after partial return");
+        }
+    }
+    check(!read_bad(bad, st) && sm.stats().bytes_transferred == 4 * kMiB && sm.generation() == generation,
+          "steady decode neither recopies the revoked page nor invalidates graphs");
+    check(sm.drop_cache() == cudaSuccess, "return scratch after reprice");
+    cudaFree(scratch);
 }
 
 // A live prompt grows across a cache boundary by one byte, then gives the region back.
@@ -521,7 +665,10 @@ int main() {
     test_ring_parity_and_prefetch(dev, s, d_bad);
     test_out_of_order_abort_and_partial_range(dev, s, d_bad);
     test_borrowed_cache(dev, s, d_bad);
+    test_fragmented_loan(dev, s, d_bad);
     test_sparse_leases(dev, s, d_bad);
+    test_async_promotion(dev, s, d_bad);
+    test_reprice_after_trim(dev, s, d_bad);
     test_phase_resize(dev, s, d_bad);
     test_deferred_timing(dev, s);
     // A plan with fewer tensors than slots needs no replacement or speculative wrap-around.

@@ -106,6 +106,24 @@ template <int kKeys> __device__ __forceinline__ int sw(int r, int c) {
     return (c >> 6) * kKeys * 64 + r * 64 + ((((c & 63) >> 3) ^ (r & 7)) << 3) + (c & 7);
 }
 
+// Eight signed bytes in one scale group. 0x6400 | (c ^ 0x80) is exactly 1024 + c + 128
+// in FP16. Inline and staged attention must round the product in exactly the same way.
+template <int KF>
+__device__ __forceinline__ uint4 decode_i8(uint2 w, const __half* scales, int head, int col8) {
+    constexpr int group = i8_group((KvType) KF);
+    const __half sc = scales[(head * HD + 8 * col8) / group];
+    const __half2 sc2 = __half2(sc, sc), bias = __float2half2_rn(1152.f);
+    const unsigned a = w.x ^ 0x80808080u, b = w.y ^ 0x80808080u;
+    unsigned q[4] = {__byte_perm(a, 0x64646464u, 0x5140), __byte_perm(a, 0x64646464u, 0x7362),
+                     __byte_perm(b, 0x64646464u, 0x5140), __byte_perm(b, 0x64646464u, 0x7362)};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[k]), bias), sc2);
+        q[k] = *reinterpret_cast<const unsigned*>(&v);
+    }
+    return make_uint4(q[0], q[1], q[2], q[3]);
+}
+
 // Decode one quantized global cache [0..cells-1] into contiguous [cells][n_kv][HD] fp16 cells, producing the exact fp16
 // bits that attn_prompt_kernel's inline converter produces.
 template <int KF>
@@ -137,21 +155,7 @@ __device__ __forceinline__ void stage_kv_to_fp16_body(const uint8_t* __restrict_
                          *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
     } else {
         const uint2 w2 = *reinterpret_cast<const uint2*>(src + h * HD + 8 * g8);
-        const __half* scales = reinterpret_cast<const __half*>(src + n_kv * HD);
-        const __half sc = scales[h * (HD / kKvGroup) + (8 * g8) / kKvGroup];
-        const __half2 sc2 = __half2(sc, sc), bias = __half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
-        const unsigned u0 = w2.x ^ 0x80808080u, u1 = w2.y ^ 0x80808080u;
-        unsigned q[4];
-        q[0] = __byte_perm(u0, 0x64646464u, 0x5140);
-        q[1] = __byte_perm(u0, 0x64646464u, 0x7362);
-        q[2] = __byte_perm(u1, 0x64646464u, 0x5140);
-        q[3] = __byte_perm(u1, 0x64646464u, 0x7362);
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[k]), bias), sc2);
-            q[k] = *reinterpret_cast<const unsigned*>(&v);
-        }
-        out = make_uint4(q[0], q[1], q[2], q[3]);
+        out = decode_i8<KF>(w2, reinterpret_cast<const __half*>(src + n_kv * HD), h, g8);
     }
     *reinterpret_cast<uint4*>(dst) = out;
 }
@@ -199,7 +203,7 @@ struct Cfg {
     // (NVFP4: a row's codes are HD / 2 bytes, and like int8 each row takes 16 bytes of scales: 8 a head)
     static constexpr int kRowB = KF == (int) KvType::N4 ? HD / 2 : HD;
     static constexpr int kRawCodes = 2 * kKeys * kRowB;
-    static constexpr int kRaw = kRawCodes + (KF == (int) KvType::I8 || KF == (int) KvType::N4 ? 2 * kKeys * 16 : 0);
+    static constexpr int kRaw = kRawCodes + (scaled_i8((KvType) KF) || KF == (int) KvType::N4 ? 2 * kKeys * 16 : 0);
     static constexpr int kRawAt = kStages * kStage;
     static constexpr int kBarAt = kRawAt + (kDirect ? 0 : kRawStages * kRaw);
     static constexpr size_t smem() { return (size_t) kBarAt + (2 * kStages + kRawStages) * 8; }   // then the barriers
@@ -280,7 +284,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             bar_expect(rfull + r, C::kRaw);
             tma3(raw, &a.kmap, 0, h, c0, rfull + r);
             tma3(raw + kKeys * C::kRowB, &a.vmap, 0, h, c0, rfull + r);
-            if constexpr (KF == (int) KvType::I8 || KF == (int) KvType::N4) {
+            if constexpr (scaled_i8((KvType) KF) || KF == (int) KvType::N4) {
                 tma2(raw + C::kRawCodes, &a.ksmap, 0, c0, rfull + r);
                 tma2(raw + C::kRawCodes + kKeys * 16, &a.vsmap, 0, c0, rfull + r);
             }
@@ -304,23 +308,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                                      *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
                 } else {
                     const uint2 w2 = *reinterpret_cast<const uint2*>(raw + row * HD + 8 * c);
-                    // code c exactly as fp16 (0x6400 | (c ^ 0x80) is 1024 + c + 128), times the scale rounded once: the
-                    // product of an int8 and an fp16 is exact in fp32, so this is (float) c * scale rounded to fp16
-                    const __half* scales = reinterpret_cast<const __half*>(raw + C::kRawCodes + row * 16);
-                    const __half sc = scales[h * (HD / kKvGroup) + (8 * c) / kKvGroup];
-                    const __half2 sc2 = __half2(sc, sc), bias = __half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
-                    const unsigned u0 = w2.x ^ 0x80808080u, u1 = w2.y ^ 0x80808080u;
-                    unsigned q[4];
-                    q[0] = __byte_perm(u0, 0x64646464u, 0x5140);
-                    q[1] = __byte_perm(u0, 0x64646464u, 0x7362);
-                    q[2] = __byte_perm(u1, 0x64646464u, 0x5140);
-                    q[3] = __byte_perm(u1, 0x64646464u, 0x7362);
-#pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[k]), bias), sc2);
-                        q[k] = *reinterpret_cast<const unsigned*>(&v);
-                    }
-                    out = make_uint4(q[0], q[1], q[2], q[3]);
+                    out = decode_i8<KF>(w2, reinterpret_cast<const __half*>(raw + C::kRawCodes + row * 16), h, c);
                 }
                 const int part = row >= kKeys, rr = row - part * kKeys;
                 *reinterpret_cast<uint4*>(kt + part * kKeys * HD + sw<kKeys>(rr, 8 * c)) = out;
@@ -548,7 +536,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
         const cuuint64_t ks[2] = {rb, (cuuint64_t) kv.cs}, vs[2] = {rb, (cuuint64_t) kv.vcs};
         a.kmap = encode(CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, kv.k, dim, ks, box, CU_TENSOR_MAP_SWIZZLE_NONE);
         a.vmap = encode(CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, kv.v, dim, vs, box, CU_TENSOR_MAP_SWIZZLE_NONE);
-        if constexpr (KF == (int) KvType::I8 || KF == (int) KvType::N4) {
+        if constexpr (scaled_i8((KvType) KF) || KF == (int) KvType::N4) {
             const cuuint64_t sdim[2] = {16, cells}, kss[1] = {(cuuint64_t) kv.cs}, vss[1] = {(cuuint64_t) kv.vcs};
             const cuuint32_t sbox[2] = {16, kKeys};
             const int64_t at = (int64_t) a.sh.n_kv * C::kRowB;   // a cell's scales after its codes
@@ -603,30 +591,31 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     // a block's 16 * kConsumers rows are whole positions' heads
     // an int8 cell's scales of every head in the 16 bytes a row stages
     if (p.sh.hd != HD || G < 1 || p.sh.n_head % p.sh.n_kv || G > kMaxGroup || (16 * kConsumers) % G || (16 * kSelfWarps) % G ||
-        p.sh.n_kv * (HD / kKvGroup) * 2 > 16 || p.sh.n_kv * (HD / kKvGroup4) > 16)
+        p.sh.n_kv * (HD / kKvGroup4) > 16)
         throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
     PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, {}, {}, {}, {}, 0, 0, 0};
     const cudaStream_t st = (cudaStream_t) stream;
-    constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
+    const auto run = [&]<KvType type>() {
+        constexpr int fmt = (int) type;
+        constexpr int keys = type == KvType::F16 || type == KvType::F8 ? 48 : 32;
+        if constexpr (type != KvType::F16) {
+            if (try_launch_staged<fmt, keys, keys == 48 ? 3 : 5>(p, a, rows, G, st)) return;
+        }
 #if !defined(BASALT_ARCH_BELOW_SM90)
-    if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
-    else if (p.kv_type == KvType::I8) {
-        if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
-    } else if (p.kv_type == KvType::N4) {
-        if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
-    } else {
-        if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
-    }
-#else   // below sm_90: the same key tiles, loaded by the whole block
-    if (p.kv_type == KvType::F16) launch_ada<F16, 48>(a, rows, G, st);
-    else if (p.kv_type == KvType::I8) {
-        if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch_ada<I8, 32>(a, rows, G, st);
-    } else if (p.kv_type == KvType::N4) {
-        if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch_ada<N4, 32>(a, rows, G, st);
-    } else {
-        if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch_ada<F8, 48>(a, rows, G, st);
-    }
+        if constexpr (type == KvType::F16) launch<fmt, keys, 3>(a, rows, G, st);
+        else if constexpr (type == KvType::F8) launch<fmt, keys, 3, 2>(a, rows, G, st);
+        else launch<fmt, keys, 4, 3>(a, rows, G, st);
+#else
+        launch_ada<fmt, keys>(a, rows, G, st);
 #endif
+    };
+    switch (p.kv_type) {
+    case KvType::F16: run.template operator()<KvType::F16>(); break;
+    case KvType::I8: run.template operator()<KvType::I8>(); break;
+    case KvType::I8G32: run.template operator()<KvType::I8G32>(); break;
+    case KvType::N4: run.template operator()<KvType::N4>(); break;
+    case KvType::F8: run.template operator()<KvType::F8>(); break;
+    }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
 }

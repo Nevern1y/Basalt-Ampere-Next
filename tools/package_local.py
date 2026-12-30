@@ -13,9 +13,12 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from serve.util.paths import filesystem_path  # noqa: E402
 WINDOWS = os.name == 'nt'
 EXT = '.exe' if WINDOWS else ''
 
@@ -145,31 +148,32 @@ def main():
         ap.error('Use CPython 3.12 x64 on the target platform')
     version = (ROOT / 'version-rtx30.txt').read_text().strip()
     label = f'{version}-{platform.system().lower()}-x64'
-    args.output.mkdir(exist_ok=True, parents=True)
-    out_dir = args.output.resolve()
+    out_dir = filesystem_path(args.output.resolve(), subtree=True)
+    out_dir.mkdir(exist_ok=True, parents=True)
     path = out_dir / (label + '.zip')
     sha_path = path.with_suffix('.zip.sha256')
     if path.exists() or sha_path.exists():
         ap.error('Refusing to replace an existing release; choose another --output')
-    staging = out_dir / f'.stage-{label}-{secrets.token_hex(6)}'
-    tmp_zip = out_dir / f'.{label}-{secrets.token_hex(6)}.zip.tmp'
-    tmp_sha = out_dir / f'.{label}-{secrets.token_hex(6)}.sha256.tmp'
-    staging.mkdir()
+    token = secrets.token_hex(6)
+    tmp_zip = out_dir / f'.{token}.zip.tmp'
+    tmp_sha = out_dir / f'.{token}.sha256.tmp'
     try:
-        dest = staging / label
-        files = stage(args, dest, version)
-        with zipfile.ZipFile(tmp_zip, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as z:
-            for f in files:
-                entry = zipfile.ZipInfo(f.relative_to(dest.parent).as_posix())
-                entry.create_system = 3
-                entry.external_attr = (0o100755 if f.suffix == '.sh' or f.parent == dest / 'bin' else 0o100644) << 16
-                entry.compress_type = zipfile.ZIP_DEFLATED
-                with f.open('rb') as src, z.open(entry, 'w') as out_file:
-                    shutil.copyfileobj(src, out_file, length=1 << 20)
+        # Complete cleanup of the dependency tree before exposing any release files.
+        with tempfile.TemporaryDirectory(prefix='.stage-', dir=out_dir) as staging:
+            dest = Path(staging) / label
+            files = stage(args, dest, version)
+            with zipfile.ZipFile(tmp_zip, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as z:
+                for f in files:
+                    entry = zipfile.ZipInfo(f.relative_to(dest.parent).as_posix())
+                    entry.create_system = 3
+                    entry.external_attr = (0o100755 if f.suffix == '.sh' or f.parent == dest / 'bin' else 0o100644) << 16
+                    entry.compress_type = zipfile.ZIP_DEFLATED
+                    with f.open('rb') as src, z.open(entry, 'w') as out_file:
+                        shutil.copyfileobj(src, out_file, length=1 << 20)
         digest = sha(tmp_zip)
-        os.replace(tmp_zip, path)
         line = f'{digest}  {path.name}\n'
         tmp_sha.write_text(line, encoding='ascii', newline='\n')
+        os.replace(tmp_zip, path)
         os.replace(tmp_sha, sha_path)
         print(line, end='')
     finally:
@@ -177,8 +181,6 @@ def main():
             tmp_zip.unlink()
         if tmp_sha.exists():
             tmp_sha.unlink()
-        if staging.exists() and staging.parent == out_dir and staging.name.startswith('.stage-'):
-            shutil.rmtree(staging)
 
 
 if __name__ == '__main__':

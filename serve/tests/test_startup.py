@@ -41,8 +41,8 @@ class Up(unittest.TestCase):
         self.router = Router([], shared=Shared(None), registry=self.registry)
         self.httpd = handler.serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
-        self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
 
     def call(self, method, path, body=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
@@ -191,6 +191,55 @@ class BackgroundChecks(unittest.TestCase):
         with mock.patch("serve.engine.modelfile.model_config", return_value={"args": [], "engine_bin": "/e/basalt"}):
             with self.assertRaisesRegex(server.ModelError, "no card"):
                 server.check_model(self.a(), [], [], [], set(), plan)
+
+    def test_muse_status_separates_requested_plan_and_measured_execution(self):
+        from serve.engine.process import info_facts
+        flags = ["--atx-activations", "int8", "--kv", "nvfp4"]
+        plan = dict(devices="0", kv="nvfp4", spec=0, atx_activations="int8", drafter="")
+        model = {"args": [], "arch": "museglimmer", "engine_bin": "/e/basalt"}
+        with mock.patch("serve.engine.modelfile.model_config", return_value=model):
+            with self.assertRaisesRegex(server.ModelError, "--atx-activations"):
+                server.check_model(self.a(max_running=1), [], flags, [], None, dict(plan, atx_activations="fp16"))
+            cfg = server.check_model(self.a(max_running=1), [], flags, [], None, plan)
+        svc = service("ATX")
+        svc.requested, svc.launch_plan = cfg["requested"], cfg["launch_plan"]
+        svc.engine.info = info_facts("INFO kv=nvfp4 spec=1 drafter=dflash2")
+        status = svc.v1_status()
+        self.assertIsNone(status["requested"]["spec"])
+        self.assertEqual(status["requested"]["atx_activations"], "int8")
+        self.assertEqual(status["launch_plan"]["atx_activations"], "int8")
+        self.assertNotIn("atx_activations", status["actual"])
+        self.assertNotIn("host_selector_bytes", status["actual"])
+        svc.engine.info.update(info_facts("INFO atx_activations=int8 swa_kv=fp16 attention=full gpu_weight_bytes=5368709120 "
+                                          "host_weight_bytes=123 host_embedding_bytes=456 host_selector_bytes=0 verify_rows=16 "
+                                          "lossy=--atx-activations=int8"))
+        actual = svc.v1_status()["actual"]
+        self.assertEqual((actual["kv"], actual["swa_kv"], actual["attention"], actual["atx_activations"]),
+                         ("nvfp4", "fp16", "full", "int8"))
+        self.assertEqual((actual["gpu_weight_bytes"], actual["host_weight_bytes"], actual["host_embedding_bytes"],
+                          actual["host_selector_bytes"]), (5368709120, 123, 456, 0))
+        self.assertEqual((actual["spec"], actual["drafter"], actual["verify_rows"]), (0, None, 16))
+        self.assertEqual(actual["lossy"], "--atx-activations=int8")
+        self.assertNotIn("kv_group", actual)
+        svc.engine.info.update(info_facts("INFO kv=int8 swa_kv=int8 kv_group=32"))
+        self.assertEqual(svc.v1_status()["actual"]["kv_group"], 32)
+
+    def test_muse_restart_rejects_lost_activation_mode(self):
+        from serve.engine.errors import EngineStartError
+        from serve.models import dialect_for
+        from serve.tests.test_lifecycle import ResidentEngine
+        svc = service("ATX")
+        svc.dialect = dialect_for("museglimmer")
+        svc.engine = ResidentEngine(svc.tok)
+        svc.launch_plan = dict(kv="fp16", atx_activations="int8")
+        svc.engine.info = dict(svc.launch_plan)
+        svc.ensure_loaded()
+        svc.engine.unload()
+        del svc.engine.info["atx_activations"]
+        with self.assertRaisesRegex(EngineStartError, "--atx-activations"):
+            svc.ensure_loaded()
+        self.assertFalse(svc.loaded())
+        self.assertIsNone(svc.v1_status()["actual"])
 
     def test_an_unknown_engine_flag_fails_that_model(self):
         with self.assertRaisesRegex(server.ModelError, "--nope is not an engine flag"):

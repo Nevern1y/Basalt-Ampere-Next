@@ -16,19 +16,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include "../platform/sparse_file.hpp"
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
-
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <winioctl.h>
-#endif
 
 int main() {
     using namespace basalt;
@@ -301,29 +293,7 @@ int main() {
             }
             h.file_bytes = cursor;
             std::memcpy(file.data(), &h, sizeof h);
-#ifdef _WIN32
-            HANDLE fh = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (fh == INVALID_HANDLE_VALUE) return false;
-            DWORD br = 0;
-            const bool sparse_ok = DeviceIoControl(fh, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &br, nullptr) != 0;
-            DWORD written = 0;
-            const bool write_ok = sparse_ok && WriteFile(fh, file.data(), (DWORD) file.size(), &written, nullptr) != 0 &&
-                                  written == (DWORD) file.size();
-            LARGE_INTEGER end{};
-            end.QuadPart = (LONGLONG) h.file_bytes;
-            const bool size_ok = write_ok && SetFilePointerEx(fh, end, nullptr, FILE_BEGIN) != 0 && SetEndOfFile(fh) != 0;
-            CloseHandle(fh);
-            return size_ok;
-#else
-            {
-                std::ofstream out(p, std::ios::binary);
-                out.write(file.data(), (std::streamsize) file.size());
-                if (!out) return false;
-            }
-            std::error_code ec;
-            fs::resize_file(p, h.file_bytes, ec);
-            return !ec;
-#endif
+            return test::write_sparse(p, file, h.file_bytes);
         };
         const fs::path td = fs::temp_directory_path() /
             ("basalt-v8-inspect-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -363,21 +333,21 @@ int main() {
                       "e " + std::to_string(l) + " 0 14 8 14 " + std::to_string(b_q6) + "\n";
             lay_bad += hdr + "e " + std::to_string(l) + " 0 14 8 14 " + std::to_string(b_q6) + "\n";
         }
-        const fs::path ok_p = td / "v8_ok.basalt";
+        const fs::path ok_p = td / u8"v8_проверка_入口.basalt";
         const fs::path bad_p = td / "v8_bad.basalt";
         const uint64_t gg_bytes = embd_bytes + head_bytes;
         check(write_v2(ok_p, {{"meta", meta, meta.size()}, {"dense", dense, dense.size()},
                               {"dense.index", dense_idx, dense_idx.size()}, {"hc8", hc8, hc8.size()},
                               {"experts", exps, exps.size()}, {"experts.layout", lay_ok, lay_ok.size()},
                               {"gguf", "", gg_bytes}}),
-              "write sparse synthetic v8_ok.basalt");
+              "write sparse synthetic v8 pack under a Unicode path");
         check(write_v2(bad_p, {{"meta", meta, meta.size()}, {"dense", dense, dense.size()},
                                {"dense.index", dense_idx, dense_idx.size()}, {"hc8", hc8, hc8.size()},
                                {"experts", exps, exps.size()}, {"experts.layout", lay_bad, lay_bad.size()},
                                {"gguf", "", gg_bytes}}),
               "write sparse synthetic v8_bad.basalt");
-        const auto ok_res = models::check_pack(ok_p.string());
-        const auto bad_res = models::check_pack(bad_p.string());
+        const auto ok_res = models::check_pack(test::utf8(ok_p));
+        const auto bad_res = models::check_pack(test::utf8(bad_p));
         check(ok_res.code.empty() && ok_res.single_gpu,
               ("builtin::check_pack accepts valid v8 mixed-quant pack: " + ok_res.error).c_str());
         check(!bad_res.code.empty(),
@@ -406,7 +376,7 @@ int main() {
                                   {"experts", exps, exps.size()}, {"experts.layout", lay_ok, lay_ok.size()},
                                   {"gguf", "", s_embd + s_head}}),
               "write synthetic v8_custom_vocab.basalt");
-        const auto custom_res = models::check_pack(custom_p.string());
+        const auto custom_res = models::check_pack(test::utf8(custom_p));
         check(custom_res.code.empty() && custom_res.single_gpu,
               ("builtin::check_pack accepts v8 pack with custom n_vocab=128: " + custom_res.error).c_str());
         check(core::gpu_budget_cap(4000, 3000) == 3000 && core::gpu_budget_cap(2000, 3000) == 2000 &&

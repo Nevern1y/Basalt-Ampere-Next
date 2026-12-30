@@ -193,7 +193,7 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     mg::LayerShape sh;
     sh.n_head = H, sh.n_kv = KV, sh.rot = window > 0 ? 64 : 0, sh.window = window;
     const std::vector<float> q = rnd((size_t) rows * H * hd, g, 1.f), gate = rnd((size_t) rows * H * hd, g, 2.f);
-    // fp16 values, or int8 cells (codes, then a scale per 64 channels) side by side
+    // fp16 values, or int8 cells (codes followed by group scales) side by side
     const int64_t cb = mg::kv_cell_bytes(kt, KV, hd);
     std::vector<uint8_t> kv((size_t) cap * cb);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -205,7 +205,7 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
             continue;
         }
         for (int i = 0; i < KV * hd; ++i) cell[i] = (uint8_t) (int8_t) code(g);
-        for (int i = 0; i < KV * (hd / mg::kKvGroup); ++i)
+        for (int i = 0; i < KV * (hd / mg::i8_group(kt)); ++i)
             reinterpret_cast<__half*>(cell + KV * hd)[i] = __float2half(0.005f + 0.01f * (float) (i + c % 7));
     }
     std::vector<int32_t> pos(rows);
@@ -295,6 +295,7 @@ int main() {
             for (int pos0 : {0, 40, 700, 2047, 5000})
                 for (mg::KvType kt : {mg::KvType::F16, mg::KvType::I8}) merge(rows, window, pos0, kt, g);
     merge(16, 2048, 8184, mg::KvType::I8, g);   // the path straddles the end of the ring
+    merge(16, 2048, 8184, mg::KvType::I8G32, g);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;

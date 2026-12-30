@@ -51,10 +51,19 @@ inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((posi
 /// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it). N4: NVFP4 as
 /// Meta publishes the KV cache: E2M1 codes, an E4M3 scale per 16 channels (the group's largest |value| / 6 rounded to
 /// E4M3), no tensor scale; used by the global layers only (layer_kv), the window layers' rings stay fp16.
-enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3 };
+/// I8G32 uses the remaining scale padding in the two-head ATX cache, without changing the cell size.
+enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, I8G32 = 4 };
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool scaled_i8(KvType t) { return t == KvType::I8 || t == KvType::I8G32; }
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int i8_group(KvType t) { return t == KvType::I8G32 ? 32 : 64; }
 /// --kv's word for the format.
 constexpr const char* kv_name(KvType t) {
-    return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : t == KvType::N4 ? "nvfp4" : "fp16";
+    return t == KvType::F8 ? "fp8" : scaled_i8(t) ? "int8" : t == KvType::N4 ? "nvfp4" : "fp16";
 }
 /// The format a layer's cells take under --kv `t`: N4 is a hybrid (the sliding-window layers keep fp16), the others apply to
 /// every layer.
@@ -64,16 +73,15 @@ constexpr KvType layer_kv(KvType t, bool window) { return t == KvType::N4 && win
 __host__ __device__
 #endif
 constexpr int kv_elem_bytes(KvType t) { return t == KvType::F16 ? 2 : 1; }
-constexpr int kKvGroup = 64;   ///< I8: channels a scale
 constexpr int kKvGroup4 = 16;  ///< N4: channels an E4M3 scale
 /// Bytes of a cell (one position's keys, or values, of n_kv heads of hd): the codes [n_kv][hd], then for I8 the scales
-/// [n_kv][hd / kKvGroup] (fp16), padded to 16 bytes. N4: the packed codes [n_kv][hd / 2] (channel 2i in byte i's low
+/// [n_kv][hd / i8_group(t)] (fp16), padded to 16 bytes. N4: the packed codes [n_kv][hd / 2] (channel 2i in byte i's low
 /// nibble), then the scales [n_kv][hd / 16] (E4M3 bytes), padded to 16 bytes.
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
 constexpr int64_t kv_cell_bytes(KvType t, int n_kv, int hd) {
-    return t == KvType::I8   ? ((int64_t) n_kv * hd + (int64_t) n_kv * (hd / kKvGroup) * 2 + 15) / 16 * 16
+    return scaled_i8(t) ? ((int64_t) n_kv * hd + (int64_t) n_kv * (hd / i8_group(t)) * 2 + 15) / 16 * 16
            : t == KvType::N4 ? ((int64_t) n_kv * (hd / 2 + hd / kKvGroup4) + 15) / 16 * 16
                              : (int64_t) n_kv * hd * kv_elem_bytes(t);
 }
@@ -85,7 +93,7 @@ struct SegKv {
     void* v = nullptr;
     int64_t cap = 0;
     /// Bytes from one cell to the next in `k` and in `v`: a conversation's caches in one range, a position's cells side by
-    /// side (core::PooledKv::add_cells). 0: [cap][n_kv][hd] alone.
+    /// side (core::PooledKv::add_cells). 0: consecutive complete cells, including inline scales and padding.
     int64_t cs = 0, vcs = 0;
 };
 /// Head `h`'s first element (of `eb` bytes) in cell `cell` of a cache of n_kv heads of `hd` elements, cells `cs` bytes apart
@@ -134,9 +142,6 @@ struct Prep {
     float* q_out = nullptr;              ///< out: [rows][n_head][hd]
     KvSegs kv;
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
-    /// decode: the keys a segment's last row reads before its own position (its window's, at most this many, the
-    /// latest) are prefetched into L2 before the wait, so the attention after the prep finds them there (0: none)
-    int64_t warm_keys = 0;
 };
 void attn_prep(const Prep& p, int rows, void* stream);
 

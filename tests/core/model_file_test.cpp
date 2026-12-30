@@ -433,6 +433,27 @@ int main() {
                       ta->part != tamp->part,
                   "v3 composite sidecar reads external gguf and local gguf_ampere without overlap");
         }
+        check(sm.verify_section("gguf", verr) && sm.verify_section("gguf_ampere", verr),
+              "section verification follows the backing part, not just the local file");
+        {
+            std::fstream f(sc, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp((std::streamoff) sm.find("gguf_ampere")->offset + 63);
+            f.put('X');
+        }
+        check(!sm.verify_section("gguf_ampere", berr) && berr.find("SHA-256") != std::string::npos,
+              "verification rejects a modified slab boundary byte");
+        {
+            std::fstream f(sc, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp((std::streamoff) sm.find("meta")->offset + 2);
+            f.put('X');
+        }
+        check(bad.open(sc.string(), berr) && !bad.load_meta(berr) && berr.find("SHA-256") != std::string::npos,
+              "a structurally valid but modified sidecar metadata section is refused");
+        ExtSec alias = ex_gg;
+        alias.name = "dflash";
+        write_v3_file(sc, {{"parts", manifest}, {"meta", sc_meta}}, {alias}, 1, 2, pid, kV3FlagPartsManifest);
+        check(!bad.open(sc.string(), berr) && berr.find("does not match") != std::string::npos,
+              "the correct bytes under the wrong external section role are refused");
         // Negative: path traversal rejected
         const std::string bad_trav = std::string(R"({"version":1,"parts":[{"part":2,"path":"../m.basalt","file_bytes":)") +
                                      std::to_string(src_bytes) + R"(,"header_sha256":")" + src_hsha + R"("}]})";

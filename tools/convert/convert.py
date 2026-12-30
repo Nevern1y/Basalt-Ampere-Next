@@ -267,7 +267,10 @@ def export_tokenizer(first_gguf: Path, out_dir: Path) -> list[Path]:
 def source_architecture(first_gguf: Path) -> str | None:
     """`general.architecture` from the first shard's header."""
     from gguf_reader import GGUFFile
-    return GGUFFile(first_gguf).metadata.get("general.architecture")
+    try:
+        return GGUFFile(first_gguf).metadata.get("general.architecture")
+    except (OSError, ValueError, OverflowError) as e:
+        die(f"cannot read {first_gguf}: {e}")
 
 
 def source_tensors(model: S.SourceModel, own_sections=()):
@@ -1262,7 +1265,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sections-from", metavar="PACK.basalt",
                     help="with --checkpoint or --gguf: the drafter and vision projector come from this .basalt; everything "
-                         "else from the checkpoint or the GGUF")
+                         "else from the checkpoint or the GGUF. With Muse Glimmer --gguf and --drafter: "
+                         "reference the verified target .basalt instead of copying its weights")
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
@@ -1314,7 +1318,8 @@ def main():
     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with a muse_glimmer "
-                    "--checkpoint: Meta's DFlash 2 drafter added as dflash.* tensors; with --into a qwen4exp pack: "
+                    "--checkpoint or Muse Glimmer --gguf: a matching DFlash 2 checkpoint or GGUF, respectively; "
+                    "with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter stored whole as the dflash2 section")
     ap.add_argument("--vision-from", metavar="DIR",
                     help="with a BF16 muse_glimmer --checkpoint: the vision tower taken from the NVFP4 release in DIR")
@@ -1374,12 +1379,14 @@ def main():
             die(str(e))
         sys.exit(0 if ok else 1)
     if a.verify:
-        if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
-            ap.error("--verify takes --gguf and nothing else")
-        if len(a.gguf) == 1 and source_architecture(Path(a.gguf[0])) == "muse-glimmer":
+        if not a.gguf or a.out or a.checkpoint or a.dspark or a.dflash2:
+            ap.error("--verify requires --gguf and no --out")
+        if source_architecture(Path(a.gguf[0])) == "muse-glimmer":
             import museglimmer_gguf
             museglimmer_gguf.build(a, Job, fingerprint, die)
             return
+        if a.sections_from:
+            ap.error("--verify with --sections-from requires Muse Glimmer --gguf and --drafter")
         import verify_pack
         try:
             ok = verify_pack.verify(a.verify, a.gguf, a.workers)
@@ -1511,8 +1518,6 @@ def main():
         return
     src_arch = source_architecture(Path(a.gguf[0]))
     if src_arch == "muse-glimmer":
-        if len(a.gguf) != 1 or a.sections_from or a.dry_run or a.mtp_source or a.compat_bf16 or a.head or a.dfly or a.dspark or (a.mmproj and a.no_vision):
-            ap.error("Muse Glimmer needs one --gguf, optional --drafter and --mmproj, and --out")
         import museglimmer_gguf
         museglimmer_gguf.build(a, Job, fingerprint, die)
         return

@@ -294,10 +294,19 @@ class Manager:
                 if not result.get('loaded') or result.get('context', {}).get('native') != self.selected.facts['context']:
                     raise Problem('load_failed', 'Native engine did not load the planned context')
                 actual = result.get('actual')
+                expected = self.selected.facts
+                if 'atx_activations' in expected:
+                    if not isinstance(actual, dict):
+                        raise Problem('load_failed', 'Native engine did not report the active ATX settings')
+                    for key in ('atx_activations', 'kv', 'spec'):
+                        if actual.get(key) != expected[key]:
+                            raise Problem('load_failed', f'Native engine did not preserve the planned {key} setting')
+                    if actual.get('drafter') != (expected['drafter'] or None):
+                        raise Problem('load_failed', 'Native engine did not preserve the planned drafter')
                 if isinstance(actual, dict):
-                    if actual.get('slots') != self.selected.facts['slots']:
+                    if actual.get('slots') != expected['slots']:
                         raise Problem('load_failed', 'Native engine did not preserve the planned slot count')
-                    if actual.get('vision') != self.selected.facts['vision']:
+                    if actual.get('vision') != expected['vision']:
                         raise Problem('load_failed', 'Native engine did not preserve the planned vision setting')
                 worker.actual_at_load = actual
             with self.lock:

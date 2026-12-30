@@ -57,6 +57,7 @@ int main(int argc, char** argv) {
         o.model = pack;
         o.spec_given = true;
         o.spec = 16;
+        if (a->finish_flags(o)) return 1;
         if (a->planned_spec(o) == 0) {
             std::printf("skip: %s carries no drafter\n", pack.c_str());
             return 77;
@@ -66,6 +67,8 @@ int main(int argc, char** argv) {
     req.paths = {pack};
     req.max_context = 1024;
     req.sessions = 2 * kSlots;
+    req.vram_reserve_given = true;
+    req.vram_reserve_mib = 1024;
     req.draft = true;
     req.spec = 16;
     model::Started started;
@@ -162,13 +165,21 @@ int main(int argc, char** argv) {
                   "two-pass draft ids and confidences match for slot " + std::to_string(i));
         }
     }
-    // each twin alone: the solo window's tree
+    // Replay the identical block alone. ATX uses a path, older solo drafters return a tree.
     for (int i = kSlots; i < 2 * kSlots; ++i) {
         int32_t tids[16] = {};
         float tconf[16] = {};
         int tn = 0;
-        need(s[(size_t) i]->draft_begin(next[i], pos[i], kDrafts), "draft_begin");
+        const bool path = loaded.geo().draft.atx;
+        const int width = path ? n[i] : kDrafts;
+        need(s[(size_t) i]->draft_begin(next[i], pos[i], width), "draft_begin");
         need(s[(size_t) i]->draft_end(tids, tconf, kDrafts, tn, {}), "draft_end");
+        if (path) {
+            check(tn == width && !std::memcmp(tids, ids[i], tn * sizeof(*tids)) &&
+                      !std::memcmp(tconf, conf[i], tn * sizeof(*tconf)),
+                  "slot " + std::to_string(i) + " alone reproduces its entire batched ATX path and confidences");
+            continue;
+        }
         bool marked = tn == kDrafts;
         for (int k = 0; k < tn; ++k) marked = marked && tconf[k] == 2.0f;
         check(marked && tids[0] == ids[i][0],

@@ -62,37 +62,8 @@ __device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos
 }
 
 // ---- preparation: one warp per (row, item); items are the q heads, then the k heads, then the v heads
-// The cells of the keys before row blockIdx.y's position that its attention reads (the latest p.warm_keys of them) into L2,
-// when the row is the last of its segment: the blocks of the row split the cells' 128-byte lines. The keys are older than
-// the window's, written by earlier calls, so this runs before the wait.
-__device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
-    const int r = blockIdx.y;
-    if (r >= rows) return;
-    if (r + 1 < rows && (p.kv.at.n == 0 || bk::seg_of(p.kv.at, r + 1) == bk::seg_of(p.kv.at, r))) return;
-    const int64_t pos = p.pos[r];
-    int64_t lo = p.sh.window > 0 ? pos - p.sh.window + 1 : 0;
-    if (lo < pos - p.warm_keys) lo = pos - p.warm_keys;
-    if (lo < 0) lo = 0;
-    if (lo >= pos) return;
-    const SegKv& c = seg_kv(p.kv, r);
-    const int64_t len = kv_cell_bytes(p.kv_type, p.sh.n_kv, kHeadDim);
-    const int64_t codes = p.kv_type == KvType::N4 ? len : (int64_t) p.sh.n_kv * kHeadDim * (p.kv_type == KvType::F16 ? 2 : 1);
-    const int64_t ks = c.cs ? c.cs : codes, vs = c.vcs ? c.vcs : codes;
-    const int L = (int) ((len + 127) / 128) + 1;   // a cell's lines, one more for a cell across a line
-    const int64_t n = (pos - lo) * 2 * L;
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const int64_t key = lo + i / (2 * L);
-        const int kind = (int) (i / L) & 1, j = (int) (i % L);
-        const int64_t cell = key % c.cap;
-        const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
-        const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
-    }
-}
-
 __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
-    if (p.warm_keys > 0) warm_keys(p, rows);
-    bk::pdl_launch_dependents();   // the attention after it reads nothing before its own wait
+    bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int lane = threadIdx.x & 31;
     const int item = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
@@ -126,14 +97,15 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
 #pragma unroll
             for (int i = 0; i < D; ++i) x[i] *= gain[lane * D + i];
         }
-        rotate(x, lane, sh.rot, pos, p.rope);
+        if (sh.rot) rotate(x, lane, sh.rot, pos, p.rope);
     }
     if (kind == 0) {
         float* o = p.q_out + ((size_t) r * sh.n_head + head) * kHeadDim + lane * D;
         *reinterpret_cast<float4*>(o) = make_float4(x[0], x[1], x[2], x[3]);
         return;
     }
-    const int64_t cs = kind == 2 ? c.vcs : c.cs;
+    const int64_t stride = kind == 2 ? c.vcs : c.cs;
+    const int64_t cs = stride ? stride : kv_cell_bytes(p.kv_type, sh.n_kv, kHeadDim);
     uint8_t* base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
     if (p.kv_type == KvType::F16) {
         __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D);
@@ -153,7 +125,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         uint32_t q[D];
 #pragma unroll
         for (int i = 0; i < D; ++i) q[i] = kv4_code(fminf(fmaxf(__fdiv_rn(x[i], sd), -6.0f), 6.0f));
-        uint8_t* cell0 = base + (cs ? cell * cs : cell * kv_cell_bytes(KvType::N4, sh.n_kv, kHeadDim));
+        uint8_t* cell0 = base + cell * cs;
         *reinterpret_cast<uint16_t*>(cell0 + head * rb + lane * 2) = (uint16_t) (q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12));
         if ((lane & 3) == 0) cell0[sh.n_kv * rb + head * (kHeadDim / kKvGroup4) + (lane >> 2)] = (uint8_t) sb;
         return;
@@ -166,12 +138,13 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         *reinterpret_cast<uint32_t*>(codes) = w;
         return;
     }
-    // I8: the 64-channel group's scale (lanes 0..15, 16..31) rounded to fp16, the codes against it
+    // I8: round the group scale to the stored fp16 before choosing the codes.
     float amax = 0.f;
 #pragma unroll
     for (int i = 0; i < D; ++i) amax = fmaxf(amax, fabsf(x[i]));
 #pragma unroll
-    for (int o = 1; o < 16; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    for (int o = 1; o < 8; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    if (p.kv_type == KvType::I8) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
     const __half sh16 = __float2half_rn(amax / 127.0f);
     const float sd = __half2float(sh16), inv = sd > 0.f ? 1.0f / sd : 0.f;
     uint32_t w = 0;
@@ -181,9 +154,10 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         w |= (uint32_t) (uint8_t) (int8_t) q << (8 * i);
     }
     *reinterpret_cast<uint32_t*>(codes) = w;
-    if ((lane & 15) == 0) {
-        __half* sc = reinterpret_cast<__half*>(base + kv_elem(cs, cell, sh.n_kv, 0, kHeadDim, 1) + (int64_t) sh.n_kv * kHeadDim);
-        sc[head * (kHeadDim / kKvGroup) + (lane >> 4)] = sh16;
+    const int shift = p.kv_type == KvType::I8G32 ? 3 : 4;
+    if ((lane & ((1 << shift) - 1)) == 0) {
+        __half* sc = reinterpret_cast<__half*>(base + cell * cs + (int64_t) sh.n_kv * kHeadDim);
+        sc[(head * 32 + lane) >> shift] = sh16;
     }
 }
 

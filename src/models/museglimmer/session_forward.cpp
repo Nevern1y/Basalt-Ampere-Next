@@ -12,7 +12,7 @@ void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, b
 
 // The global layers' launch bound: a power of two at least the keys of the call's last position.
 int64_t Session::full_keys_of(int64_t last) {
-    int64_t k = 1024;
+    int64_t k = 256;
     while (k < last + 1) k <<= 1;
     return k;
 }
@@ -43,14 +43,26 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) rows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
-    if (m_.streamer().active()) {
-        if (head > 0 && !sh_->prompt.lend_to_decode(stream_, err)) return false;
+    const bool streamed = m_.streamer().active();
+    if (streamed && head > 0 && !sh_->prompt.lend_to_decode(stream_, err)) return false;
+    const uint64_t gen = m_.streamer().generation();
+    if (graph_gen_ != gen) {
+        graphs_.clear();
+        direct_.clear();
+        graph_gen_ = gen;
+    }
+    const bool can_graph = !m_.streamer().profiling() && (!streamed || (g_.atx_only && m_.streamer().all_cached()));
+    if (!can_graph) {
         body(rows, head, keys, logits_, tree);
         return check(err);
     }
     auto it = graphs_.find(key);
-    if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
-    if (direct_.insert(key).second) {   // a shape's first window runs direct
+    if (it != graphs_.end()) {
+        if (!it->second.launch(stream_, err) || !check(err)) return false;
+        if (streamed) m_.streamer().record_cached_pass();
+        return true;
+    }
+    if (direct_.insert(key).second || (streamed && graphs_.size() >= 4)) {   // a shape's first window runs direct
         body(rows, head, keys, logits_, tree);
         return check(err);
     }
@@ -164,13 +176,9 @@ void Session::project_head(int rows, int head, float* logits) {
     const Mat& hm = m_.head();
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
-    if (hm.type == 45) m_.streamer().profile_resident((uint64_t) hm.rows * hm.K / 64 * 36);
+    if (m_.streamer().profiling() && hm.bytes) m_.streamer().profile_resident(hm.bytes);
     m_.streamer().profile_stage(core::DenseStage::idle, stream_);
 }
-
-// the keys a decode row's attention finds in L2 (attn_prep's warm_keys): every window layer's, the latest of a global
-// layer's
-constexpr int64_t kWarmKeys = 8192;
 
 void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree,
                      const PromptPath::Prefix* prefix) {
@@ -178,21 +186,23 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
     core::DenseWeightStreamer* sm = m_.streamer().active() ? &m_.streamer() : nullptr;
+    core::DenseWeightStreamer* prof = m_.streamer().profiling() ? &m_.streamer() : nullptr;
     const auto bind_m = [&](const Mat& src, core::ScopedStreamWeight& guard) {
+        if (prof && src.w && src.stream_id == core::kNoStreamId && src.bytes) prof->profile_resident(src.bytes);
         guard = core::ScopedStreamWeight(sm, src.stream_id, src.w, st);
         Mat out = src;
         out.w = guard.get();
         return out;
     };
     const auto bind_s = [&](const StqMat& src, core::ScopedStreamWeight& guard) {
-        if (sm && src.blob) sm->profile_resident(src.bytes);
+        if (prof && src.blob) prof->profile_resident(src.bytes);
         guard = core::ScopedStreamWeight(sm, src.stream_id, src.blob, st);
         StqMat out = src;
         out.blob = guard.get();
         return out;
     };
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
-        if (sm) sm->profile_stage(core::DenseStage::projection, st);
+        if (prof) prof->profile_stage(core::DenseStage::projection, st);
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         Prep p;
@@ -202,21 +212,36 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             gate = x.qg + qd * rows;
             float* k = gate + qd * rows;
             float* v = k + kd * rows;
-            {
-                core::ScopedStreamWeight gq;
-                native_product(bind_m(w.q, gq), x.act, x.qg, rows, x.ws, st);
-            }
-            {
-                core::ScopedStreamWeight gg;
-                native_product(bind_m(w.attn_gate, gg), x.act, gate, rows, x.ws, st);
-            }
-            {
-                core::ScopedStreamWeight gk;
-                native_product(bind_m(w.k, gk), x.act, k, rows, x.ws, st);
-            }
-            {
-                core::ScopedStreamWeight gv;
-                native_product(bind_m(w.v, gv), x.act, v, rows, x.ws, st);
+            const bool shared_atx = atx::supported(w.q.type) && atx::supported(w.attn_gate.type) &&
+                                    atx::supported(w.k.type) && atx::supported(w.v.type);
+            if (shared_atx) {
+                const auto rotated = atx::rotate_input(x.act, true, E, rows, x.ws.partial, st, w.q.activations);
+                const auto run_rot = [&](const Mat& src, float* out) {
+                    core::ScopedStreamWeight g;
+                    const Mat m = bind_m(src, g);
+                    atx::product_rotated(m.type, m.w, rotated, (int) m.rows, out, (int) m.rows, m.rotary_rows, st);
+                };
+                run_rot(w.q, x.qg);
+                run_rot(w.attn_gate, gate);
+                run_rot(w.k, k);
+                run_rot(w.v, v);
+            } else {
+                {
+                    core::ScopedStreamWeight gq;
+                    native_product(bind_m(w.q, gq), x.act, x.qg, rows, x.ws, st);
+                }
+                {
+                    core::ScopedStreamWeight gg;
+                    native_product(bind_m(w.attn_gate, gg), x.act, gate, rows, x.ws, st);
+                }
+                {
+                    core::ScopedStreamWeight gk;
+                    native_product(bind_m(w.k, gk), x.act, k, rows, x.ws, st);
+                }
+                {
+                    core::ScopedStreamWeight gv;
+                    native_product(bind_m(w.v, gv), x.act, v, rows, x.ws, st);
+                }
             }
             p.k = k, p.v = v, p.ldq = qd, p.ldk = p.ldv = kd;
         } else {
@@ -240,13 +265,12 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.q_out = x.qp;
         p.kv = kv_segs(l);
         p.tree = tree ? x.tree : nullptr;
-        p.warm_keys = kWarmKeys;
-        if (sm) sm->profile_stage(core::DenseStage::attention, st);
+        if (prof) prof->profile_stage(core::DenseStage::attention, st);
         attn_prep(p, rows, st);
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = gate, a.ld_gate = p.ldq, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
-        a.max_keys = s.window > 0 ? s.window : full_keys;
+        a.max_keys = full_keys;   // attn_chunks also applies the SWA bound
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
@@ -260,18 +284,19 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             a.stq_r0 = 0;
             a.stq_T = rows;
             attn_rows(a, qd, rows, st);
-            if (sm) sm->profile_stage(core::DenseStage::projection, st);
+            if (prof) prof->profile_stage(core::DenseStage::projection, st);
             if (prefix) sh_->prompt.prefix_output(dense_of(stq_o), l, prefix->rows, st);
             stq_dense_gemm_prepped(dense_of(stq_o), x.tmp, E, rows, x.stq, st);
         } else {
             attn_rows(a, qd, rows, st);
+            if (prof) prof->profile_stage(core::DenseStage::projection, st);
             core::ScopedStreamWeight go;
             product(x, bind_m(w.o, go), x.tmp, E, rows, x.act, st);
         }
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
-        if (sm) sm->profile_stage(core::DenseStage::gate_up, st);
+        if (prof) prof->profile_stage(core::DenseStage::gate_up, st);
         if (m_.pack().mx8) {
             core::ScopedStreamWeight ggu, gd;
             LayerWeights lw = w;
@@ -302,8 +327,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         } else if (g_.native) {
             {
                 core::ScopedStreamWeight gg, gu;
-                native_swiglu(bind_m(w.gate, gg), bind_m(w.up, gu), x.act, x.act_h, nullptr, rows, x.ws, st);
+                const Mat mg = bind_m(w.gate, gg);
+                const Mat mu = bind_m(w.up, gu);
+                native_swiglu(mg, mu, x.act, x.act_h, nullptr, rows, x.ws, st);
             }
+            if (prof) prof->profile_stage(core::DenseStage::down, st);
             core::ScopedStreamWeight gd;
             product(x, bind_m(w.down, gd), x.mlp, E, rows, x.act_h, st);
         } else {

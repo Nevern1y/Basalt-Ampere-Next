@@ -89,6 +89,11 @@ Flow Request::restore() {
         return slot.partial && (slot.partial_prompt.empty() ||
                                 (slot.partial_prompt == ids32 && slot.partial_imgs == runtime_.req_imgs));
     };
+    int64_t cancelled_reply = -1;
+    const auto reply_start = [](const BSlot& slot) -> int64_t {
+        // The latest pick hasn't been fed yet. A stopped prefill owns no reply cells.
+        return slot.stop && slot.produced > 1 ? slot.p - slot.produced + 1 : -1;
+    };
     if (in_slot) {
         slot_draft_out();
         solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.cvec_cached, std::move(runtime_.checks)};
@@ -101,6 +106,7 @@ Flow Request::restore() {
         runtime_.live_ok = false;
         runtime_.cvec_cached = sb.cvec;
         if (sb.cached) {
+            cancelled_reply = reply_start(sb);
             runtime_.live = std::move(sb.ids);
             runtime_.live_imgs = std::move(sb.imgs);
             runtime_.live_ok = runtime_.o.prompt_cache > 0;
@@ -123,6 +129,7 @@ Flow Request::restore() {
     // slot 0 is the solo session: what an idle slot 0 holds is the live conversation, in place
     if (runtime_.slot0_solo() && !in_slot && !runtime_.bs.empty() && runtime_.bs[0].cached && !runtime_.bs[0].active) {
         BSlot& s0 = runtime_.bs[0];
+        cancelled_reply = reply_start(s0);
         own_partial = same_partial(s0);
         own_partial_from0 = s0.partial_from0;
         own_partial_chunk = s0.partial_chunk;
@@ -146,7 +153,22 @@ Flow Request::restore() {
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) respell_prompt();
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {
-        if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }
+        if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) {
+            resume = (int64_t) runtime_.live.size();
+            from_live = true;
+        } else if (runtime_.live_ok && cancelled_reply > 0 && n > cancelled_reply &&
+                   runtime_.live_imgs.empty() && runtime_.req_imgs.empty()) {
+            // BSTOP may arrive after a multi-token BT or while its next window runs. The
+            // new prompt tells us exactly which part of the cancelled reply the client kept.
+            auto& live = runtime_.live;
+            const size_t limit = std::min(live.size(), (size_t) (n - 1));
+            const auto prefix = std::mismatch(live.begin(), live.begin() + limit, ids32.begin()).first - live.begin();
+            if (prefix >= cancelled_reply && runtime_.slot_session(own_slot).rewind_reply(prefix)) {
+                live.resize((size_t) prefix);
+                resume = prefix;
+                from_live = true;
+            }
+        }
         for (const ConvCheckpoint& c : runtime_.checks)
             if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
                 resume = (int64_t) c.ids.size();

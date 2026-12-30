@@ -74,14 +74,17 @@ bool restore(model::ModelSession& s, const std::vector<uint8_t>& bytes, int64_t 
 
 int32_t token_at(int64_t i) { return 1000 + (int32_t) ((i * 7919) % 100000); }
 
-void run(const std::string& pack, const char* kv, bool drafter) {
+void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = false) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
-    constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
+    constexpr int kContext = 8192, kPrompt = 6600;   // wraps the native ring twice and the larger checkpoint ring once
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = kContext;
     req.sessions = 1;
+    req.vram_reserve_given = true;
+    req.vram_reserve_mib = 1024;
     req.kv = kv;
+    req.atx_int8 = atx_int8;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
     model::Started started;
@@ -152,6 +155,12 @@ void run(const std::string& pack, const char* kv, bool drafter) {
         need(s.draft_end(ids, conf, 15, nd, {}), "draft_end");
         check(nd == 15, "the drafter offers 15 drafts past the ring wrap" + at_kv);
     }
+    if (loaded.geo().atx_only) {
+        const int lag = models::museglimmer::prompt_chunk(loaded.geo());
+        core::RunningState delayed;
+        need(s.running_state(at - lag, true, delayed), "checkpoint at oldest undamaged position");
+        check(!s.running_state(at - lag - 1, true, delayed).ok(), "a snapshot one row beyond the retained window is refused");
+    }
     const std::vector<uint8_t> state = save(s, at);
     check(state.size() == s.running_bytes(), "the saved state of the wrapped rings is running_bytes() long" + at_kv);
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
@@ -174,11 +183,17 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     const size_t cell = name == "nvfp4" ? 144 : name == "int8" ? 272 : 512;
     check(cells.size() == 13 && cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
           "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
+    const int format = cells.back().format;
+    // G32 and G64 both use 272 bytes. Reject an incompatible snapshot even though the length matches.
+    cells.back().format = atx_int8 ? 4 : format + 1;
+    check(!s.restore_cells(cells, at).ok(), "reject the last layer in a different cache format before copying");
+    cells.back().format = format;
     if (drafter && s.streamed_verification()) {
         need(s.draft_begin(lead.back(), at, 15), "launch a tree before preemption");
         need(s.draft_end(ids, conf, 15, nd, {}), "read pending tree before preemption");
         auto* proposal = dynamic_cast<model::TreeDraftSession&>(s).draft_proposal();
-        check(nd > 0 && proposal && proposal->tree(), "preemption starts with a pending tree" + at_kv);
+        check(nd > 0 && proposal && proposal->tree() == !loaded.geo().draft.atx && proposal->n_nodes == nd + 1,
+              "preemption starts with a complete proposal of the selected kind" + at_kv);
         const auto generation = proposal->generation;
         s.kv_trim(0);
         check(!proposal->tree() && !proposal->n_nodes && proposal->generation != generation,
@@ -224,9 +239,16 @@ int main(int argc, char** argv) {
     }
     program::CommonOptions o;
     o.model = pack;
-    const bool drafter = models::museglimmer::make_adapter()->planned_spec(o) > 0;
+    o.spec_given = true;
+    o.spec = 16;
+    if (models::museglimmer::make_adapter()->finish_flags(o)) return 1;
+    const bool drafter = o.spec >= 2;
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
     for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter);
+    models::museglimmer::Pack source;
+    std::string error;
+    if (!models::museglimmer::open_pack(pack, source, error)) return 1;
+    if (source.geo.atx) run(pack, "int8", drafter, true);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

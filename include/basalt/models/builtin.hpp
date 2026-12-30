@@ -21,6 +21,8 @@ struct PackCheck {
     int64_t layers = 0, width = 0, experts = 0;
     bool single_gpu = false;
     bool mtp = false, dflash2 = false, vision = false;
+    bool atx = false;
+    uint64_t idle_stage_cells = 0;
     std::string drafter;
 };
 PackCheck check_pack(const std::string& path);
