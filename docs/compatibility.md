@@ -35,7 +35,7 @@ Run `bin/basalt --capabilities` (Windows: `bin\basalt.exe`) to see what is actua
 | `qwen4exp` | Swift Q4_K: local Windows `sm_86` generation; [public NVFP4 and MXFP8](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/tree/e986e975935d96b01f491dd9f9bf4ca9dce112d5) (NVFP4 verified via v3 zero-copy sidecar, `experts.layout v8` mixed-quant kernel parity, DFlash2, MTP, and vision); [legacy NVFP4](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/tree/48ac27498ea36dbcc56db55fe96eba6b4b05626a) | No DFlash2 across split. MXFP8 experts require one GPU (verified on real expert blobs, not full-pack generation yet). Legacy public generation on two cards is a community report. |
 | `qwen35` | [27B dense](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt/tree/531b0d26ccfb8d144b46d81a4f6ed295e75098b9) · metadata | Resident stack; exceeds 10 GiB on one card. |
 | `qwen35moe` | [35B-A3B](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt/tree/e46bf8b2bb89e82f77b7de6782e1a262ecf45a15) · metadata | Shared dense implementation, resident experts, one GPU. |
-| `gemma4` | **26B-A4B NVFP4-F8** · [Community verified — RTX 3060 12 GB](#gemma-4-on-rtx-3060) · Windows v0.3.0-beta.2, `core`, 67.02 decode tok/s | One client, text only. 262,144 was the configured limit, not the measured prompt length. No prefix hits reported. |
+| `gemma4` | **26B-A4B NVFP4-F8** · [Community verified — RTX 3060 12 GB](#gemma-4-on-rtx-3060) · Windows beta.2 `core`: 67.02 decode tok/s; beta.4 repeat: 604/607 tokens reused | One client, text only. 262,144 was the configured limit, not the measured prompt length. |
 | `gemma4` | **12B dense / 31B** · compiled, need full-weight tests. [Local metadata checks: 12B and 26B-A4B](https://huggingface.co/jesdga/Gemma-4-Basalt/tree/7e2073bb9cfd8e5cc94765656d95c03668c3b676) | F8 row-scaled heads, sliding/full attention. The dense 12B exceeds 10 GiB. The 26B report does not cover either dense variant. |
 | `inkling2` | [Mini NVFP4-MX8](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt/tree/98f097d09dc22378360ed83602ecf41d7cad417a) · generated on Windows `sm_86` (RAM spill, DSpark `spec=16`, vision with VRAM return, checkpoint round-trip) | Repeated layer visits have independent KV. Expert spill requires RAM. The native loader uses a Q8_0 execution copy of the BF16 output head. |
 | `deepseek41` | [Flash](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/tree/052bec6e9c4ce4382107ef4cee23de8f2c2989b5) · metadata | Compressed attention, Engram and tiered experts; very large file. |
@@ -58,6 +58,20 @@ Metadata here means bounded ranges of the published headers, tokenizer, indexes 
 | Method | `benchmark.py --suite core`, one client, seed 42. Aggregate server-side decode excludes prefill. TTFT runs to the first content delta. |
 | Results | 1,159 output tokens in 17.2946 s of decode: **67.02 tok/s**. Median TTFT **901.1 ms**. See #6 for individual tasks. |
 | Limits | `--prompt-cache 3`, 8,159 MiB conversation cache. The checkpoint pool was reported off; all requests showed zero reused tokens. The second Python task followed eight other requests, not an immediate repeat. This run did not establish reuse, full-context operation, image inference or answer accuracy. |
+
+[The reporter's beta.4 retest](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/6#issuecomment-8187536494) used the same pack, one slot, `--spec 7 --scenario agent` and no explicit checkpoint limit. The pool held three 200 MiB checkpoints and a save. An immediate repeat read only 3 of 607 tokens; TTFT fell from 2.1 s to 0.4 s. This did not test switching back after a different conversation.
+
+### Flash-Next on two RTX 3090s
+
+[@Sugoi-TI's Linux report (#10)](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/10) confirmed generation on Qwen3.8-Flash-Next UD-Q4_K_XL. On beta.4, `peer` was much slower than `split` on those cards. The beta.4 Linux archive used CUDA fast compilation. On one SM86 GPU this alone reproduced millisecond-scale waits and FP32 row differences. The [low-memory build](building.md#tests) now keeps normal CUDA optimization. This is not a measurement of two-card throughput. To isolate the peer kernel, build with `BUILD_TESTING=ON` and run the following for each GPU:
+
+```sh
+cmake --build build --target dec_moe_parity
+CUDA_VISIBLE_DEVICES=0 build/dec_moe_parity --peer-rings
+CUDA_VISIBLE_DEVICES=1 build/dec_moe_parity --peer-rings
+```
+
+This sends synthetic Q4_K experts with alternating Q5_1 and Q8_0 down projections to one GPU, checks every returned row and reports host round trips for 1, 2, 4 and 8 experts. It does not measure inter-card traffic. For the full model compare the same prompts and expert placement on both versions with `bin/basalt --serve --model "$P" --gpu 1,0 --gpu-mode peer --kv int8 --max-context 262144 --wait-stats`. Compare the per-count waits with `split` and the reverse GPU order; share counters, not private prompts or logs.
 
 ### Public non-Qwen native example
 

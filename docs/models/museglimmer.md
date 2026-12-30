@@ -11,6 +11,30 @@ or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafte
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
 tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
+### ATX Compact
+
+An existing text-only [ATX Compact import](../model-file/museglimmer.md#atx-compact-gguf) needs no reconversion.
+Start with one slot and the original arithmetic:
+
+```sh
+python launch.py --model Compact.basalt --gpu 0 --max-context 65536 --max-running 1 --vision off --spec 0 --kv fp16 --atx-activations fp16 --vram-reserve-mib 1152 --ram-reserve-mib 4096
+```
+
+`--kv int8` compresses the attention cache, not the inputs to the projections. `--atx-activations int8`
+quantizes the rotated inputs in both prompt and decode, except for the shared Q, gate, K and V input to
+global attention. That input stays in FP16 even when the resulting keys and values are stored in INT8.
+The library's **Muse Glimmer KV** and **ATX activations** controls are independent. Either option can
+change logits and generated tokens. Keep both at FP16 for accuracy-sensitive work.
+Check the registered plan and the settings **at load**; use **Model default** for other families.
+On a small card, the useful speed depends on free VRAM and how much of the context is already occupied.
+
+A [companion](../model-file/museglimmer.md#optional-atx-dflash-2-companion) adds the neural drafter without
+replacing the original target. Select `--model Compact-Draft.basalt --spec 8` to try it. ATX uses linear
+verification with at most 16 rows including the anchor. The drafter defaults to off: it can push enough target
+weights out of VRAM to make generation slower. The native worker can also try repeats without a companion:
+`bin/basalt --serve --model Compact.basalt --gpu 0 --max-context 65536 --max-running 1 --spec 8 --suffix-draft 3`.
+With `--spec 0` neither source proposes tokens. To revert, select the standalone target and FP16 defaults.
+
 ### STQ packs
 
 Dense STQ-Trellis (`PAIR1`) packs use Hadamard-rotated trellis coding and adaptive per-projection mixed-bitrate
@@ -97,14 +121,15 @@ Only STQ prompt projections change. This is not `--kv int8`, does not convert a 
 
 ## Memory
 
-Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of
-4,096 positions (the window and a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with
+The NVFP4 checkpoint has 14.6 GiB of weights on the main card (26.8 GiB for an 8-bit pack). Each slot's 39 local
+layers keep the 2,048-position window and room for a prompt chunk: 2,304 positions for ATX Compact, 4,128 for
+checkpoint packs. The 13 global layers grow with
 `--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
 | --- | --- | --- |
 | `fp16` (default) | 13 KiB | 512 bytes |
-| `int8` | 6.9 KiB | 272 bytes: 256 signed codes, an fp16 scale per 64 channels |
+| `int8` | 6.9 KiB | 272 bytes: 256 signed codes, an FP16 scale per 64 channels (32 with INT8 ATX activations, using the same padding) |
 | `fp8` | 6.5 KiB | 256 bytes, unit-scale E4M3 |
 | `nvfp4` | 3.7 KiB | 144 bytes: 128 bytes of E2M1 codes (two channels a byte) and 16 E4M3 scale bytes, a scale per 16 channels |
 
@@ -115,6 +140,9 @@ group's scale is its largest magnitude divided by 6 rounded to E4M3, and each ch
 quantize the rings too. Every reader decodes the cells to fp16 tiles for the same attention: a decode window, a prompt chunk
 (the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
 quantized) and a tree window's kept path.
+
+On ATX Compact, `--kv int8` reads prompt keys and values in tiles. Raising `--max-context` still costs
+space for the cache itself, but does not reserve another full-length FP16 copy of the active layer.
 
 ## Slots
 
@@ -149,7 +177,7 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 
 ## Drafter
 
-A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
+A checkpoint pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
 so greedy output is the target's token for token. On a single GPU with PAIR1 or NVFP4 weights, `--spec 17` through

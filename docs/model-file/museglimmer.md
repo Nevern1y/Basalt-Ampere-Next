@@ -95,7 +95,7 @@ that a flipped byte is refused.
 
 The [10 GB Compact release](https://huggingface.co/jakeatx/Muse-Glimmer-1.5-30B-ATX-10GB-Compact-GGUF)
 needs a one-time native import. Do not select the raw file in the generic llama.cpp backend. In the directory
-containing the three downloaded files, verify the publisher's `SHA256SUMS.txt` and pass the main file only:
+containing the downloaded files, verify the publisher's `SHA256SUMS.txt`. For a standalone target, pass only the main file:
 
 ```sh
 python tools/convert/convert.py --gguf Muse-Glimmer-1.5-30B-ATX-10GB-Compact.gguf --out Compact.basalt
@@ -104,10 +104,25 @@ python launch.py --model Compact.basalt --max-running 1 --vision off --spec 0 --
 ```
 
 The native text path keeps the Q8_0 embedding and the AIT2/3/4_U2_512, AI65NL, AIF25_V3 and AIF35_V3
-slabs as stored. Basalt applies the signed H256 transform to the input, uses FP16 tensor-core operands with FP32
-accumulation, and preserves the learned per-channel Q/K gains. The [source formats](https://github.com/JakeATX/llamAmpere/tree/v0.9.4/ggml)
-are not standard llama.cpp quantizers. The separate ATX draft and LSA map are not used. Basalt runs its own
-sliding-window and full attention, so the author's LSA memory and speed figures do not apply.
+slabs as stored. Basalt applies the signed H256 transform to the input, uses FP16 operands with FP32 accumulation
+by default, and preserves the learned per-channel Q/K gains. The [source formats](https://github.com/JakeATX/llamAmpere/tree/v0.9.4/ggml)
+are not standard llama.cpp quantizers. Basalt keeps full attention on global layers and sliding windows on local
+layers. It does not load the LSA map. The author's LSA memory and speed figures do not apply.
+
+### Optional ATX DFlash 2 companion
+
+To keep an existing `Compact.basalt` unchanged, supply its source GGUF, the matching 2.0 bpw drafter and
+`--sections-from`. Use a **new** output name. Run both steps from the source checkout:
+
+```sh
+python tools/convert/convert.py --gguf Muse-Glimmer-1.5-30B-ATX-10GB-Compact.gguf --drafter dflash-Muse-Glimmer-1.5-30B-ATX-2.0bpw.gguf --sections-from Compact.basalt --out Compact-Draft.basalt
+python tools/convert/convert.py --gguf Muse-Glimmer-1.5-30B-ATX-10GB-Compact.gguf --drafter dflash-Muse-Glimmer-1.5-30B-ATX-2.0bpw.gguf --sections-from Compact.basalt --verify Compact-Draft.basalt
+```
+
+The v3 companion references the target by path and identity. Keep the original file at that path; rebuild the
+companion if the target moves. To make a standalone pack with a second copy of the target, omit `--sections-from`
+in both commands. The drafter retains AIT2 feature projections, S4G64 convolution projections and Q4_0 selector
+tables. It does not run until you select the combined pack and explicitly request [drafting](../models/museglimmer.md#atx-compact).
 
 ## STQ packs
 

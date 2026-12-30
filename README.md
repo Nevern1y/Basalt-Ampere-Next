@@ -26,9 +26,7 @@
 </p>
 
 <p align="center">
-  NVIDIA Ampere GPU (SM 86; Ada SM 89 compiled on Windows, untested locally) &nbsp; · &nbsp;
-  Windows 10+ or Linux x64 &nbsp; · &nbsp;
-  Python 3.12 x64
+  Native .basalt packages: Windows x64 (SM 86 / 89) or Ubuntu 24.04 x64 (SM 86) &nbsp; · &nbsp; Python 3.12 x64
 </p>
 
 ## Why Basalt Ampere Next?
@@ -39,12 +37,12 @@ Basalt Ampere Next is an independent fork of [Basalt](https://github.com/jesdga9
 
 A mixture-of-experts model uses only some of its experts for each token. We keep frequently used experts in VRAM and move others to system RAM, leaving room for the conversation.
 
-## What's new in v0.3.0-beta.4
+## What's new in v0.3.0-beta.5
 
-- **Muse Glimmer:** run converted [ATX Compact GGUF packs](docs/model-file/museglimmer.md#atx-compact-gguf). The converter is in the source checkout. [Split inference](docs/models/museglimmer.md#several-cards) is experimental; testing this revision on two physical RTX 3090s is still pending.
-- **Muse STQ:** six more PAIR1 rates use specialized kernels. [Experimental INT8 prefill](docs/models/museglimmer.md#optional-int8-prefill) is off by default; it trades VRAM and some precision for faster prompt processing.
-- **Conversation reuse:** when you switch between chats, the engine can exchange parked and active states without keeping both copies in the parking budget.
-- **Host memory:** [checkpoint sizing](docs/configuration/index.md#conversation-cache) now accounts for the model's state size, available RAM and the in-flight save. A numeric limit stays a hard cap. A pool that fits only one state plus the save can still keep the latest turn.
+- **[Muse Glimmer ATX Compact](docs/models/museglimmer.md#atx-compact):** use your existing `.basalt` pack. The engine packs weights together and reuses idle buffers to reduce transfers. FP16 remains the default. INT8 activations and INT8 KV are separate, optional settings that can change answers.
+- **[ATX DFlash 2](docs/model-file/museglimmer.md#optional-atx-dflash-2-companion):** build a companion from source without copying the target weights. Drafting is off by default and can be slower when it displaces weights from VRAM.
+- **[Qwen peer inference](docs/compatibility.md#flash-next-on-two-rtx-3090s):** the Linux low-memory build no longer trades CUDA optimization for build speed. A single-GPU check reproduced the slow peer kernel in [#10](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/10); the full two-card retest is pending.
+- **Windows:** improved handling of long paths in extracted packages. If another application takes VRAM during generation, a request can still stop when the cache cannot grow beside the configured reserve. Free GPU memory and reload the model before retrying.
 
 ## Supported models & testing status
 
@@ -55,7 +53,7 @@ Basalt Ampere Next builds **10 native CUDA adapters** (`BASALT_MODELS=all`). The
 | **Qwen4-35B-A3B** | `qwen4exp` | Swift Q4_K, NVFP4 (v3 sidecar), `experts.layout v8`, DFlash2 / MTP, vision | **Verified locally** |
 | **Inkling-2-Mini** | `inkling2` | NVFP4-MX8, dynamic RAM spill, DSpark (`spec=16`), vision, checkpoints | **Verified locally** |
 | **Muse Glimmer 1.5 30B** | `museglimmer` | Streamed dense weights, NVFP4 / MXFP8 / STQ (`PAIR1`), [native GGUF import](docs/model-file/museglimmer.md#atx-compact-gguf), DFlash 2, vision, split up to 8 GPUs | STQ and ATX Compact on one RTX 3080 · [community split report](#contributors) |
-| **Qwen3.8-Flash-Next** | `qwen4exp` | 262K+ YaRN, MTP, vision, MoE tiering | Compiled · Needs testing |
+| **Qwen3.8-Flash-Next** | `qwen4exp` | 262K+ YaRN, MTP, vision, MoE tiering | [Community text generation on two RTX 3090s, beta.4](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/10) |
 | **Qwen3.6-35B-A3B** | `qwen35moe` | 262K, MTP, vision, resident MoE | Compiled · Needs testing |
 | **Qwen3.8-27B** | `qwen35` | 262K, DFlash2 / MTP, vision, dense | Compiled · Needs testing |
 | **Gemma 4 26B-A4B NVFP4-F8** | `gemma4` | Text generation, FP16 KV, assistant drafter (`--spec 7`) on Windows beta.2 | [**Community verified — RTX 3060 12 GB**](docs/compatibility.md#gemma-4-on-rtx-3060) |
@@ -71,7 +69,7 @@ Basalt Ampere Next builds **10 native CUDA adapters** (`BASALT_MODELS=all`). The
 - **Inkling-2-Mini** (`inkling2`) — NVFP4-MX8 with dynamic RAM spill, DSpark (`spec=16`), vision with VRAM return, and checkpoint round-trip verification.
 - **[Muse Glimmer 1.5 30B](docs/models/museglimmer.md)** (`museglimmer`) — Unbound STQ 3.50 / Attn4.00 with INT8 KV, DFlash 2 and dynamic vision. [ATX Compact](docs/model-file/museglimmer.md#atx-compact-gguf) was tested with text, FP16 KV, a 64K context limit and no drafter.
 
-### Compiled, not yet verified on full weights
+### Compiled, not yet verified locally on full weights
 
 - **Qwen3.8-Flash-Next** (`qwen4exp`), **Qwen3.6-35B-A3B** (`qwen35moe`), **Qwen3.8-27B** (`qwen35`), **Gemma 4** 12B / 31B (`gemma4`), **DeepSeek-V4.1-Flash** (`deepseek41`), **Hy4-flash** (`hy4flash`), **ERNIE-5.5-Flash** (`ernie55`), and **GLM-5.3-Flash** (`glm5next`).
 - These adapters compile cleanly and pass unit/header/index checks, but have **not** yet been verified end-to-end on full weights on our single RTX 3080 10 GB test bench.
@@ -95,14 +93,14 @@ See [docs/compatibility.md](docs/compatibility.md) for formats, KV modes, verifi
 
 ## Download
 
-[**v0.3.0-beta.4**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.3.0-beta.4) · Python 3.12 x64
+[**v0.3.0-beta.5**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.3.0-beta.5) · Python 3.12 x64
 
 | Platform | Native CUDA target | Portable package | Checksum |
 | :--- | :--- | :--- | :--- |
-| **Windows x64** | SM 86 · 89 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.4/Basalt-Ampere-Next-v0.3.0-beta.4-windows-x64.zip) | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.4/Basalt-Ampere-Next-v0.3.0-beta.4-windows-x64.zip.sha256) |
-| **Linux x64** | SM 86 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.4/Basalt-Ampere-Next-v0.3.0-beta.4-linux-x64.zip) | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.4/Basalt-Ampere-Next-v0.3.0-beta.4-linux-x64.zip.sha256) |
+| **Windows x64** | SM 86 · 89 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.5/Basalt-Ampere-Next-v0.3.0-beta.5-windows-x64.zip) | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.5/Basalt-Ampere-Next-v0.3.0-beta.5-windows-x64.zip.sha256) |
+| **Ubuntu 24.04 x64** | SM 86 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.5/Basalt-Ampere-Next-v0.3.0-beta.5-linux-x64.zip) | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.5/Basalt-Ampere-Next-v0.3.0-beta.5-linux-x64.zip.sha256) |
 
-Verify the ZIP against its SHA-256 file, then extract it into a **new folder**. Keep the launcher and engine together. You can reuse existing model files; weights are not included. Windows bundles the CUDA runtime libraries. Linux needs CUDA 13 runtime libraries and cuBLAS. See [platform requirements](docs/platforms.md#release-archives) or [roll back to beta.3](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.3.0-beta.3).
+Verify the ZIP against its SHA-256 file, then extract it into a **new folder**. Keep the launcher and engine together. You can reuse existing model files; weights are not included. Windows bundles the CUDA runtime libraries. Linux needs CUDA 13 runtime libraries and cuBLAS. See [platform requirements](docs/platforms.md#release-archives) or [roll back to beta.4](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.3.0-beta.4).
 
 ## Quick start
 
@@ -147,7 +145,8 @@ Thanks to the people who brought hardware we don't have on our test bench, share
 
 ## Community Testers
 
-Thank you, [**@bassi-corner**](https://github.com/bassi-corner), for [testing Gemma 4 26B-A4B NVFP4-F8 on an RTX 3060 12 GB](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/6) and sharing the expert placement, per-task timings and checkpoint warning. This Windows beta.2 report covers text generation on that machine. We have not run the full Gemma pack on our RTX 3080.
+- [**@bassi-corner**](https://github.com/bassi-corner) tested [Gemma 4 26B-A4B NVFP4-F8 on an RTX 3060 12 GB](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/6) and confirmed that the beta.4 repeat reused 604 of 607 tokens.
+- [**@Sugoi-TI**](https://github.com/Sugoi-TI) measured [Qwen3.8-Flash-Next on two RTX 3090s](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/10). The per-expert timings and CUDA resource comparison helped isolate the slow Linux peer build.
 
 ## Credits and license
 
