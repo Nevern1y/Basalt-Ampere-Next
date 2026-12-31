@@ -2716,7 +2716,86 @@ __global__ void i8_f32_mmvq(const I8F32Block* w, const Q81Block* x, float* y, in
     for (int i = 16; i; i /= 2) sum += __shfl_down_sync(0xffffffffu, sum, i);
     if (threadIdx.x == 0) y[col * rows + r] = sum;
 }
+
+// NC columns: each weight block is read once and applied to every column, where a launch of i8_f32_mmvq per column reads
+// the whole matrix NC times.  A warp still owns a row and a lane the blocks b = lane (mod 32) in ascending order, with
+// the same integer dot, the same FMA and the same butterfly, so every column is BITWISE a one-column call's
+// (mmvq_multi_parity checks it).  The block stages the columns once in shared memory, one word a lane and block side by
+// side ([column][scale, 8 code words][block]), and each warp then takes `passes` rows.
+constexpr int kI8Words = 9;
+constexpr size_t kI8SmemMax = 48 << 10;   // no opt-in needed up to here
+template<int NC>
+__global__ void __launch_bounds__(512) i8_f32_mmvq_multi(const I8F32Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                         float* __restrict__ y, int blocks, int rows, int passes) {
+    extern __shared__ int sx[];
+    const int lane = threadIdx.x, nt = blockDim.x * blockDim.y;
+    for (int i = int(threadIdx.y) * WARP + lane; i < NC * blocks; i += nt) {
+        const int c = i / blocks;
+        int* s = sx + c * kI8Words * blocks + (i - c * blocks);
+        s[0] = __float_as_int(__low2float(x[i].ds));
+#pragma unroll
+        for (int k = 0; k < 8; ++k) s[(k + 1) * blocks] = reinterpret_cast<const int*>(x[i].qs)[k];
+    }
+    __syncthreads();
+    for (int p = 0; p < passes; ++p) {
+        const int r = (int(blockIdx.x) * passes + p) * int(blockDim.y) + int(threadIdx.y);
+        if (r >= rows) return;
+        const I8F32Block* wr = w + (size_t) r * blocks;
+        float sum[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) sum[c] = 0;
+        for (int b = lane; b < blocks; b += WARP) {
+            const float scale = wr[b].scale;
+            int q[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) q[k] = wr[b].codes[k];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const int* s = sx + c * kI8Words * blocks + b;
+                int dot = 0;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) dot = __dp4a(q[k], s[(k + 1) * blocks], dot);
+                sum[c] = fmaf(scale * __int_as_float(s[0]), float(dot), sum[c]);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            for (int i = 16; i; i /= 2) sum[c] += __shfl_down_sync(0xffffffffu, sum[c], i);
+            if (lane == 0) y[(size_t) c * rows + r] = sum[c];
+        }
+    }
+}
+
+int g_i8_warps = 0, g_i8_passes = 0;   // 0: by the row count (the bench sweeps them)
+
+bool launch_i8_f32_multi(const void* weights, const void* x_q8_1, float* y, int blocks, int rows, int ncols, cudaStream_t s) {
+    const size_t smem = (size_t) ncols * blocks * kI8Words * 4;
+    if (ncols < 2 || ncols > MAX_NCOLS || smem > kI8SmemMax) return false;
+    // enough blocks to fill the card on a small matrix, more rows a staging on a large one
+    const int warps = g_i8_warps ? g_i8_warps : rows >= 4096 ? 16 : rows >= 1024 ? 8 : 4;
+    const int passes = g_i8_passes ? g_i8_passes : rows >= 65536 ? 4 : 1;
+    const dim3 grid((unsigned) ((rows + warps * passes - 1) / (warps * passes))), threads(WARP, (unsigned) warps);
+    const auto* w = static_cast<const I8F32Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    switch (ncols) {
+    case 2: i8_f32_mmvq_multi<2><<<grid, threads, smem, s>>>(w, x, y, blocks, rows, passes); break;
+    case 3: i8_f32_mmvq_multi<3><<<grid, threads, smem, s>>>(w, x, y, blocks, rows, passes); break;
+    case 4: i8_f32_mmvq_multi<4><<<grid, threads, smem, s>>>(w, x, y, blocks, rows, passes); break;
+    case 5: i8_f32_mmvq_multi<5><<<grid, threads, smem, s>>>(w, x, y, blocks, rows, passes); break;
+    case 6: i8_f32_mmvq_multi<6><<<grid, threads, smem, s>>>(w, x, y, blocks, rows, passes); break;
+    case 7: i8_f32_mmvq_multi<7><<<grid, threads, smem, s>>>(w, x, y, blocks, rows, passes); break;
+    default: i8_f32_mmvq_multi<8><<<grid, threads, smem, s>>>(w, x, y, blocks, rows, passes); break;
+    }
+    return true;
+}
+bool g_i8_multi = true;
 }  // namespace
+
+void native_i8_f32_set_multi(bool on, int warps, int passes) noexcept {
+    g_i8_multi = on;
+    g_i8_warps = warps;
+    g_i8_passes = passes;
+}
 
 bool native_mmvq_supported(int ggml_type) noexcept {
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
@@ -2788,6 +2867,10 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 218:
         validate_shape(n_in, ncols, 32);
         if (n_out <= 0) throw std::invalid_argument("I8_F32 requires positive output width");
+        if (g_i8_multi && launch_i8_f32_multi(weights, x_q8_1, y, n_in / 32, n_out, ncols, (cudaStream_t) stream)) {
+            launch_check();
+            break;
+        }
         i8_f32_mmvq<<<dim3((unsigned(n_out) + 3) / 4, unsigned(ncols)), dim3(32, 4), 0, (cudaStream_t) stream>>>(
             static_cast<const I8F32Block*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_in / 32, n_out);
         launch_check();

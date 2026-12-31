@@ -935,6 +935,108 @@ bool i8_f32_reference(cudaStream_t stream) {
     return true;
 }
 
+// I8_F32: a T-column call against T one-column calls and against the per-column launch, bitwise, on the shapes a
+// Qwen4-35B-A3B pack holds plus row tails, with random codes, FP32 scales and activations.  With `do_bench` the
+// timings, and the block shapes the launcher chooses between.
+int i8_f32_multi_section(cudaStream_t s, bool do_bench) {
+    struct Shape { int n_in, n_out; };
+    const Shape shapes[] = {{2048, 248320}, {2048, 8192}, {2048, 4096}, {4096, 2048}, {2048, 512}, {512, 2048},
+                            {2048, 1}, {2048, 4097}, {512, 1031}, {1056, 333}, {5120, 77}, {8192, 130}};
+    std::mt19937 rng(20261231);
+    int bad = 0;
+    long long checked = 0, changed_by_t = 0;
+    for (const Shape& g : shapes) {
+        const int nb = g.n_in / 32, T = 8;
+        const size_t wbytes = (size_t) g.n_out * nb * 36, xbytes = (size_t) T * nb * 36, yn = (size_t) T * g.n_out;
+        std::vector<uint8_t> w(wbytes), x(xbytes);
+        std::vector<uint32_t> fill((wbytes + 3) / 4);
+        for (auto& v : fill) v = rng();
+        std::memcpy(w.data(), fill.data(), wbytes);
+        for (auto& v : x) v = (uint8_t) rng();
+        std::uniform_real_distribution<float> scale(1e-5f, 3e-2f);
+        for (int r = 0; r < g.n_out; ++r) {
+            const float d = scale(rng);   // one multiplier a row, as the format has it
+            for (int b = 0; b < nb; ++b) std::memcpy(w.data() + ((size_t) r * nb + b) * 36, &d, 4);
+        }
+        for (int b = 0; b < T * nb; ++b) {
+            const uint16_t d = (uint16_t) (((8 + rng() % 7) << 10) | (rng() & 1023));   // a normal fp16
+            std::memcpy(x.data() + (size_t) b * 36, &d, 2);
+        }
+        uint8_t *dw = nullptr, *dx = nullptr;
+        float* dy = nullptr;
+        if (!ck(cudaMalloc((void**) &dw, wbytes), "I8_F32 w") || !ck(cudaMalloc((void**) &dx, xbytes), "I8_F32 x") ||
+            !ck(cudaMalloc((void**) &dy, yn * 4), "I8_F32 y"))
+            return bad + 1;
+        cudaMemcpy(dw, w.data(), wbytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, x.data(), xbytes, cudaMemcpyHostToDevice);
+        std::vector<float> ref(yn), got(yn);
+        for (int t = 0; t < T; ++t)
+            basalt::kernels::native_mmvq(218, dw, dx + (size_t) t * nb * 36, dy + (size_t) t * g.n_out, g.n_in, g.n_out, 1, s);
+        cudaStreamSynchronize(s);
+        cudaMemcpy(ref.data(), dy, yn * 4, cudaMemcpyDeviceToHost);
+        for (float v : ref) bad += !std::isfinite(v);
+        const int layouts[][2] = {{0, 0}, {4, 1}, {8, 2}, {16, 1}, {16, 4}};
+        for (const auto& l : layouts)
+            for (int on = 0; on < 2; ++on)
+                for (int t = 2; t <= T; ++t) {
+                    if (!on && l[0]) continue;
+                    basalt::kernels::native_i8_f32_set_multi(on != 0, l[0], l[1]);
+                    cudaMemset(dy, 0xff, yn * 4);
+                    basalt::kernels::native_mmvq(218, dw, dx, dy, g.n_in, g.n_out, t, s);
+                    cudaStreamSynchronize(s);
+                    cudaMemcpy(got.data(), dy, yn * 4, cudaMemcpyDeviceToHost);
+                    const size_t n = (size_t) t * g.n_out;
+                    for (size_t i = 0; i < n; ++i) bad += std::memcmp(&got[i], &ref[i], 4) != 0;
+                    for (size_t i = n; i < yn; ++i) {   // nothing written past the call's columns
+                        uint32_t v;
+                        std::memcpy(&v, &got[i], 4);
+                        changed_by_t += v != 0xffffffffu;
+                    }
+                    checked += (long long) n;
+                }
+        if (do_bench && g.n_out >= 512) {
+            const auto time = [&](int t) {
+                const int N = g.n_out > 65536 ? 20 : 200;
+                cudaEvent_t e0, e1;
+                cudaEventCreate(&e0);
+                cudaEventCreate(&e1);
+                float best = 1e9f;
+                for (int rep = 0; rep < 3; ++rep) {
+                    cudaEventRecord(e0, s);
+                    for (int i = 0; i < N; ++i) basalt::kernels::native_mmvq(218, dw, dx, dy, g.n_in, g.n_out, t, s);
+                    cudaEventRecord(e1, s);
+                    cudaEventSynchronize(e1);
+                    float ms = 0;
+                    cudaEventElapsedTime(&ms, e0, e1);
+                    best = std::min(best, 1000.0f * ms / N);
+                }
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+                return best;
+            };
+            basalt::kernels::native_i8_f32_set_multi(true);
+            std::printf("I8_F32 %5d -> %6d: 1 column %7.1f us\n", g.n_in, g.n_out, time(1));
+            for (int t : {2, 3, 4, 7, 8}) {
+                basalt::kernels::native_i8_f32_set_multi(false);
+                std::printf("   T=%d per column %7.1f us | once", t, time(t));
+                basalt::kernels::native_i8_f32_set_multi(true);
+                std::printf(" %7.1f us |", time(t));
+                for (int wp : {4, 8, 16})
+                    for (int ps : {1, 2, 4, 8}) {
+                        basalt::kernels::native_i8_f32_set_multi(true, wp, ps);
+                        std::printf(" %dx%d %.1f", wp, ps, time(t));
+                    }
+                std::printf("\n");
+            }
+        }
+        cudaFree(dw); cudaFree(dx); cudaFree(dy);
+    }
+    basalt::kernels::native_i8_f32_set_multi(true);
+    std::printf("I8_F32 columns: %lld outputs compared, %d differ bitwise or are not finite, %lld written out of range\n",
+                checked, bad, changed_by_t);
+    return bad + (changed_by_t != 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -946,6 +1048,9 @@ int main(int argc, char** argv) {
         std::printf("I8_F32: logits differ from FP64 reference\n");
         return 1;
     }
+    const int bad_i8 = i8_f32_multi_section(s, do_bench);
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--i8-only") return bad_i8 != 0;
 
     Totals on, off;
     const int bad = sweep(true, s, on);
@@ -963,6 +1068,11 @@ int main(int argc, char** argv) {
     if (on.nonfinite != 0 || off.nonfinite != 0) {
         std::printf("\nmmvq_multi_parity: FAILED. %lld non-finite outputs from finite scales and activations: the "
                     "bit comparison is only meaningful on finite outputs.\n", on.nonfinite + off.nonfinite);
+        return 1;
+    }
+    if (bad_i8 != 0) {
+        std::printf("\nmmvq_multi_parity: FAILED. %d I8_F32 output(s) of a multi-column call differ from the one-column "
+                    "calls, are not finite or lie outside the call's columns.\n", bad_i8);
         return 1;
     }
     if (bad_q80 != 0) {

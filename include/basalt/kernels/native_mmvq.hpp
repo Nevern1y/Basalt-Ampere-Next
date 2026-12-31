@@ -33,6 +33,11 @@ std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 void native_mmvq_set_multi_exact(bool exact);
 bool native_mmvq_multi_exact();
 
+// I8_F32 (type 218) with ncols > 1: on (the default) reads the weights once for all the columns, off launches the
+// one-column kernel per column.  The same bits either way.  `warps` and `passes` (rows per block = warps * passes)
+// override the choice by row count; 0 leaves it.  For tests and timing.
+void native_i8_f32_set_multi(bool on, int warps = 0, int passes = 0) noexcept;
+
 // MMVQ_MMA=1 (read at startup; the setter overrides it, for tests): ncols > 1 IQ4_XS calls in exact mode
 // run on int8 tensor cores where the device has them (int8 MMA), every column still bitwise equal to a
 // single-column call. Set before graph capture; captured graphs keep the kernels they captured.
