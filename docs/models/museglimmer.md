@@ -292,10 +292,11 @@ was not reproduced. During the FP16 256,000-token request, the primary sampler p
 about 1.3 s. The independent observer recorded 101 and 96 flushes (max 14.17 ms) in those intervals.
 Reported memory peaks are samples, not continuous bounds.
 
-**Cancellation and recovery: incomplete.** In a separate compressed session, STOP was acknowledged
-in 397 ms. The next request reused the prefix, but the monitor interrupted it when observed external
-Local grew by 802.69 MiB. At that instant 1,074.57 MiB was free. No successful answer or subsequent
-growth was verified. The monitored process tree drained; this does not establish leak-free recovery.
+**Cancellation and prefix reuse.** In a separate compressed session, the worker acknowledged STOP
+in 397 ms. The next request reused 36,608 positions and read another 12,032. The monitor stopped the
+rest of the test when external Windows GPU memory use rose by 803 MiB, with 1,074.57 MiB still free.
+After exit the process tree had 0 MiB of residual Local memory. The resumed answer did not finish,
+so this does not measure steady-state memory use across repeated requests.
 
 | Request | Input | Reused | Read | Output IDs | Result |
 | --- | ---: | ---: | ---: | ---: | ---: |

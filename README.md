@@ -37,12 +37,12 @@ Basalt Ampere Next is an independent fork of [Basalt](https://github.com/jesdga9
 
 A mixture-of-experts model uses only some of its experts for each token. We keep frequently used experts in VRAM and move others to system RAM, leaving room for the conversation.
 
-## What's new in v0.3.0-beta.5
+## What's new in v0.3.0-beta.6
 
-- **[Muse Glimmer ATX Compact](docs/models/museglimmer.md#atx-compact):** use your existing `.basalt` pack. The engine packs weights together and reuses idle buffers to reduce transfers. FP16 remains the default. INT8 activations and INT8 KV are separate, optional settings that can change answers.
-- **[ATX DFlash 2](docs/model-file/museglimmer.md#optional-atx-dflash-2-companion):** build a companion from source without copying the target weights. Drafting is off by default and can be slower when it displaces weights from VRAM.
-- **[Qwen peer inference](docs/compatibility.md#flash-next-on-two-rtx-3090s):** the Linux low-memory build no longer trades CUDA optimization for build speed. A single-GPU check reproduced the slow peer kernel in [#10](https://github.com/Nevern1y/Basalt-Ampere-Next/issues/10); the full two-card retest is pending.
-- **Windows:** improved handling of long paths in extracted packages. If another application takes VRAM during generation, a request can still stop when the cache cannot grow beside the configured reserve. Free GPU memory and reload the model before retrying.
+- **[Compressed KV](docs/models/museglimmer.md#single-gpu-kv-profiles-atx-compact):** pass `--kv compressed` to use K7/V6 with an INT8 tail and an FP16 sink on supported single-GPU dense models. FP16 remains the default. Compression can change answers. K4/V4 and Adaptive LSA remain experimental.
+- **[Muse Glimmer ATX Compact](docs/models/museglimmer.md#atx-compact-one-windows-run-per-profile):** both FP16 and compressed KV generated 64 tokens after a 256,000-token input on one RTX 3080 10 GiB. In that run compression improved long-context decode but slowed long prefill. The compressed profile retrieved all four test keys from 32K through 256K.
+- **Dense memory:** the default VRAM reserve is 384 MiB on Windows/WSL2 and 256 MiB on native Linux. Explicit limits are respected or rejected, not silently raised. MoE retains its own policy.
+- **Cancellation:** the Windows test confirmed a 397 ms prefill stop, reuse of 36,608 positions and zero residual process-local VRAM after exit. The monitor ended the test when external Windows GPU use rose by 803 MiB, before the resumed answer finished.
 
 ## Supported models & testing status
 
@@ -67,7 +67,7 @@ Basalt Ampere Next builds **10 native CUDA adapters** (`BASALT_MODELS=all`). The
 
 - **Qwen4-35B-A3B** (`qwen4exp`) — Swift Q4_K and public NVFP4 (`e986e975`) via Basalt v3 zero-copy sidecar, `experts.layout v8` mixed-quant kernel parity, DFlash2 and MTP drafting, vision, cancellation, and prefix reuse. MXFP8 is verified on real expert blobs (not full-pack generation yet); Qwen4 STQ still awaits full-weight testing.
 - **Inkling-2-Mini** (`inkling2`) — NVFP4-MX8 with dynamic RAM spill, DSpark (`spec=16`), vision with VRAM return, and checkpoint round-trip verification.
-- **[Muse Glimmer 1.5 30B](docs/models/museglimmer.md)** (`museglimmer`) — Unbound STQ 3.50 / Attn4.00 with INT8 KV, DFlash 2 and dynamic vision. [ATX Compact](docs/model-file/museglimmer.md#atx-compact-gguf) was tested with text, FP16 KV, a 64K context limit and no drafter.
+- **[Muse Glimmer 1.5 30B](docs/models/museglimmer.md)** (`museglimmer`) — Unbound STQ 3.50 / Attn4.00 with INT8 KV, DFlash 2 and dynamic vision. [ATX Compact](docs/model-file/museglimmer.md#atx-compact-gguf) was tested with text, FP16 and K7/V6 KV, up to 256,000 input tokens and no drafter.
 
 ### Compiled, not yet verified locally on full weights
 
@@ -93,14 +93,14 @@ See [docs/compatibility.md](docs/compatibility.md) for formats, KV modes, verifi
 
 ## Download
 
-[**v0.3.0-beta.5**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.3.0-beta.5) · Python 3.12 x64
+[**v0.3.0-beta.6**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.3.0-beta.6) · Python 3.12 x64
 
 | Platform | Native CUDA target | Portable package | Checksum |
 | :--- | :--- | :--- | :--- |
-| **Windows x64** | SM 86 · 89 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.5/Basalt-Ampere-Next-v0.3.0-beta.5-windows-x64.zip) | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.5/Basalt-Ampere-Next-v0.3.0-beta.5-windows-x64.zip.sha256) |
-| **Ubuntu 24.04 x64** | SM 86 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.5/Basalt-Ampere-Next-v0.3.0-beta.5-linux-x64.zip) | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.5/Basalt-Ampere-Next-v0.3.0-beta.5-linux-x64.zip.sha256) |
+| **Windows x64** | SM 86 · 89 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.6/Basalt-Ampere-Next-v0.3.0-beta.6-windows-x64.zip) | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.6/Basalt-Ampere-Next-v0.3.0-beta.6-windows-x64.zip.sha256) |
+| **Ubuntu 24.04 x64** | SM 86 | [**Download ZIP**](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.6/Basalt-Ampere-Next-v0.3.0-beta.6-linux-x64.zip) | [SHA-256](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/download/v0.3.0-beta.6/Basalt-Ampere-Next-v0.3.0-beta.6-linux-x64.zip.sha256) |
 
-Verify the ZIP against its SHA-256 file, then extract it into a **new folder**. Keep the launcher and engine together. You can reuse existing model files; weights are not included. Windows bundles the CUDA runtime libraries. Linux needs CUDA 13 runtime libraries and cuBLAS. See [platform requirements](docs/platforms.md#release-archives) or [roll back to beta.4](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.3.0-beta.4).
+Verify the ZIP against its SHA-256 file, then extract it into a **new folder**. Keep the launcher and engine together. You can reuse existing model files; weights are not included. Windows bundles the CUDA runtime libraries. Linux needs CUDA 13 runtime libraries and cuBLAS. See [platform requirements](docs/platforms.md#release-archives) or [roll back to beta.5](https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v0.3.0-beta.5).
 
 ## Quick start
 
