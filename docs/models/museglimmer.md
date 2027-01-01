@@ -20,7 +20,7 @@ Start with one slot and the original arithmetic:
 python launch.py --model Compact.basalt --gpu 0 --max-context 65536 --max-running 1 --vision off --spec 0 --kv fp16 --atx-activations fp16 --ram-reserve-mib 4096
 ```
 
-Dense models leave **384 MiB** free on Windows and WSL2, or **256 MiB** on native Linux, when
+Dense models target **384 MiB** of free VRAM on Windows and WSL2, or **256 MiB** on native Linux, when
 `--vram-reserve-mib` is omitted. An explicit value replaces the default. Values below **256 MiB**
 (Windows/WSL2) or **128 MiB** (Linux) are rejected, not rounded up. The reserve is free space in
 addition to current desktop use, not a cap on Windows itself. Increase it if other GPU applications
@@ -176,23 +176,35 @@ relative to a retained score, protecting at least the first 128 and latest 256 p
 histories use full attention over the selected KV format. This is not a trained LSA index. These opt-in
 profiles can change outputs and are not accuracy or speed guarantees. Use `--kv fp16` for the original path.
 
-**Experimental single-GPU journals (opt in, not quality-certified).** Without `--kv` the reference is FP16.
-`--kv compressed` explicitly requests the higher-precision compressed preset `hybrid-kvarn7v6`.
-Check the resolved format at startup. The compact K4 profiles require an explicit choice and are not
-substituted when the selected profile does not fit.
+### Single-GPU KV profiles: ATX Compact
 
-On Muse ATX Compact, greedy teacher forcing on five real 16,428–31,457-token prefixes, 512 assistant
-positions each after sealing, gave the following full-vocabulary results against FP16 on the same weights
-(A16, speculation off). These are distribution checks, not a programming pass rate or a long-context guarantee.
+FP16 is the default. `--kv compressed` requests `hybrid-kvarn7v6`, not K4. Check the resolved format
+at startup. No compact profile is substituted if the requested format does not fit. Compression can
+change outputs; use `--kv fp16` when the original arithmetic matters.
 
-| Requested KV | Attention | Mean KL (nats) | Top-1 matches |
-| --- | --- | ---: | ---: |
-| `hybrid-kvarn4` | full | 0.008088 | 2,500/2,560 (97.66%) |
-| `hybrid-kvarn4-lsa --kv-resident 4096` | adaptive | 0.012308 | 2,487/2,560 (97.15%) |
-| `compressed` (K7/V6) | full | 0.000802 | 2,538/2,560 (99.14%) |
+**Quality.** Five identical 16,428–31,457-token prefixes, 512 teacher-forced assistant positions each
+after sealing. KL and top-1 use all 202,048 vocabulary entries against FP16 on the same weights with
+A16 inputs and speculation disabled. The adaptive quality test used `--kv-resident 4096`.
 
-K4 failed the 0.0010 / 99.0% gate. K7/V6 also fell short of 99.3% top-1; keep `--kv fp16` for
-accuracy-sensitive workloads. No compressed mode is certified as lossless.
+| KV | Attention | Mean KL (nats) | P99 KL | Top-1 matches |
+| --- | ---: | ---: | ---: | ---: |
+| FP16 | full | 0 | 0 | 2560/2560 (100%) |
+| `compressed` (K7/V6) | full | 0.000802 | 0.013492 | 2538/2560 (99.14%) |
+| `hybrid-kvarn4` | full | 0.008088 | 0.117888 | 2500/2560 (97.66%) |
+| `hybrid-kvarn4-lsa` | adaptive, 4096 | 0.012308 | 0.191157 | 2487/2560 (97.15%) |
+
+K7/V6 passed the ATX sample gate (mean KL ≤ 0.001 nat, top-1 ≥ 99.0%). On 12 paired requests
+(T=0, low reasoning, limit 512), the **pass/fail decisions agreed on 12/12**. Both passed 9/12:
+1/4 coding, 4/4 math and 4/4 tool calls. The same three coding answers reached the token limit.
+This checks answer structure, math and tool arguments, not identical text or executable correctness.
+HumanEval+ pass@1 was not measured; it requires a separate isolated EvalPlus run.
+
+**Experimental only:** K4/V4 and K4/V4 + Adaptive LSA missed the quality gate. In a separate 2,048-token
+run of the same build with automatic residency, K4 + LSA decoded at 16.19 vs 23.76 tokens/s for FP16
+(31.9% lower throughput). There were no selector queries at that depth. This compares whole profiles
+with different placement, not the isolated cost of the selector.
+
+### Journal formats
 
 `--kv hybrid-kvarn4` uses full attention,
 a head-wise rotation and [KVarN](https://arxiv.org/abs/2606.03458) dual-axis scaling. The first 128 and at least
@@ -209,7 +221,7 @@ or rejected token. The packed layout is internal and is not interchangeable with
 Older pages are sealed from those same decoded INT8 rows. The stored 7-bit keys and 6-bit values take
 28,160 bytes per 128 positions per head including scales (6.875 bits per value, **not** K4/V4).
 The window layers stay FP16. Rotation starts at position zero, so even a short prompt can change.
-This is an experimental single-GPU profile, not a new default. It does not accept `--kv-resident`.
+This single-GPU profile is opt-in and does not accept `--kv-resident`.
 
 `--kv hybrid-kvarn4-lsa` allows host pages for one running session. The planner tries to avoid weight streaming;
 `--kv-resident N` caps the on-card **body**, in multiples of 128 from 4096. The FP16 journal, index,
@@ -225,6 +237,72 @@ retained attention mass. A fallback may read every host page over PCIe. Check `d
 
 On ATX Compact, `--kv int8` reads prompt keys and values in tiles. Raising `--max-context` still costs
 space for the cache itself, but does not reserve another full-length FP16 copy of the active layer.
+
+### ATX Compact: one Windows run per profile
+
+RTX 3080 10 GiB, PCIe 3.0 ×16, one slot, `--max-context 257024 --spec 0 --reproducible --profile`.
+Each worker read one growing archive. The two profiles received identical input IDs and read the same
+number of new tokens at every step. PP = new tokens per second; TG = 63 intervals between 64 emitted
+IDs, in tokens/s. Free = card-wide VRAM before that worker started. Local = peak sampled job-local
+VRAM during the request. Spill = host-resident streamed weights at load, not transfers per token.
+Memory is in MiB. Graphs indicates actual CUDA graph replays (zero for both workers).
+
+| KV | Input | Read | IDs | PP | TG | Free | Local | Spill | Graphs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP16 | 2048 | 2048 | 64 | 752.36 | 25.78 | 8818.65 | 8192 | 3724.7 | Off |
+| K7/V6 | 2048 | 2048 | 64 | 772.13 | 22.78 | 8090.78 | 7676 | 3402.9 | Off |
+| FP16 | 32768 | 30815 | 64 | 829.64 | 12.84 | 8818.65 | 7740 | 3724.7 | Off |
+| K7/V6 | 32768 | 30815 | 64 | 767.05 | 15.81 | 8090.78 | 7674 | 3402.9 | Off |
+| FP16 | 65536 | 32863 | 64 | 746.29 | 9.32 | 8818.65 | 7658 | 3724.7 | Off |
+| K7/V6 | 65536 | 32863 | 64 | 621.74 | 11.66 | 8090.78 | 7706 | 3402.9 | Off |
+| FP16 | 131072 | 65631 | 64 | 641.54 | 5.53 | 8818.65 | 7698 | 3724.7 | Off |
+| K7/V6 | 131072 | 65631 | 64 | 487.96 | 8.54 | 8090.78 | 7786 | 3402.9 | Off |
+| FP16 | 256000 | 125023 | 64 | 457.31 | 3.78 | 8818.65 | 8350 | 3724.7 | Off |
+| K7/V6 | 256000 | 125023 | 64 | 335.20 | 5.37 | 8090.78 | 7786 | 3402.9 | Off |
+
+At 256,000 input tokens, compressed decode was 42.1% faster, but prefill was 26.7% slower. At 2,048,
+compressed decode was 11.6% slower. These are single observations with different starting free VRAM
+and weight placement, not a guaranteed speedup. A short answer can take longer with compression.
+
+**Retrieval (NIAH).** One three-digit key per depth, in the same compressed session, 32-token limit.
+Each exact answer ended naturally after two IDs. No new session or cold reread between depths.
+
+| Input | Needle position | Reused | Expected | Answer | IDs | Exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32768 | 982 | 32673 | 638 | 638 | 2 | PASS |
+| 65536 | 19605 | 65441 | 247 | 247 | 2 | PASS |
+| 131072 | 49398 | 130977 | 519 | 519 | 2 | PASS |
+| 256000 | 98153 | 255905 | 853 | 853 | 2 | PASS |
+
+The engine targeted 384 MiB. The monitor stopped below 256 MiB free, on CUDA OOM, on more than
+800 MiB of observed external Local growth, or on a missed or dropped frame. Existing host, thermal
+and responsiveness safeguards stayed active. Unload Δ is the change in **whole-card used memory**.
+A negative value means the card had more free memory at the end.
+
+| Test | Free start | Min free | External peak Δ | Unload Δ | DWM p50/p95/max (ms) | Missed/dropped | PIDs left |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MoE | 8104.97 | 7240.18 | 64.70 | -2.19 | 13.33/13.93/35.27 | 0/0 | 0 |
+| FP16 | 8818.65 | 389.25 | 109.51 | 29.66 | 13.32/13.86/1340.12 | 0/0 | 0 |
+| K7/V6 | 8090.78 | 361.17 | 23.50 | -699.99 | 13.32/13.84/27.36 | 0/0 | 0 |
+| D | 8797.58 | 379.46 | 804.16 | 106.50 | 13.32/13.87/29.27 | 0/0 | 0 |
+
+The compressed worker exited normally, but its card-wide change exceeded the ±32 MiB return check.
+At 211 s, card usage fell by about 713 MiB while the job stayed at 7,660 MiB. The starting desktop
+was not reproduced. During the FP16 256,000-token request, the primary sampler paused twice for
+about 1.3 s. The independent observer recorded 101 and 96 flushes (max 14.17 ms) in those intervals.
+Reported memory peaks are samples, not continuous bounds.
+
+**Cancellation and recovery: incomplete.** In a separate compressed session, STOP was acknowledged
+in 397 ms. The next request reused the prefix, but the monitor interrupted it when observed external
+Local grew by 802.69 MiB. At that instant 1,074.57 MiB was free. No successful answer or subsequent
+growth was verified. The monitored process tree drained; this does not establish leak-free recovery.
+
+| Request | Input | Reused | Read | Output IDs | Result |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mid-prefill STOP | 73728 | 0 | 37120 | 0 | Cancelled |
+| Immediate retry | 73728 | 36608 | 12032 | 0 | Monitor stop |
+| Growth 1 | 81920 | — | — | — | Not started |
+| Growth 2 | 90112 | — | — | — | Not started |
 
 ## Slots
 
