@@ -175,9 +175,19 @@ void scalar_attention(const basalt::core::HybridKvPolicy& journal, int pos, cons
     const int bits = cfg.bits, cut = cfg.boundary(pos);
     constexpr int D = 128;
     const auto view = journal.view(0);
-    std::vector<uint16_t> warm(cfg.warm_bytes() / 2);
+    std::vector<uint16_t> warm(cfg.warm_cells() * 2 * D);
     std::vector<uint8_t> cold(cfg.groups(pos) * cfg.record());
-    ck(cudaMemcpy(warm.data(), journal.keys(0), cfg.warm_bytes(), cudaMemcpyDeviceToHost));
+    ck(cudaMemcpy(warm.data(), journal.keys(0), cfg.fp16_bytes(), cudaMemcpyDeviceToHost));
+    if (cfg.refined()) {
+        std::vector<uint8_t> ring(cfg.int8_bytes());
+        ck(cudaMemcpy(ring.data(), view.recent, ring.size(), cudaMemcpyDeviceToHost));
+        for (size_t g = 0; g < ring.size() / 34; ++g) {
+            uint16_t scale;
+            std::memcpy(&scale, ring.data() + g * 34, 2);
+            for (int j = 0; j < 32; ++j)
+                warm[128 * 2 * D + g * 32 + j] = f16_from_f32(f32_from_f16(scale) * int8_t(ring[g * 34 + 2 + j]));
+        }
+    }
     ck(cudaMemcpy(cold.data(), view.body, cold.size(), cudaMemcpyDeviceToHost));
     double sketch[D]{};
     if (bits == 3) {
@@ -202,7 +212,7 @@ void scalar_attention(const basalt::core::HybridKvPolicy& journal, int pos, cons
         const auto* page = t >= D && t < cut ? cold.data() + (t / D - 1) * cfg.record() : nullptr;
         const auto scale = [&](int i) {
             uint16_t b;
-            std::memcpy(&b, page + D * D * (4 + bits) / 8 + 2 * i, sizeof b);
+            std::memcpy(&b, page + D * D * (bits == 7 ? 13 : 4 + bits) / 8 + 2 * i, sizeof b);
             return f32_from_f16(b);
         };
         float value[D];
@@ -210,11 +220,16 @@ void scalar_attention(const basalt::core::HybridKvPolicy& journal, int pos, cons
         for (int d = 0; d < D; ++d) {
             if (page) {
                 const int index = ((row / 16 * 8 + d / 16) * 16 + row % 16) * 16 + d % 16;
-                const int k = (page[index / 2] >> (4 * (index % 2))) & 15;
-                const int b = D * D / 2 + index * bits / 8;
-                const int mask = (1 << bits) - 1;
-                const int v = ((page[b] | (page[b + 1] << 8)) >> (index * bits % 8)) & mask;
-                const float key = std::fma(float(k & mask), scale(d), scale(D + d)) * scale(2 * D + row);
+                const auto field = [&](int offset, int width) {
+                    const int b = offset + index * width / 8;
+                    return ((page[b] | (page[b + 1] << 8)) >> (index * width % 8)) & ((1 << width) - 1);
+                };
+                int k = field(0, 4), v = field(D * D / 2, bits == 3 ? 3 : 4);
+                if (bits == 7) {
+                    k = 8 * k + field(D * D, 3);
+                    v = 4 * v + field(D * D * 11 / 8, 2);
+                }
+                const float key = std::fma(float(bits == 3 ? k & 7 : k), scale(d), scale(D + d)) * scale(2 * D + row);
                 dot += double(query[d]) * f32_from_f16(f16_from_f32(key));
                 if (bits == 3) dot += (k & 8 ? 1 : -1) * sketch[d] * scale(6 * D + row);
                 const float x = std::fma(float(v), scale(3 * D + row), scale(4 * D + row)) * scale(5 * D + d);
@@ -317,7 +332,7 @@ void recurrence(mg::KvType type) {
     namespace core = basalt::core;
     constexpr int N = 9857, D = 128;
     const bool compact = type == mg::KvType::Hybrid3Qjl;
-    const core::HybridKvConfig c{D, 1, 1, 256, compact ? 3 : 4, N, 1};
+    const core::HybridKvConfig c{D, 1, 1, 256, compact ? 3 : type == mg::KvType::Hybrid7V6 ? 7 : 4, N, 1};
     core::HybridKvPolicy journal;
     core::PooledKv pool;
     core::SharedKvPool budget;
@@ -385,6 +400,64 @@ void recurrence(mg::KvType type) {
     require(oracle < .002, "sealed attention differs from scalar softmax");
 }
 
+// Nonconstant learned gains do not commute with H128. Check the positions on
+// both sides of the precision transition and move a sibling across ring wrap.
+void gains_and_compact() {
+    constexpr int D = 128, heads = 2, W = 2 * D;
+    constexpr basalt::core::HybridKvConfig cfg{D, heads, 2, 256, 7, 8192, heads};
+    Device<uint8_t> mem(cfg.warm_bytes() + cfg.body_bytes());
+    ck(cudaMemset(mem.p, 0x5a, mem.n));
+    basalt::core::HybridKvPolicy journal;
+    std::string error;
+    require(journal.open(cfg, nullptr, mem.p, error), "open refined journal");
+    const auto view = journal.view(1);
+    const mg::SegKv kv{journal.keys(1), journal.values(1), cfg.context, int64_t(cfg.warm_row()), int64_t(cfg.warm_row()), view};
+    std::vector<float> gain(D), x(W);
+    for (int i = 0; i < D; ++i) gain[i] = .5f + (i % 13) * .125f;
+    for (int i = 0; i < W; ++i) x[i] = float(i % 23 - 11) / 8;
+    Device<float> input(W), scale(D), q(W); Device<int> pos(1);
+    input.put(x); scale.put(gain);
+    mg::Prep p;
+    p.sh = {heads,heads,D,0,0}; p.kv.c[0] = kv; p.kv_type = mg::KvType::Hybrid7V6;
+    p.q = p.k = p.v = input.p; p.q_norm = p.k_norm = scale.p; p.q_out = q.p;
+    p.pos = pos.p; p.q_scale = .25f; p.ldq = p.ldk = p.ldv = W;
+    double ref[D], norm = p.eps;
+    for (int i = 0; i < D; ++i) norm += x[D+i] * x[D+i] / D;
+    for (int i = 0; i < D; ++i) ref[i] = x[D+i] * gain[i] / std::sqrt(norm);
+    hadamard(ref);
+    const int end = cfg.sink + cfg.ring();
+    for (int at : {127, 128, end - 1, end + 1}) {
+        pos.put({at}); mg::attn_prep(p, 1, nullptr);
+        const auto qp = q.get();
+        for (int i = 0; i < D; ++i) require(std::abs(qp[D+i] - ref[i] * p.q_scale) < 1e-5, "Q gain or scale applied after rotation");
+        if (at < cfg.sink) {
+            uint16_t row[D];
+            ck(cudaMemcpy(row, journal.keys(1) + at * cfg.warm_row() + D * 2, sizeof row, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < D; ++i) require(std::abs(basalt::kernels::f32_from_f16(row[i]) - ref[i]) < .004, "sink K gain order");
+        } else {
+            uint8_t row[136];
+            ck(cudaMemcpy(row, view.recent + (cfg.slot(at)-128) * cfg.recent_row() + sizeof row, sizeof row, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < D; ++i) {
+                auto* block = row + i / 32 * 34;
+                const auto step = basalt::kernels::f32_from_f16(uint16_t(block[0] | block[1] << 8));
+                require(std::abs(int8_t(block[2+i%32]) * step - ref[i]) < step * .51 + 1e-5, "wrong K scale group, rotation or stride");
+            }
+        }
+    }
+    mg::TreeCompact t;
+    t.c[0] = kv; t.n = 1; t.len = 2; t.w0 = end - 2; t.path[1] = 3; t.cell_bytes[0] = W * 2;
+    // Poison the destination only. Both K and V, including their scales,
+    // must move. The neighbouring layer must not be touched.
+    constexpr int bytes = 2 * heads * 136;
+    ck(cudaMemset(view.recent + (cfg.ring()-1) * cfg.recent_row(), 0x11, bytes));
+    mg::tree_compact(t, nullptr);
+    const auto raw = mem.get();
+    const auto* first = raw.data() + cfg.fp16_bytes();
+    const auto* last = first + (cfg.ring()-1) * cfg.recent_row();
+    require(!std::memcmp(last + bytes, first + cfg.recent_row() + bytes, bytes), "tree dropped an INT8 head or scale");
+    require(std::all_of(last, last + bytes, [](uint8_t b) { return b == 0x5a; }), "tree overwrote neighbouring layer");
+}
+
 void sparse() {
     // At 16K the 64 independent reductions have 256 keys each. Both
     // poisoned 48-key tiles follow the peak in the same reduction. The
@@ -430,6 +503,8 @@ int main() try {
     codec(); hybrid(); sparse();
     first_seal(mg::KvType::Hybrid4); first_seal(mg::KvType::Hybrid3Qjl);
     recurrence(mg::KvType::Hybrid4); recurrence(mg::KvType::Hybrid3Qjl);
+    recurrence(mg::KvType::Hybrid7V6);
+    gains_and_compact();
     std::puts("rotated KV and bounded sparse prompt/decode PASS");
     return 0;
 } catch (const std::exception& e) {

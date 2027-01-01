@@ -137,13 +137,15 @@ struct Options {
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
     bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
     bool kv_k8v5 = false;               ///< rotated Q8_0 K + rotated Q5_1 V blocks (kernels::KvInt8::k8v5)
-    enum class Rotated { Off, Full, Sparse, KVarN4 };
+    enum class Rotated { Off, Full, Sparse, KVarN4, KVarN7V6 };
     Rotated rotated = Rotated::Off;
-    bool hybrid() const { return rotated == Rotated::KVarN4; }
+    bool hybrid() const { return rotated == Rotated::KVarN4 || rotated == Rotated::KVarN7V6; }
     bool turned_values() const { return kv_k8v5 || rotated != Rotated::Off; }
     bool kv_quantized() const { return kv_int8 || turned_values(); }
-    /// The cache format the size helpers take: 0 fp16, 1 int8, 2 NVFP4, 3 K8V5, 4 rotated, 5 KVarN4.
-    int kv_format() const { return hybrid() ? 5 : rotated != Rotated::Off ? 4 : kv_k8v5 ? 3 : kv_fp4 ? 2 : kv_int8 ? 1 : 0; }
+    /// The cache format the size helpers take: 0 fp16, 1 int8, 2 NVFP4, 3 K8V5, 4 rotated, 5 KVarN4, 6 K7/V6.
+    int kv_format() const {
+        return rotated == Rotated::KVarN7V6 ? 6 : hybrid() ? 5 : rotated != Rotated::Off ? 4 : kv_k8v5 ? 3 : kv_fp4 ? 2 : kv_int8 ? 1 : 0;
+    }
     /// K/V streaming: each attention layer keeps its first kv_resident cells on the card and the rest in page-locked RAM,
     /// read over the bus by every decode window and staged to the card for each prompt chunk (0, or at least max_context:
     /// all on the card)
@@ -152,6 +154,7 @@ struct Options {
     /// pool on the card as its conversation grows (core::ElasticArray over the whole context, core::KvPool), so a session
     /// costs its recurrent state and small buffers alone until it holds cells. One card, every cell on it.
     bool kv_pool = false;
+    uint64_t vram_reserve = 0;           ///< Dense primary GPU: free bytes required after prompt and KV growth.
     /// The layers this card holds and runs, [layer_begin, layer_end) (layer_end 0: to the last); its sessions keep the cells
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;

@@ -1,9 +1,28 @@
 // Byte accounting at a phase boundary. The adapter owns the mappings, reader fences and eviction order.
 #pragma once
 
+#include "basalt/platform/system.hpp"
+
 #include <cstdint>
 
 namespace basalt::core {
+
+// A paging GPU shares its local budget with the desktop, including under WSL2.
+// A small explicit value is an error, not permission to substitute another value.
+struct DenseVramReserve {
+    int mib;
+    int minimum;
+
+    static constexpr DenseVramReserve resolve(bool given, int requested, bool paging) {
+        return {given ? requested : (paging ? 384 : 256), paging ? 256 : 128};
+    }
+    static DenseVramReserve current(bool given, int requested) {
+        return resolve(given, requested, platform::gpu_memory_pages());
+    }
+    bool valid() const { return mib >= minimum; }
+    std::string error() const { return "--vram-reserve-mib must be at least " + std::to_string(minimum) + " MiB"; }
+    uint64_t bytes() const { return uint64_t(mib) << 20; }
+};
 
 struct PhaseBudget {
     uint64_t free;       // already limited by the device/OS; excludes all live allocations

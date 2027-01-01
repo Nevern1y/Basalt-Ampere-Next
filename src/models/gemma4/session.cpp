@@ -519,7 +519,7 @@ public:
         core::ExpertTier* t = m_.tier();
         return t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
                        " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
-                 : kv + " " + program::spill_words({});
+                 : kv + " vram_reserve_mib=" + std::to_string(m_.card_spare() >> 20) + " " + program::spill_words({});
     }
 
     // SLEEP / WAKE: every weight stays on the card, so the session has nothing to lend: ok, no slots, SLEEP goes on to the
@@ -725,7 +725,8 @@ public:
         if (pooled_.empty()) return {};
         bool refused = false;
         std::string err;
-        if (pooled_.back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), m_.clear_stream(), refused, err)) return {};
+        if (pooled_.back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), m_.clear_stream(), refused, err,
+                         m_.kv_reserve(), nullptr, !m_.geo().moe())) return {};
         return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
     }
     // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)

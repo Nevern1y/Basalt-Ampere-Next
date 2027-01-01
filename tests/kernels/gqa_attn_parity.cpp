@@ -179,10 +179,11 @@ float f32_from_bf16(uint16_t h) {
 
 // All sibling cells are equal, so a tree node must match the serial result
 // at its *depth*, even when its physical index crosses a seal first.
+template<int Bits>
 bool journal_windows() {
     using namespace basalt;
     constexpr int rows = 8, heads = 2, width = HD * heads, length = 16400;
-    constexpr core::HybridKvConfig cfg{HD, 1, 1, 4096, 4, length, heads};
+    constexpr core::HybridKvConfig cfg{HD, 1, 1, 4096, Bits, length, heads};
     auto* mem = dev<uint8_t>(cfg.warm_bytes() + cfg.body_bytes());
     core::HybridKvPolicy journal;
     std::string err;
@@ -192,6 +193,13 @@ bool journal_windows() {
     kv.cs = (int64_t) cfg.warm_row(); kv.rotated = true; kv.journal = journal.view(0);
     std::vector<uint16_t> cells(cfg.warm_bytes() / 2);
     for (int i = 0; i < (int) cells.size(); ++i) cells[i] = kernels::f16_from_f32(std::sin(float(i % 11113) * .7123f));
+    if constexpr (Bits == 7) {
+        auto* data = reinterpret_cast<uint8_t*>(cells.data()) + cfg.fp16_bytes();
+        for (size_t i = 0; i < cfg.int8_bytes(); i += 34) {
+            const uint16_t scale = kernels::f16_from_f32(.0078125f);
+            std::memcpy(data + i, &scale, 2);
+        }
+    }
     std::vector<float> query(rows * width), bulk(query.size()), serial(query.size()), tree(query.size());
     for (int i = 0; i < rows * width; ++i) query[i] = std::cos((i % width) * .5627f);
     auto* q = dev<float>(query.size()); auto* out = dev<float>(query.size());
@@ -204,7 +212,10 @@ bool journal_windows() {
     bool ok = true;
     for (int end : {8192, 12288, 16384}) {
         const int pos = end - 3;
-        for (int i = 0; i < rows; ++i) std::fill_n(cells.data() + cfg.slot(pos + i) * 2 * HD, 2 * HD, uint16_t(0));
+        for (int i = 0; i < rows; ++i) {
+            const auto at = 128 * cfg.warm_row() + (cfg.slot(pos + i) - 128) * cfg.recent_row();
+            std::memset(reinterpret_cast<uint8_t*>(cells.data()) + at, 0, cfg.recent_row());
+        }
         ck(cudaMemcpy(mem, cells.data(), cfg.warm_bytes(), cudaMemcpyHostToDevice), "journal cells");
         if (!journal.prepare(pos, rows, nullptr, err)) { std::fprintf(stderr, "%s\n", err.c_str()); ok = false; break; }
         const auto run = [&](int at, int n, float* dst, bool branch) {
@@ -232,7 +243,8 @@ int main(int argc, char** argv) {
     basalt::test::devices();
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
-    int fails = journal_windows() ? 0 : 1;
+    int fails = journal_windows<4>() ? 0 : 1;
+    if (!journal_windows<7>()) ++fails;
 
     // ---- attn_qk_prepare: q/k norm, partial rope with M-RoPE axes, cache write; unscaled, then under YaRN x2 past the
     // trained 262,144 against transformers' YaRN (_compute_yarn_parameters: the frequency blend by pair index, cos and sin

@@ -47,9 +47,12 @@ public:
     /// `keep_free` device bytes free. False with nothing counted when the pool is short (`refused`) or a map failed (`err`).
     /// A nonzero `reserve_shortfall` means only the physical reserve blocked a map and rollback completed.
     bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err,
-              uint64_t keep_free = 0, uint64_t* reserve_shortfall = nullptr);
+              uint64_t keep_free = 0, uint64_t* reserve_shortfall = nullptr, bool physical_cap = false);
     /// Every cache past `positions` given back to `shared` (the device is synchronised first: ElasticArray::trim).
     void trim(int64_t positions, SharedKvPool& shared);
+    /// Retire host-backed copies after their readers have switched to the archive.
+    /// They stay unmapped until the slot parks, including across growth and rewind.
+    bool retire(void* base, SharedKvPool& shared, uint64_t& released);
     bool empty() const { return arrays_.empty(); }
     int64_t backed() const { return backed_; }
     /// The device bytes the caches map now.
@@ -75,6 +78,8 @@ public:
 private:
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
+    struct Retired { size_t index; uint64_t cell, fixed; };
+    std::vector<Retired> retired_;
     int64_t backed_ = 0, stride_ = 0;
     uint64_t unmapped_ = 0;
 };

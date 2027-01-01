@@ -85,6 +85,17 @@ int run_prompt_parts_test() {
     check(root_boundary(ds_bos, (int64_t) ds_bos.size() - 1, kTurn, -1, 2048) == -1,
           "a BOS and a user-turn token at 1: an empty system prompt, no root");
 
+    {
+        using basalt::program::serve::retry_live_turn;
+        const std::vector<int32_t> live{11, 12, 13, 24, 25};
+        check(retry_live_turn(live, {11, 12, 13}, 3), "an identical prompt leaves its last ID for the decode window");
+        check(!retry_live_turn(live, {11, 12, 14}, 3) && !retry_live_turn(live, {11, 14, 13}, 3),
+              "a changed anchor or private turn cannot reuse uncommitted reply rows");
+        check(!retry_live_turn(live, {11, 12, 13, 24, 25, 26}, 6) && !retry_live_turn(live, {11, 12, 13, 24}, 3),
+              "a missing prompt suffix or a forced stream cannot be mounted as a complete prompt");
+        check(!retry_live_turn(live, {11}, 1), "no prefix survives when the anchor is the first token");
+    }
+
     // Batch-slot checkpoint admission: an in_slot admission leaves live at n - 1 (no decode step yet), which equals
     // the turn checkpoint taken at n - 1; the slot must keep that checkpoint so a later thinking-budget wrap-up matches.
     struct FakeCk {

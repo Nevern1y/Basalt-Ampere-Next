@@ -177,6 +177,15 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     report_lsa();
+    if (!m_.cut().split()) {
+        const auto& tiers = journal_.tiers();
+        const uint64_t staging = tiers.host() ? tiers.staged_bytes() : 0;
+        const uint64_t fills = kv_fills_ ? kv_fills_ * journal_.config().tier().layer_bytes() : 0;
+        basalt::log::info("basalt dense", "target: cuda_graph_captures=%llu cuda_graph_replays=%llu h2d_kv_mib=%.6f "
+                          "kv_stage_B=%llu kv_fill_B=%llu (explicit page copies, excluding mapped reads)",
+                          (unsigned long long) captures_, (unsigned long long) replays_, kv_metrics_valid_ ? double(staging + fills) / 1048576. : -1.,
+                          (unsigned long long) staging, (unsigned long long) fills);
+    }
     split_sync();
     graphs_.clear();
     split_graphs_.clear();

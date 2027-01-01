@@ -116,7 +116,16 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--diag-gpu-cut") o.diag_gpu_cut = std::atoi(next("--diag-gpu-cut"));
         else if (a == "--ppl-base") o.ppl_base = next("--ppl-base");
         else if (a == "--ppl-out") o.ppl_out = next("--ppl-out");
-        else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
+        else if (a == "--vram-reserve-mib") {
+            const std::string_view raw = next("--vram-reserve-mib");
+            const auto end = raw.data() + raw.size();
+            const auto parsed = std::from_chars(raw.data(), end, o.vram_reserve_mib);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                basalt::log::error("basalt", "--vram-reserve-mib needs an integer in MiB");
+                return 2;
+            }
+            o.vram_reserve_given = true;
+        }
         else if (a == "--max-running" && batches) o.max_running = std::max(std::atoi(next("--max-running")), 0);
         else if (a == "--grammar") {
             const std::string v = next("--grammar");

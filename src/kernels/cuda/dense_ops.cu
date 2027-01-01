@@ -2,6 +2,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kv_cells.cuh"
+#include "basalt/kernels/hybrid_kv.cuh"
 #include "basalt/kernels/rotated_kv.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -732,6 +733,14 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
             const float vr = kv4_hadamard256(vv, xs, d);
             if (q8.journal.tile) {
                 const int slot = q8.journal.shape(HDW).slot(cell);
+                if (q8.journal.bits == 7 && cell >= hybrid::G) {
+                    uint16_t ks, vs;
+                    const auto key = kv8_q8_lane(y, ks);
+                    const auto value = kv8_q8_lane(vr, vs);
+                    kv8_store_q8(hybrid::recent_head<HDW>(q8.journal, slot, head, false) + d / 32, d & 31, ks, key);
+                    kv8_store_q8(hybrid::recent_head<HDW>(q8.journal, slot, head, true) + d / 32, d & 31, vs, value);
+                    return;
+                }
                 kv_head(reinterpret_cast<__half*>(q8.k), q8.cs, slot, n_kv, head, HDW)[d] = __float2half_rn(y);
                 kv_head(reinterpret_cast<__half*>(q8.v), q8.cs, slot, n_kv, head, HDW)[d] = __float2half_rn(vr);
                 return;
@@ -1647,7 +1656,9 @@ __global__ void compact_tree_kv_kernel(KvCompactPlan plan, int64_t pos0, TreePat
         const int src = path.idx[k];
         if (src != k) {
             const auto slot = [&](int r) {
-                return plan.journal_tile ? (int64_t) core::HybridKvConfig{HD, 1, 1, plan.journal_tile}.slot(pos0 + r) : pos0 + r;
+                if (!plan.journal_tile) return pos0 + r;
+                const auto slot = core::HybridKvConfig{HD, 1, 1, plan.journal_tile}.slot(pos0 + r);
+                return int64_t(slot - (plan.recent ? hybrid::G : 0));
             };
             uint8_t* dst_p = base + (size_t) slot(k) * st;
             const uint8_t* src_p = base + (size_t) slot(src) * st;

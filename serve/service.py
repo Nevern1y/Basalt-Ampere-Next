@@ -1296,7 +1296,7 @@ class Service(ServiceThink):
             actual = {k: info.get(k) for k in ("kv", "kv_resident", "drafter", "expert_slots", "ram_experts_mib", "pool_workers")}
             actual.update((k, info[k]) for k in ("atx_activations", "swa_kv", "kv_group", "attention", "lossy", "verify_rows",
                                                 "dense_prefill", "dense_tier", "dense_attn", "dense_input", "dense_spec",
-                                                "kv_recent", "kv_tail", "kv_sink", "host_kv_bytes",
+                                                "kv_recent", "kv_tail", "kv_sink", "host_kv_bytes", "vram_reserve_mib",
                                                 "gpu_weight_bytes", "host_weight_bytes", "host_embedding_bytes",
                                                 "host_selector_bytes") if k in info)
             if width in (0, 1) or actual.get("drafter") in ("off", ""):

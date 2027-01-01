@@ -22,8 +22,8 @@ uint64_t pool_bytes(const Geometry& g, KvType kv, int64_t context, bool drafter,
     uint64_t global = pages(full * context);
     if (hybrid_kv(kv)) {
         const auto journal = journal_config(g, kv, context, resident);
-        global = pages(journal.warm_bytes()) + pages(journal.body_bytes()) + pages(journal.projection_bytes()) +
-                 pages(journal.tier().workspace());
+        global = pages(journal.fp16_bytes()) + pages(journal.int8_bytes()) + pages(journal.body_bytes()) + pages(journal.projection_bytes()) +
+                 pages(journal.tier().workspace()) + pages(journal.tier().cache_bytes());
     }
     return (l0 == 0 ? pages(pool_fixed_bytes(g, drafter, rows)) : 0) + global +
            pages(ring * (gran ? std::min(context, cap) : cap));
@@ -51,7 +51,8 @@ Placement plan_placement(const Pack& pack, const model::LoadRequest& req, int64_
             if (gran && req.kv_pool && hybrid_kv(kv)) {
                 const auto journal = journal_config(g, kv, context);
                 const auto align = [gran](uint64_t n) { return (n + gran - 1) / gran * gran; };
-                each += align(std::min(journal.body_bytes(), p.rows * journal.body_row())) + align(journal.projection_bytes());
+                each += align(std::min(journal.body_bytes(), p.rows * journal.body_row())) + align(journal.projection_bytes()) +
+                        align(std::min<uint64_t>(journal.int8_bytes(), p.rows * journal.recent_row()));
             }
             p.pool = std::max(p.pool, slots * each);
         }
@@ -99,7 +100,7 @@ Placement plan_placement(const Pack& pack, const model::LoadRequest& req, int64_
             auto t = choose(1, keep);
             if (!t.weights.fits) continue;
             const auto candidate = journal_config(g, kv, context, keep).tier();
-            const uint64_t archive = candidate.host_bytes();
+            const uint64_t archive = candidate.far() * candidate.layers * candidate.layer_bytes();
             const uint64_t expected = t.weights.host_streamed_bytes + archive / c.layers + (archive - archive / c.layers) / 4;
             if (!best.weights.fits || expected < cost) {
                 best = std::move(t);

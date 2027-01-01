@@ -126,6 +126,23 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         }
         return;
     }
+    if (p.kv_type == KvType::Hybrid7V6 && cell >= bk::hybrid::G) {
+        auto* blocks = bk::hybrid::recent_head<kHeadDim>(c.journal, int(cell), head, kind == 2);
+        // Four adjacent channels per lane, eight lanes per Q8_0 group.
+        float peak = 0.f;
+#pragma unroll
+        for (int j = 0; j < D; ++j) peak = fmaxf(peak, fabsf(x[j]));
+#pragma unroll
+        for (int s = 1; s < 8; s *= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, s));
+        const uint16_t bits = bk::f16_from_f32(peak / 127.f);
+        const float scale = bk::f32_from_f16(bits);
+        auto& b = blocks[lane / 8];
+        if (!(lane & 7)) b.d = bits;
+#pragma unroll
+        for (int j = 0; j < D; ++j)
+            b.qs[(lane & 7) * D + j] = int8_t(scale > 0 ? min(127, max(-127, __float2int_rn(x[j] / scale))) : 0);
+        return;
+    }
     if (kv_elem_bytes(p.kv_type) == 2) {
         __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D);
         o[0] = __floats2half2_rn(x[0], x[1]);
@@ -261,12 +278,14 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
 __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     const SegKv& c = t.c[blockIdx.x];
     uint8_t* base = static_cast<uint8_t*>(blockIdx.y ? c.v : c.k);
-    const int cb = t.cell_bytes[blockIdx.x];
-    const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : cb;
+    const bool q8 = c.journal.bits == 7 && t.w0 >= bk::hybrid::G;
+    if (q8) base = reinterpret_cast<uint8_t*>(bk::hybrid::recent_head<kHeadDim>(c.journal, bk::hybrid::G, 0, blockIdx.y != 0));
+    const int cb = q8 ? int(bk::kv8_key_bytes(c.journal.layer_heads * kHeadDim)) : t.cell_bytes[blockIdx.x];
+    const int64_t stride = q8 ? c.journal.shape(kHeadDim).recent_row() : (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : cb;
     const int n4 = cb / 4;
     for (int k = 1; k < t.len; ++k) {
         if (t.path[k] == k) continue;
-        const auto slot = [&](int64_t x) { return c.journal.tile ? (int64_t) c.journal.shape(kHeadDim).slot(x) : x % c.cap; };
+        const auto slot = [&](int64_t x) { return c.journal.tile ? (int64_t) c.journal.shape(kHeadDim).slot(x) - (q8 ? bk::hybrid::G : 0) : x % c.cap; };
         const uint32_t* src = reinterpret_cast<const uint32_t*>(base + slot(t.w0 + t.path[k]) * stride);
         uint32_t* dst = reinterpret_cast<uint32_t*>(base + slot(t.w0 + k) * stride);
         for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];

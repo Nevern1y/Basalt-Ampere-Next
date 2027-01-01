@@ -17,8 +17,14 @@ An existing text-only [ATX Compact import](../model-file/museglimmer.md#atx-comp
 Start with one slot and the original arithmetic:
 
 ```sh
-python launch.py --model Compact.basalt --gpu 0 --max-context 65536 --max-running 1 --vision off --spec 0 --kv fp16 --atx-activations fp16 --vram-reserve-mib 1152 --ram-reserve-mib 4096
+python launch.py --model Compact.basalt --gpu 0 --max-context 65536 --max-running 1 --vision off --spec 0 --kv fp16 --atx-activations fp16 --ram-reserve-mib 4096
 ```
+
+Dense models leave **384 MiB** free on Windows and WSL2, or **256 MiB** on native Linux, when
+`--vram-reserve-mib` is omitted. An explicit value replaces the default. Values below **256 MiB**
+(Windows/WSL2) or **128 MiB** (Linux) are rejected, not rounded up. The reserve is free space in
+addition to current desktop use, not a cap on Windows itself. Increase it if other GPU applications
+may start during generation. A reserve cannot prevent an unrelated process from taking memory.
 
 `--kv int8` compresses the attention cache, not the inputs to the projections. `--atx-activations int8`
 quantizes the rotated inputs in both prompt and decode, except for the shared Q, gate, K and V input to
@@ -170,7 +176,25 @@ relative to a retained score, protecting at least the first 128 and latest 256 p
 histories use full attention over the selected KV format. This is not a trained LSA index. These opt-in
 profiles can change outputs and are not accuracy or speed guarantees. Use `--kv fp16` for the original path.
 
-**Experimental single-GPU journals (opt in, not quality-certified).** `--kv hybrid-kvarn4` uses full attention,
+**Experimental single-GPU journals (opt in, not quality-certified).** Without `--kv` the reference is FP16.
+`--kv compressed` explicitly requests the higher-precision compressed preset `hybrid-kvarn7v6`.
+Check the resolved format at startup. The compact K4 profiles require an explicit choice and are not
+substituted when the selected profile does not fit.
+
+On Muse ATX Compact, greedy teacher forcing on five real 16,428–31,457-token prefixes, 512 assistant
+positions each after sealing, gave the following full-vocabulary results against FP16 on the same weights
+(A16, speculation off). These are distribution checks, not a programming pass rate or a long-context guarantee.
+
+| Requested KV | Attention | Mean KL (nats) | Top-1 matches |
+| --- | --- | ---: | ---: |
+| `hybrid-kvarn4` | full | 0.008088 | 2,500/2,560 (97.66%) |
+| `hybrid-kvarn4-lsa --kv-resident 4096` | adaptive | 0.012308 | 2,487/2,560 (97.15%) |
+| `compressed` (K7/V6) | full | 0.000802 | 2,538/2,560 (99.14%) |
+
+K4 failed the 0.0010 / 99.0% gate. K7/V6 also fell short of 99.3% top-1; keep `--kv fp16` for
+accuracy-sensitive workloads. No compressed mode is certified as lossless.
+
+`--kv hybrid-kvarn4` uses full attention,
 a head-wise rotation and [KVarN](https://arxiv.org/abs/2606.03458) dual-axis scaling. The first 128 and at least
 4,096 recent positions stay in FP16. Before the first seal (position 4,352 on ATX), attention uses the
 ordinary FP16 basis and tile order. Later queries rotate the original rows as needed, without changing
@@ -180,14 +204,24 @@ including scales. `--kv hybrid-kvarn3-qjl` shortens that tail to 2,048, uses 3-b
 plus a query projection buffer. Both keep the local windows in FP16. The same group is never sealed from a future
 or rejected token. The packed layout is internal and is not interchangeable with other engines' journals.
 
+`--kv hybrid-kvarn7v6` trades body size for finer keys and values. It uses full attention, a rotated
+128-position FP16 sink and at least 4,096 recent positions in rotated INT8 (32 values per FP16 scale).
+Older pages are sealed from those same decoded INT8 rows. The stored 7-bit keys and 6-bit values take
+28,160 bytes per 128 positions per head including scales (6.875 bits per value, **not** K4/V4).
+The window layers stay FP16. Rotation starts at position zero, so even a short prompt can change.
+This is an experimental single-GPU profile, not a new default. It does not accept `--kv-resident`.
+
 `--kv hybrid-kvarn4-lsa` allows host pages for one running session. The planner tries to avoid weight streaming;
-`--kv-resident N` explicitly caps the permanently resident **body**, in multiples of 128 from 4096. The FP16
-journal, index, bounded cache and one-layer prefill staging are additional. Until the cap is reached, attention
+`--kv-resident N` caps the on-card **body**, in multiples of 128 from 4096. The FP16 journal, index,
+bounded cache and one-layer prefill staging are additional. With a host tier the engine budgets pinned RAM
+for the entire sealed body. Under pressure it can move the remaining sealed pages there and release their
+VRAM and the lookup cache. This changes transfer cost, not the history, selection threshold or precision.
+The slot can use GPU storage again after parking. Until the cap is reached, attention
 is full. Prefill and the first global layer always use all keys. Other decode layers rank pages using rotated
 key extrema and half-page means. The selector protects high-mass prompt regions, keeps at least a quarter of
 sealed pages and returns to full attention on diffuse or uncertain scores. These scores are not a guarantee of
 retained attention mass. A fallback may read every host page over PCIe. Check `dense-policy` at startup and
-**At load** in the library. All three modes can change answers; `--kv fp16` is still the default.
+**At load** in the library. All journal modes can change answers; `--kv fp16` is still the default.
 
 On ATX Compact, `--kv int8` reads prompt keys and values in tiles. Raising `--max-context` still costs
 space for the cache itself, but does not reserve another full-length FP16 copy of the active layer.
@@ -207,9 +241,14 @@ conversation or an image takes priority over those copies. Decode can reuse the 
 prompt takes back only the part it needs, so weights in the unused part can survive across turns without another
 transfer. The amount streamed per round therefore differs from the pinned weight size at startup.
 On a paging GPU, a streamed load can back additional projections with pinned RAM even for a short context.
-The engine targets one desktop reserve of reclaimable space, subject to whole matrices, staging costs and
+The engine targets the larger of the reserve and the measured gap between CUDA and spendable VRAM
+as reclaimable space, subject to whole matrices, staging costs and
 available host memory after the KV archive. The startup log reports the net reduction in permanent VRAM.
 The weights can stay on the card until other allocations need the space. A fully resident load stays resident.
+If RAM cannot hold a pair of checkpoints, an ATX text request can still continue from the last confirmed
+prompt chunk after cancellation. An immediate repeat can reuse its live prompt when the generated suffix
+still fits the ring margin. This is not a saved checkpoint: switching conversations or overwriting the
+ring can require a full reread.
 The cache can skip a large projection and fit a smaller one. Growth can return part of the cache without reloading
 all remaining projections. The engine does not lower the requested context or desktop reserve to hold more weights.
 

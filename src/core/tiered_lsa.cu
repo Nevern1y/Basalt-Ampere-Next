@@ -16,8 +16,7 @@ __device__ int groups(const TieredKvView& v, int pos) {
 
 __global__ void build_index(TieredKvView v, uint8_t* body, int first) {
     const int g = first + blockIdx.x, h = blockIdx.y, d = threadIdx.x;
-    uint8_t* p = (g < v.resident ? body : v.host) +
-                  ((int64_t) (g < v.resident ? g : g - v.resident) * v.page_heads + h) * Page::bytes;
+    uint8_t* p = (g < v.local ? body : v.host) + (int64_t(g) * v.page_heads + h) * Page::bytes;
     auto* sc = Page::scales(p);
     float lo = INFINITY, hi = -INFINITY, a = 0, b = 0;
     for (int r = 0; r < D; ++r) {
@@ -195,7 +194,9 @@ __global__ void stride(TieredKvView v, const float* q, const int32_t* pos, int h
 // from the history. A retained page outside this request is the LRU victim.
 __global__ void retrieve(TieredKvView v, int rows, const int32_t* pos) {
     const int set = blockIdx.x, i = threadIdx.x, sets = gridDim.x;
-    if (v.anchor[1]) return;
+    // Slot zero belongs to the protected prefix and cannot be an LRU entry.
+    // Read the device directory even on graph replay after physical retirement.
+    if (v.anchor[1] || !v.slots[0]) return;
     int n = 0;
     for (int r = 0; r < rows; ++r) n = max(n, groups(v, pos[r]));
     __shared__ int chosen;
@@ -225,7 +226,7 @@ __global__ void retrieve(TieredKvView v, int rows, const int32_t* pos) {
         }
         __syncthreads();
         if (chosen >= 0) {
-            const auto* src = reinterpret_cast<const uint4*>(v.host + (int64_t(g - v.resident) * v.page_heads + v.layer * v.heads) * Page::bytes);
+            const auto* src = reinterpret_cast<const uint4*>(v.host + (int64_t(g) * v.page_heads + v.layer * v.heads) * Page::bytes);
             auto* dst = reinterpret_cast<uint4*>(v.cache + int64_t(chosen) * v.heads * Page::bytes);
             for (int j = i; j < v.heads * Page::bytes / 16; j += blockDim.x) dst[j] = src[j];
         }
@@ -236,7 +237,7 @@ __global__ void retrieve(TieredKvView v, int rows, const int32_t* pos) {
 
 TieredKvManager::~TieredKvManager() { if (archive_) cudaFreeHost(archive_); }
 
-bool TieredKvManager::open(TieredKvConfig c, uint8_t* workspace, std::string& error) {
+bool TieredKvManager::open(TieredKvConfig c, uint8_t* workspace, uint8_t* cache, std::string& error) {
     if (cudaHostAlloc(&archive_, c.host_bytes(), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer(&mapped_, archive_, 0) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -245,8 +246,7 @@ bool TieredKvManager::open(TieredKvConfig c, uint8_t* workspace, std::string& er
     }
     cfg_ = c;
     work_ = workspace;
-    uint8_t* cache = work_ + c.stage_bytes();
-    uint8_t* index = cache + c.cache_bytes();
+    uint8_t* index = work_ + c.stage_bytes();
     auto* counters = reinterpret_cast<LsaCounters*>(index + c.index_bytes());
     auto* slots = reinterpret_cast<int*>(index + c.index_bytes() + 256);
     auto* heavy = slots + c.map_bytes() / sizeof(int);
@@ -260,7 +260,7 @@ bool TieredKvManager::open(TieredKvConfig c, uint8_t* workspace, std::string& er
         v.wanted = v.ages + c.cache(); v.anchor = v.wanted + c.pages;
         slots = v.anchor + 2 + 32 * c.width; v.heavy = heavy + l * c.pages;
         v.scores = scores; v.masks = masks; v.counters = counters;
-        v.pages = c.pages; v.resident = c.resident; v.capacity = c.cache(); v.heads = c.heads;
+        v.pages = c.pages; v.local = v.resident = c.resident; v.capacity = c.cache(); v.heads = c.heads;
         v.layer = l; v.page_heads = c.layers * c.heads;
         v.tile = c.tile;
     }
@@ -269,8 +269,11 @@ bool TieredKvManager::open(TieredKvConfig c, uint8_t* workspace, std::string& er
 
 bool TieredKvManager::reset(void* stream, bool clear_history) {
     const auto& v = layers_.front();
-    return cudaMemsetAsync(v.slots, 0, cfg_.map_bytes() + (clear_history ? cfg_.heavy_bytes() : 0),
-                           (cudaStream_t) stream) == cudaSuccess;
+    const auto st = static_cast<cudaStream_t>(stream);
+    if (cudaMemsetAsync(v.slots, 0, cfg_.map_bytes() + (clear_history ? cfg_.heavy_bytes() : 0), st) != cudaSuccess) return false;
+    // -1 = primary, 0 = mapped archive, positive = one-based LRU slot.
+    return !v.local || cudaMemset2DAsync(v.slots, cfg_.map_bytes() / cfg_.layers, 0xff,
+                                         v.local * sizeof(int), cfg_.layers, st) == cudaSuccess;
 }
 
 bool TieredKvManager::stats(LsaCounters& result) const {

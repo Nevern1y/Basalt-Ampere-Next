@@ -157,7 +157,7 @@ void exercise(bool offload, std::vector<Scores>& reference, dense::Options::Rota
     need(a->prefill_chunk(pre));
     d.pos = pre.pos + pre.n_tokens; d.tokens = text.data();
     need(a->decode_window(d)); compare(left);
-    if (mode == dense::Options::Rotated::KVarN4) {
+    if (o.hybrid()) {
         std::vector<core::ConversationKv> cells;
         need(a->save_cells(cells, d.pos + 1));
         check(cells.size() == 1 && cells[0].heads == g.n_layers && cells[0].head_dim == D &&
@@ -174,7 +174,7 @@ int main() try {
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count) return 77;
     using Mode = dense::Options::Rotated;
     std::vector<Scores> first;
-    for (const auto mode : {Mode::Off, Mode::Full, Mode::Sparse, Mode::KVarN4}) {
+    for (const auto mode : {Mode::Off, Mode::Full, Mode::Sparse, Mode::KVarN4, Mode::KVarN7V6}) {
         std::vector<Scores> reference;
         exercise(false, reference, mode);
         exercise(true, reference, mode);

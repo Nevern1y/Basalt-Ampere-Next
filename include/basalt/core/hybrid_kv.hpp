@@ -17,22 +17,23 @@ namespace basalt::core {
 struct ConversationKv;
 struct RunningState;
 class PooledKv;
+struct SharedKvPool;
 
 struct HybridKvConfig {
     static constexpr int group = 128, sink = 128;
     int dim = 0, heads = 0, layers = 0, tile = 0;
-    int bits = 4;
+    int bits = 4;  // 3 + QJL / 3, 4 / 4, or 7 / 6 with a rotated INT8 journal
     int64_t context = 0;
     int queries = 0;
     int resident = 0;  // optional sealed-body quota in tokens, in whole groups
     // A group becomes readable by a query at an absolute position, not by the
     // number of rows in a call. Even the widest chunk can only seal its past.
-    BASALT_KV_HD constexpr int tail() const { return bits == 4 ? 4096 : 2048; }
-    // The 128-wide codec keeps the initial journal in native FP16. Its basis is
-    // a function of absolute position, never of how far a speculative call went.
-    // The 256-wide codec receives already rotated rows from its producer.
+    BASALT_KV_HD constexpr bool refined() const { return bits == 7; }
+    BASALT_KV_HD constexpr int tail() const { return bits == 3 ? 2048 : 4096; }
+    // The 128-wide FP16 journals preserve the exact prefix. Q8 journals
+    // and the 256-wide producer always write in the rotated basis.
     BASALT_KV_HD constexpr int native_rows() const {
-        return dim == 128 ? (sink + tail() + group + tile - 1) / tile * tile : 0;
+        return dim == 128 && !refined() ? (sink + tail() + group + tile - 1) / tile * tile : 0;
     }
     BASALT_KV_HD constexpr int groups(int64_t query) const {
         const int64_t start = query / tile * tile;
@@ -43,7 +44,14 @@ struct HybridKvConfig {
     BASALT_KV_HD constexpr int slot(int64_t pos) const {
         return pos < sink ? int(pos) : sink + int((pos - sink) % ring());
     }
-    BASALT_KV_HD constexpr int record() const { return group * dim * (4 + bits) / 8 + 6 * (group + dim) + (bits == 3 ? 2 * group : 0); }
+    BASALT_KV_HD constexpr int record() const {
+        return group * dim * (refined() ? 13 : 4 + bits) / 8 + 6 * (group + dim) + (bits == 3 ? 2 * group : 0);
+    }
+    // A tree writes its nodes at physical indices, not at their depths. Do not
+    // let siblings straddle the change in cell representation at the sink.
+    constexpr int tree_width(int64_t pos, int width) const {
+        return refined() && pos < sink && pos + width > sink ? int(sink - pos) : width;
+    }
     constexpr uint64_t projection_bytes() const {
         return bits == 3 && body_cells() ? (uint64_t(dim) + uint64_t(queries) * tile) * dim * sizeof(float) : 0;
     }
@@ -51,7 +59,18 @@ struct HybridKvConfig {
     constexpr uint64_t warm_row() const { return uint64_t(dim) * heads * layers * 4; }
     constexpr int64_t warm_cells() const { return context < sink + ring() ? context : sink + ring(); }
     constexpr int64_t body_cells() const { return int64_t(groups(context - 1)) * group; }
-    constexpr uint64_t warm_bytes() const { return warm_row() * warm_cells(); }
+    constexpr int64_t fp16_cells() const { return refined() && context > sink ? sink : warm_cells(); }
+    constexpr uint64_t fp16_bytes() const { return warm_row() * fp16_cells(); }
+    constexpr uint64_t int8_bytes() const { return recent_row() * int8_cells(); }
+    constexpr int64_t int8_cells() const { return warm_cells() - fp16_cells(); }
+    BASALT_KV_HD constexpr int64_t recent_row() const {
+        return int64_t(dim) * heads * layers * (refined() ? 34 : 64) / 16;
+    }
+    constexpr uint64_t warm_bytes() const { return fp16_bytes() + int8_bytes(); }
+    constexpr uint64_t live_bytes(int64_t pos) const {
+        const auto prefix = pos < sink ? pos : sink;
+        return warm_row() * prefix + recent_row() * (live(pos) - prefix);
+    }
     constexpr TieredKvConfig tier() const {
         const int pages = groups(context - 1);
         return {pages, resident && resident / group < pages ? resident / group : pages, layers, heads, dim, record(), tile};
@@ -59,10 +78,12 @@ struct HybridKvConfig {
     constexpr uint64_t body_bytes() const { return body_row() * tier().resident * group; }
     constexpr int64_t live(int64_t pos) const { return pos - int64_t(groups(pos - 1)) * group; }
     constexpr uint64_t checkpoint(int64_t pos) const {
-        return warm_row() * live(pos) + (pos && tier().far() ? uint64_t(tier().pages) * layers * sizeof(int) : 0);
+        return live_bytes(pos) + (pos && tier().far() ? uint64_t(tier().pages) * layers * sizeof(int) : 0);
     }
     constexpr uint64_t max_checkpoint() const {
-        return warm_row() * (context < sink + tail() + tile ? context : sink + tail() + tile) +
+        const int64_t n = context < sink + tail() + tile ? context : sink + tail() + tile;
+        const int64_t prefix = n < sink ? n : sink;
+        return warm_row() * prefix + recent_row() * (n - prefix) +
                (tier().far() ? uint64_t(tier().pages) * layers * sizeof(int) : 0);
     }
     constexpr int format() const { return (dim == 128 ? 0x4b560200 : 0x4b560100) | bits | (resident ? 16 : 0); }
@@ -81,6 +102,7 @@ struct HybridKvView {
     const int* slots = nullptr;
     uint8_t* cache = nullptr;
     int layer_heads = 0, archive_heads = 0;
+    uint8_t* recent = nullptr;  // first key of this layer's INT8 ring; excludes the FP16 sink
     BASALT_KV_HD constexpr HybridKvConfig shape(int dim) const { return {dim, page_heads, 1, tile, bits}; }
 };
 
@@ -95,14 +117,21 @@ public:
         const size_t offset = size_t(layer) * cfg_.heads * cfg_.record();
         HybridKvView v{body_ ? body_ + offset : nullptr, cfg_.heads * cfg_.layers, cfg_.tile, cfg_.bits,
                        projection_, nullptr, cfg_.tier().resident};
+        v.layer_heads = cfg_.heads;
+        v.recent = recent(layer);
         if (const auto* t = tiers_.view(layer)) {
             v.archive = tiers_.host() + offset; v.archive_heads = v.page_heads;
-            v.layer_heads = cfg_.heads; v.slots = t->slots; v.cache = t->cache;
+            v.slots = t->slots; v.cache = t->cache;
         }
         return v;
     }
+    uint8_t* recent(int layer) const {
+        return recent_ ? recent_ + size_t(layer) * (cfg_.recent_row() / cfg_.layers) : nullptr;
+    }
     const TieredKvManager& tiers() const { return tiers_; }
     bool prepare(int64_t pos, int rows, void* stream, std::string& error);
+    bool reclaim_if_needed(PooledKv& pool, SharedKvPool& budget, void* stream, uint64_t& released);
+    void parked() { tiers_.set_archived(false); }
     void truncate(int64_t pos) {
         if (sealed_ > cfg_.groups(pos - 1)) sealed_ = cfg_.groups(pos - 1);
         if (!pos || tiers_.host()) reset_ = true;
@@ -113,7 +142,7 @@ public:
     bool restore(const ConversationKv& in, int64_t pos);
 private:
     HybridKvConfig cfg_;
-    uint8_t *warm_ = nullptr, *body_ = nullptr;
+    uint8_t *warm_ = nullptr, *recent_ = nullptr, *body_ = nullptr;
     float* projection_ = nullptr;
     int sealed_ = 0;
     TieredKvManager tiers_;

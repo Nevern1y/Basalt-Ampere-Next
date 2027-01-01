@@ -2,6 +2,7 @@
 // load error and the flags each model reports as lossy. Linking the models needs the CUDA runtime, so this runs where
 // that is installed; no GPU work.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/phase_budget.hpp"
 #include "basalt/core/model_format.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
@@ -105,6 +106,38 @@ int main() {
     expect("museglimmer", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
+    for (bool paging : {false, true}) {
+        const int floor = paging ? 256 : 128;
+        const auto implicit = core::DenseVramReserve::resolve(false, 700, paging);
+        check(implicit.minimum == floor && implicit.mib == (paging ? 384 : 256), "Dense resolves the platform reserve, not the expert default");
+        for (const int request : {-1, 0, floor - 1, floor, 300, 384, 1152}) {
+            const auto policy = core::DenseVramReserve::resolve(true, request, paging);
+            check(policy.valid() == (request >= floor) && policy.mib == request, "explicit reserve is either exact or rejected");
+        }
+    }
+    for (const char* arch : {"museglimmer", "qwen35", "gemma4", "qwen35moe"}) {
+        if (!model::find_adapter(arch)) continue;
+        models::PackCheck p;
+        p.arch = arch;
+        for (const int experts : {0, 128}) {
+            if (experts && p.arch != "gemma4" && p.arch != "qwen35moe") continue;
+            if (!experts && p.arch == "qwen35moe") continue;
+            p.experts = experts;
+            const int floor = platform::gpu_memory_pages() ? 256 : 128;
+            for (const int request : {-1, 0, floor - 1, floor, 300, 4096}) {
+                program::CommonOptions o;
+                o.vram_reserve_given = request >= 0;
+                if (o.vram_reserve_given) o.vram_reserve_mib = request;
+                const int before = o.vram_reserve_mib;
+                const auto why = models::check_pack_flags(p, o);
+                if (!experts && request >= 0 && request < floor)
+                    check(why.find("--vram-reserve-mib") != std::string::npos, "Dense refuses a short reserve before touching CUDA");
+                else check(why.empty() && o.dense_vram_min_mib == (experts ? 0 : floor) &&
+                           o.vram_reserve_mib == (experts || request >= 0 ? before : floor + 128),
+                           "Dense and expert packs with a shared adapter retain distinct budgets");
+            }
+        }
+    }
     {
         const auto report = models::capabilities_json(nullptr);
         core::Json root;
@@ -228,6 +261,11 @@ int main() {
         const auto modes = m->gpu_modes();
         check(modes.peer == 0 && modes.split == 0 && modes.tensor == 0,
               "qwen35moe reports no multi-GPU modes directly from its adapter");
+        for (const char* kv : {"compressed", "hybrid-kvarn4", "hybrid-kvarn7v6", "hybrid-kvarn4-lsa", "rotated"}) {
+            auto o = m->make_options();
+            o->kv = kv;
+            check(m->finish_flags(*o).value_or(0) == 2 && o->kv == kv, "Qwen35MoE rejects dense-only KV without substitution");
+        }
     }
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
         const auto tf = e->tool_form();

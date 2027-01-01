@@ -75,6 +75,7 @@ struct CommonOptions {
     /// this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;
     bool vram_reserve_given = false;   // --vram-reserve-mib on the command line (no smaller automatic reserve)
+    int dense_vram_min_mib = 0;       // nonzero only after a dense pack's policy has been resolved
     /// --grammar on|off: a request's "grammar" key is enforced on the sampled tokens (the vocabulary is read from the
     /// pack at start).  Off: the key is ignored and the decode loop pays one pointer test per window.
     bool grammar = false;

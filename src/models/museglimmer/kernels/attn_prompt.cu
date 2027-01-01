@@ -611,18 +611,21 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     const cudaStream_t st = (cudaStream_t) stream;
     const auto* tier = p.kv.tier;
     const int sealed = tier ? p.kv.journal.shape(HD).groups(p.pos0) : 0;
-    if (tier && sealed > tier->resident) {
+    if (tier && sealed > tier->local) {
         // One copy per *layer*, not per attention CTA. The journal has already
         // committed these pages; this staging area is dead at the next layer.
         const size_t width = (size_t) tier->heads * bk::hybrid::Record<HD, false>::bytes;
         auto& j = a.kv.journal;
-        const auto e = cudaMemcpy2DAsync(tier->stage, width, j.archive, (size_t) j.page_heads * bk::hybrid::Record<HD, false>::bytes,
-                                         width, sealed - tier->resident, cudaMemcpyDefault, st);
+        const size_t pitch = (size_t) j.page_heads * bk::hybrid::Record<HD, false>::bytes;
+        const auto e = cudaMemcpy2DAsync(tier->stage, width, j.archive + tier->local * pitch, pitch,
+                                         width, sealed - tier->local, cudaMemcpyDefault, st);
         if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        tier->staged += width * (sealed - tier->local);
         j.archive = tier->stage;
         j.archive_heads = tier->heads;
         j.slots = nullptr;
-        if (tier->layer) {
+        j.resident = tier->local;
+        if (tier->layer && sealed > tier->resident) {
             a.observations = tier->scores;
             a.observation_stride = tier->pages * 4;
         }
@@ -653,6 +656,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     case KvType::RotatedLSA:
     case KvType::Hybrid4:
     case KvType::Hybrid4LSA:
+    case KvType::Hybrid7V6:
     case KvType::Hybrid3Qjl:
         a.sparse = sparse_kv(p.kv_type) && !hybrid_kv(p.kv_type);
         if (p.kv_type == KvType::Hybrid3Qjl) launch_ada<(int) KvType::Hybrid3Qjl, 32>(a, rows, G, st);

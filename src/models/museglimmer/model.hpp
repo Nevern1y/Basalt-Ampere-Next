@@ -36,7 +36,7 @@ constexpr int kChunk = 2048;
 inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : kChunk; }
 inline core::HybridKvConfig journal_config(const Geometry& g, KvType kv, int64_t context, int resident = 0) {
     return {g.hd, g.n_kv, (int) std::count(g.swa.begin(), g.swa.end(), false), prompt_chunk(g),
-            kv == KvType::Hybrid3Qjl ? 3 : 4, context, g.n_head, resident};
+            kv == KvType::Hybrid3Qjl ? 3 : kv == KvType::Hybrid7V6 ? 7 : 4, context, g.n_head, resident};
 }
 
 // Only formats requiring a full conversion pass reserve expanded prompt planes. The INT8
@@ -224,7 +224,7 @@ private:
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
-    model::Result split_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules);
+    model::Result split_fit(int64_t want, uint64_t vision_extra);
     model::Result split_pools();
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
     int64_t split_want_ = 0;

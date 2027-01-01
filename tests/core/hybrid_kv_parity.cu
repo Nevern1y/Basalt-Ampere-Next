@@ -3,6 +3,8 @@
 #include "basalt/core/hybrid_kv.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/core/graph.hpp"
 #include "basalt/kernels/hybrid_kv.cuh"
 
 #include <algorithm>
@@ -18,19 +20,24 @@ void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(m
 void ck(cudaError_t e) { require(e == cudaSuccess, cudaGetErrorString(e)); }
 float half_round(float x) { return __half2float(__float2half_rn(x)); }
 
-template<int D, bool Compact>
+template<int D, bool Compact, bool Refined = false>
 __global__ void read_page(core::HybridKvView view, int page, __half* result) {
     const int d = threadIdx.x * 8, t = blockIdx.x, plane = blockIdx.y;
-    const auto bytes = kernels::hybrid::Record<D, Compact>::load(view, 0, (page + 1) * 128 + t, d, plane == 1, plane == 2);
+    const auto bytes = kernels::hybrid::Record<D, Compact, Refined>::load(view, 0, (page + 1) * 128 + t, d, plane == 1, plane == 2);
     *reinterpret_cast<uint4*>(result + (plane * 128 + t) * D + d) = bytes;
 }
 
-template<int D, bool Compact>
+template<int D, bool Compact, bool Refined = false>
 void exercise() {
     using C = core::HybridKvConfig;
-    constexpr int W = 256, K = Compact ? 3 : 4;
+    constexpr int W = 256, K = Compact ? 3 : Refined ? 7 : 4, V = Refined ? 6 : K;
     constexpr C c{D, 1, 1, W, K, 16384, 1};
-    static_assert(c.record() == (Compact ? 16128 : D == 128 ? 17920 : 35072));
+    static_assert(c.record() == (Compact ? 16128 : Refined ? (D == 128 ? 28160 : 55552) : D == 128 ? 17920 : 35072));
+    if constexpr (Refined) {
+        static_assert(c.tree_width(121, 16) == 7 && c.tree_width(128, 16) == 16);
+        static_assert(c.checkpoint(127) == 127 * 4 * D && c.checkpoint(129) == 128 * 4 * D + 2 * (D / 32) * 34);
+        static_assert(c.native_rows() == 0);
+    }
     const int first = c.tail() + W;
     require(!c.groups(first - 1) && c.groups(first) == 1 && c.groups(first + W) == 3, "seal boundary");
     require(c.slot(127) == 127 && c.slot(128 + c.ring()) == 128 && c.slot(127 + c.ring()) != 127, "sink aliases journal");
@@ -57,10 +64,29 @@ void exercise() {
             sinf(.018f * i) * (1 + (t % 7)) * (d == 37 ? 13.f : 1.f);
         input[i] = __float2half_rn(x);
     }
-    ck(cudaMemcpy(journal.keys(0), input.data(), c.warm_bytes(), cudaMemcpyHostToDevice));
+    ck(cudaMemcpy(journal.keys(0), input.data(), c.fp16_bytes(), cudaMemcpyHostToDevice));
+    if constexpr (Refined) {
+        // Independent byte writer. Replace every input by the rounded value
+        // seen during attention, so sealing from the wrong source is visible.
+        std::vector<uint8_t> tail(c.int8_bytes());
+        for (size_t g = 0; g < tail.size() / 34; ++g) {
+            auto* x = input.data() + 128 * 2 * D + 32 * g;
+            float peak = 0;
+            for (int i = 0; i < 32; ++i) peak = std::max(peak, std::abs(__half2float(x[i])));
+            const auto s = __float2half_rn(peak / 127.f);
+            std::memcpy(tail.data() + g * 34, &s, 2);
+            const float scale = __half2float(s);
+            for (int i = 0; i < 32; ++i) {
+                const int q = scale ? std::clamp(int(std::nearbyint(__half2float(x[i]) / scale)), -127, 127) : 0;
+                tail[g * 34 + 2 + i] = uint8_t(q);
+                x[i] = __float2half_rn(scale * q);
+            }
+        }
+        ck(cudaMemcpy(v.recent, tail.data(), tail.size(), cudaMemcpyHostToDevice));
+    }
     // The oracle observes the original FP16 input, not a pre-rotated device buffer.
     // Independent scalar butterflies use the same channel order and rounding point.
-    if constexpr (D == 128) {
+    if constexpr (D == 128 && !Refined) {
         require(c.native_rows() == first, "native basis must end at the first seal");
         for (int t = 128; t < 512; ++t) for (int plane = 0; plane < 2; ++plane) {
             auto* src = input.data() + (2 * t + plane) * D;
@@ -90,12 +116,12 @@ void exercise() {
     if (Compact) ck(cudaMemcpy(matrix.data(), v.projection, matrix.size() * 4, cudaMemcpyDeviceToHost));
     double max_error = 0, energy = 0, noise = 0;
     for (int page = 0; page < 3; ++page) {
-        read_page<D, Compact><<<dim3(128, Compact ? 3 : 2), D / 8>>>(v, page, device);
+        read_page<D, Compact, Refined><<<dim3(128, Compact ? 3 : 2), D / 8>>>(v, page, device);
         ck(cudaMemcpy(actual.data(), device, actual.size() * 2, cudaMemcpyDeviceToHost));
         std::vector<uint8_t> bytes(c.record());
         ck(cudaMemcpy(bytes.data(), v.body + page * c.record(), bytes.size(), cudaMemcpyDeviceToHost));
         if (page == 0) require(bytes == immutable, "neighbouring seal changed old bytes");
-        const int payload = M * (4 + K) / 8;
+        const int payload = M * (Refined ? 13 : 4 + K) / 8;
         const auto scalar = [&](int i) {
             uint16_t x;
             std::memcpy(&x, bytes.data() + payload + 2 * i, sizeof x);
@@ -121,7 +147,7 @@ void exercise() {
                 const float f = half_round(p ? col[i] : row[i]);
                 require(f == scalar(p ? 2 * D + 384 + i : 2 * D + i), "unabsorbed scale or wrong axis");
             }
-            const int levels = (1 << K) - 1;
+            const int levels = (1 << (p ? V : K)) - 1;
             for (int i = 0; i < (p ? 128 : D); ++i) {
                 float lo = INFINITY, hi = -INFINITY;
                 const auto scaled = [&](int j) { return (p ? x(i,j) : x(j,i)) / half_round(p ? col[j] : row[j]); };
@@ -133,9 +159,17 @@ void exercise() {
                 for (int j = 0; j < (p ? D : 128); ++j) {
                     const int r = p ? i : j, d = p ? j : i;
                     const int code = scale == 0 ? 0 : std::clamp(int(std::nearbyint((scaled(j) - lo) / scale)), 0, levels);
-                    const int bit = ((r / 16 * (D / 16) + d / 16) * 256 + (r % 16) * 16 + d % 16) * (p ? K : 4) + p * M * 4;
-                    const unsigned payload_code = (bytes[bit / 8] | (unsigned(bytes[bit / 8 + 1]) << 8)) >> (bit & 7);
-                    require((payload_code & levels) == unsigned(code), "fragment permutation, level or rounding");
+                    const int at = (r / 16 * (D / 16) + d / 16) * 256 + (r % 16) * 16 + d % 16;
+                    const auto unpack = [&](int bit, int n) {
+                        return ((bytes[bit / 8] | (bytes[bit / 8 + 1] << 8)) >> (bit & 7)) & ((1 << n) - 1);
+                    };
+                    const int high = p && Compact ? 3 : 4;
+                    int stored = unpack(at * high + p * M * 4, high);
+                    if constexpr (Refined) {
+                        const int low = p ? 2 : 3;
+                        stored = (stored << low) | unpack(M * (p ? 11 : 8) + at * low, low);
+                    }
+                    require((stored & levels) == code, "fragment permutation, level or rounding");
                     const float want = half_round(std::fma(float(code), scale, lo) * half_round(p ? col[d] : row[r]));
                     const float got = __half2float(actual[(p * 128 + r) * D + d]);
                     require(got == want && std::isfinite(got), "decoded value differs from scalar oracle");
@@ -181,7 +215,90 @@ void exercise() {
     core::ConversationKv replay;
     require(journal.save(replay, first + W + 1) && replay.k == snap.k && replay.v == snap.v, "journal drift after rewind");
     require(!journal.prepare(c.context, 1, nullptr, err), "write past maximum context");
-    std::printf("D=%d K%d/V%d bytes=%d decode_max=%g source_nrmse=%g\n", D, K, K, c.record(), max_error, std::sqrt(noise/energy));
+    std::printf("D=%d K%d/V%d bytes=%d decode_max=%g source_nrmse=%g\n", D, K, V, c.record(), max_error, std::sqrt(noise/energy));
+}
+
+__global__ void recent_edges(const kernels::block_q8_0_kv* in, __half* out) {
+    out[threadIdx.x] = kernels::hybrid::recent_value(in, threadIdx.x);
+}
+
+void recent_limits() {
+    kernels::block_q8_0_kv values[2]{};
+    values[0].d = __half_as_ushort(__float2half_rn(65504.f / 127.f));
+    values[0].qs[0] = 127;
+    values[0].qs[31] = -127;
+    values[1].d = 1;
+    values[1].qs[0] = 1;
+    kernels::block_q8_0_kv* src;
+    __half* dst;
+    ck(cudaMalloc(&src, sizeof values)); ck(cudaMalloc(&dst, 64 * sizeof(__half)));
+    ck(cudaMemcpy(src, values, sizeof values, cudaMemcpyHostToDevice));
+    recent_edges<<<1,64>>>(src,dst);
+    __half row[64];
+    ck(cudaMemcpy(row, dst, sizeof row, cudaMemcpyDeviceToHost));
+    ck(cudaFree(dst)); ck(cudaFree(src));
+    require(__half2float(row[0]) == 65504.f && __half2float(row[31]) == -65504.f &&
+            __half_as_ushort(row[32]) == 1 && __half2float(row[63]) == 0.f, "Q8 tail overflow or scale bleed");
+}
+
+// Reuse an already captured kernel after its original physical pages are
+// unmapped. The first and last pages straddle the resident/archive boundary.
+void pressure_replay() {
+    constexpr core::HybridKvConfig c{128, 1, 2, 256, 4, 12545, 1, 4096};
+    core::PooledKv pool;
+    core::SharedKvPool shared;
+    core::HybridKvPolicy journal;
+    shared.pool.set_budget(128ull << 20);
+    bool refused = false;
+    std::string err;
+    require(journal.open(c, &pool, nullptr, err) && pool.back(12289, shared, nullptr, refused, err), "pressure backing");
+    std::vector<__half> data(c.warm_bytes() / 2);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = __float2half_rn(sinf(float(i % 431) * .025f));
+    ck(cudaMemcpy(journal.keys(0), data.data(), c.warm_bytes(), cudaMemcpyHostToDevice));
+    for (int p = 0; p <= 12288; p += 256) require(journal.prepare(p, 1, nullptr, err), "prepare pressure journal");
+    core::ConversationKv saved, after;
+    require(journal.save(saved, 12289), "save pressure journal");
+    const auto view = journal.view(1);
+    constexpr int count = 2 * 128 * 128;
+    __half* out = nullptr;
+    ck(cudaMalloc(&out, 2 * count * sizeof(__half)));
+    cudaStream_t st;
+    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    core::CapturedGraph graph;
+    require(graph.begin(st, err), "begin pressure capture");
+    for (int i = 0; i < 2; ++i)
+        read_page<128, false><<<dim3(128, 2), 16, 0, st>>>(view, i ? 62 : 0, out + i * count);
+    require(graph.end(st, err), "end pressure capture");
+    const auto read = [&] {
+        std::vector<uint16_t> result(2 * count);
+        require(graph.launch(st, err), "launch pressure graph");
+        ck(cudaStreamSynchronize(st));
+        ck(cudaMemcpy(result.data(), out, result.size() * 2, cudaMemcpyDeviceToHost));
+        return result;
+    };
+    const auto ref = read();
+    require(std::any_of(ref.begin(), ref.begin() + count, [](auto b) { return b != 0; }) &&
+            std::any_of(ref.begin() + count, ref.end(), [](auto b) { return b != 0; }), "non-empty pressure fixture");
+    const auto before = shared.pool.taken();
+    uint64_t released = 0;
+    require(journal.reclaim_if_needed(pool, shared, st, released) && journal.tiers().archived(), "host transfer failed");
+    require(shared.pool.taken() + released == before && (!core::vmm::supported() || released >= c.body_bytes() + c.tier().cache_bytes()),
+            "retired KV did not return its physical pages and quota");
+    std::printf("pressure: released=%llu bytes, quota=%llu\n", (unsigned long long) released, (unsigned long long) shared.pool.taken());
+    require(read() == ref && journal.save(after, 12289) && saved.k == after.k && saved.v == after.v,
+            "captured address, bytes or checksum changed under pressure");
+    const auto low = shared.pool.taken();
+    require(journal.reclaim_if_needed(pool, shared, st, released) && !released && pool.back(c.context, shared, st, refused, err) &&
+            shared.pool.taken() == low, "double return or involuntary refill");
+    journal.truncate(4352);
+    require(journal.prepare(4352, 1, st, err), "seal after pressure rewind");
+    ck(cudaStreamSynchronize(st));
+    require(journal.restore(saved, 12289) && read() == ref, "restore into archived tier");
+    pool.trim(0, shared);
+    journal.truncate(0); journal.parked();
+    require(!shared.pool.taken() && pool.back(12289, shared, st, refused, err) && shared.pool.taken() == before &&
+            journal.restore(saved, 12289) && read() == ref, "park must rearm physical backing and the same graph");
+    ck(cudaStreamDestroy(st)); ck(cudaFree(out));
 }
 
 void selector() {
@@ -262,7 +379,10 @@ int main() try {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || !n) return 77;
     exercise<128, false>(); exercise<256, false>(); exercise<128, true>();
+    exercise<128, false, true>(); exercise<256, false, true>();
+    recent_limits();
     selector();
+    pressure_replay();
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "hybrid_kv_parity: %s\n", e.what());

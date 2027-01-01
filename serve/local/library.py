@@ -77,7 +77,7 @@ class Library:
                     raise Problem('invalid_request', f'Invalid {field}')
                 setattr(args, field, value)
         for field, modes in (('kv', ('fp16', 'int8', 'fp8', 'nvfp4', 'rotated', 'rotated-lsa', 'fp16-lsa',
-                                     'hybrid-kvarn4', 'hybrid-kvarn4-lsa', 'hybrid-kvarn3-qjl')),
+                                     'hybrid-kvarn4', 'hybrid-kvarn4-lsa', 'hybrid-kvarn3-qjl', 'hybrid-kvarn7v6')),
                              ('atx_activations', ('fp16', 'int8')), ('dense_prefill', ('fp16', 'int8')),
                              ('dense_draft', ('auto', 'lookup', 'dflash2'))):
             if field in data:

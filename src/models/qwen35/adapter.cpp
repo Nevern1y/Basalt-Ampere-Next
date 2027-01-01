@@ -2,6 +2,7 @@
 // pack into the shared dense stack and hands out its sessions.
 #include "basalt/core/dense_weight_streamer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/phase_budget.hpp"
 #include "models/qwen35/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
@@ -108,6 +109,7 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     if (kv == "rotated") o.rotated = dense::Options::Rotated::Full;
     if (kv == "rotated-lsa") o.rotated = dense::Options::Rotated::Sparse;
     if (kv == "hybrid-kvarn4") o.rotated = dense::Options::Rotated::KVarN4;
+    if (kv == "hybrid-kvarn7v6") o.rotated = dense::Options::Rotated::KVarN7V6;
     o.kv_resident = kv_resident;
     o.arch = is_moe(gg) ? "qwen35moe" : "qwen35";
     return o;
@@ -131,9 +133,8 @@ model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const d
     const uint64_t reserve = ((uint64_t) std::max(reserve_mib, 0) << 20) + kMargin;
     model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) devices.size());
     for (size_t i = 0; i < devices.size(); ++i) {
-        size_t free_b = 0, total = 0;
         const core::OnDevice on(devices[i]);
-        basalt::core::gpu_spendable_mem_info(&free_b, &total);
+        const uint64_t free_b = core::gpu_placement_budget().spendable;
         const uint64_t keep = i == 0 ? reserve : kMargin;
         s.room.push_back(free_b > keep ? free_b - keep : 0);
     }
@@ -178,7 +179,7 @@ public:
             if (!dense::warm_prompt_split(*model_, err)) return {model::Status::Error, err};
             core::log_prompt_split("basalt qwen35", {stage_});
         }
-        const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
+        const uint64_t reserve = uint64_t(reserve_mib_) << 20;
         for (int i = 0; i < std::max(req.sessions, 1); ++i) {
             std::string err;
             // with the KV pool a slot costs nothing idle: slots past the first are made while the pool still holds one
@@ -231,6 +232,13 @@ private:
         }
         for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
         moe_ = is_moe(gg);
+        if (moe_) reserve_mib_ = std::max(req.vram_reserve_mib, 0);
+        else {
+            const auto policy = core::DenseVramReserve::current(req.vram_reserve_given, req.vram_reserve_mib);
+            if (!policy.valid()) { err = "qwen35: " + policy.error(); return false; }
+            reserve_mib_ = policy.mib;
+            basalt::log::info("basalt qwen35", "VRAM reserve: %d MiB (%s)", reserve_mib_, req.vram_reserve_given ? "given" : "default");
+        }
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                        req.diag_mtp_drafter);
         // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
@@ -255,7 +263,8 @@ private:
         streamed_names_.clear();
         host_weight_bytes_ = 0;
         streamer_.reset();
-        const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
+        const uint64_t reserve = uint64_t(reserve_mib_) << 20;
+        if (!moe_) o.vram_reserve = reserve;
         const bool mtp_opt = o.drafter == dense::Drafter::Mtp;
         const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp_opt, o.kv_format(), o.kv_resident, 0, split_at_);
         const uint64_t base_need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
@@ -303,8 +312,7 @@ private:
                 if (on_card(t.name, o, 0, g.n_layers) && !planned_names.count(t.name)) fixed_tensors += weight_bytes(t);
             int dev = 0;
             cudaGetDevice(&dev);
-            size_t free_b = 0, total_b = 0;
-            core::gpu_spendable_mem_info(&free_b, &total_b);
+            const uint64_t free_b = core::gpu_placement_budget().spendable;
             const auto te_it = tensors_.find("token_embd.weight");
             const uint64_t embd_b = te_it != tensors_.end() ? tensor_payload_bytes(te_it->second) : 0;
             const uint64_t host_cap = core::safe_dense_host_budget(dev, req.resident_budget);
@@ -460,8 +468,9 @@ private:
                 return false;
             d.present = true;
         }
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
+        size_t free_b = 0;
+        if (moe_) core::gpu_spendable_mem_info(&free_b);
+        else free_b = core::gpu_placement_budget().spendable;
         if (host_weight_bytes_ > 0) {
             basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB streamed from pinned RAM, %.2f GiB of embedding in page-locked RAM; "
                               "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) host_weight_bytes_ / 1073741824.0,
@@ -560,7 +569,7 @@ private:
         std::vector<int> devices;
         devices.reserve(c.cards.size());
         for (const model::GpuCards::Card& card : c.cards) devices.push_back(card.device);
-        return plan_pack(*gg_, *geo_, *opt_, *bd_, devices, req_->vram_reserve_mib);
+        return plan_pack(*gg_, *geo_, *opt_, *bd_, devices, reserve_mib_);
     }
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override {
         if (devices.size() < 2 || devices[1] == devices[0]) {
@@ -959,6 +968,7 @@ private:
     uint64_t dev_bytes_ = 0;
     void* embd_ = nullptr;
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
+    int reserve_mib_ = 0;
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
     uint64_t layer_bytes_ = 0;           // one layer's
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
@@ -1029,10 +1039,11 @@ public:
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        const bool rotated = !moe_ && (o.kv == "rotated" || o.kv == "rotated-lsa" || o.kv == "hybrid-kvarn4");
+        if (!moe_ && o.kv == "compressed") o.kv = "hybrid-kvarn7v6";
+        const bool rotated = !moe_ && (o.kv == "rotated" || o.kv == "rotated-lsa" || o.kv == "hybrid-kvarn4" || o.kv == "hybrid-kvarn7v6");
         if (!rotated && !o.kv.empty() && o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v5") {
             basalt::log::error("basalt qwen35", "--kv %s: fp16 (the default), int8, nvfp4 or k8v5%s", o.kv.c_str(),
-                               moe_ ? "" : ", or experimental rotated / rotated-lsa / hybrid-kvarn4");
+                               moe_ ? "" : ", or experimental rotated / rotated-lsa / hybrid-kvarn4 / hybrid-kvarn7v6");
             return 2;
         }
         if (rotated) {

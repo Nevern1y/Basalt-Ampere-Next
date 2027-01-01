@@ -9,6 +9,14 @@
 
 namespace basalt::program::serve {
 
+/// Without a saved turn, an identical text retry can reuse the live ring if
+/// the adapter confirms the rollback. Never splice an edited or extended prompt
+/// into the middle of a generated suffix: its rows used decode arithmetic.
+inline bool retry_live_turn(const std::vector<int32_t>& live, const std::vector<int32_t>& prompt, int64_t n) {
+    return n > 1 && uint64_t(n) == prompt.size() && prompt.size() <= live.size() &&
+           std::equal(prompt.begin(), prompt.end(), live.begin());
+}
+
 /// The last complete part of a stopped prompt. The session may have advanced past it, so its running state
 /// must be mounted before its tokens can become a live conversation again.
 template <class Checkpoint>

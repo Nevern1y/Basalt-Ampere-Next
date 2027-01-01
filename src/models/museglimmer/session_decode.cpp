@@ -242,10 +242,12 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 std::string Session::info_words() const {
     const auto mode = m_.flags().atx_int8 ? "int8" : "fp16";
     return std::string("swa_kv=") + kv_name(layer_kv(m_.kv_type(), true)) +
+           " vram_reserve_mib=" + std::to_string(m_.card_spare() >> 20) +
            (m_.kv_type() == KvType::Hybrid4LSA ? " attention=adaptive-lsa kv_resident=" + std::to_string(m_.flags().kv_resident) +
                 " lsa_first_full=1 host_kv_bytes=" + std::to_string(journal_.config().tier().host_bytes()) :
                 sparse_kv(m_.kv_type()) ? " attention=bounded-lsa" : " attention=full") +
-           (journal_.active() ? " kv_sink=128 kv_tail=" + std::to_string(journal_.config().tail()) + " kv_recent=fp16 kv_group=128" : "") +
+           (journal_.active() ? " kv_sink=128 kv_tail=" + std::to_string(journal_.config().tail()) +
+                (journal_.config().refined() ? " kv_recent=int8" : " kv_recent=fp16") + " kv_group=128" : "") +
            (g_.atx ? std::string(" atx_activations=") + mode : "") +
            (g_.atx_only ? std::string(" dense_prefill=") + (m_.flags().prefill_int8 ? "int8" : mode) : "") +
            (scaled_i8(m_.kv_type()) ? " kv_group=" + std::to_string(i8_group(m_.kv_type())) : "") +
@@ -259,14 +261,14 @@ std::string Session::info_words() const {
 // Dense model: no routed experts.
 bool Session::expert_map(int64_t&, std::vector<uint8_t>&, std::vector<uint32_t>&) { return false; }
 
-// SLEEP / WAKE: only the projection cache is revocable, never the host backing.
+// SLEEP / WAKE: keep the journal and all host backing, return revocable GPU copies.
 model::Result Session::set_low_memory(bool down, int64_t&) {
     tail_pos_ = -1;
     if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.streamer().sync())
         return {model::Status::Error, "museglimmer: the session stream failed"};
     if (down && m_.streamer().reclaim() != cudaSuccess)
         return {model::Status::Error, "museglimmer: cannot release projection memory"};
-    return {};
+    return down ? release_body() : model::Result{};
 }
 
 model::Result Session::copy_logits(int row, float* out) {

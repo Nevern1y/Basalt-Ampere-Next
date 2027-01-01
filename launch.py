@@ -84,9 +84,9 @@ def arguments(argv=None):
                         default=os.environ.get('BASALT_RESIDENT_BUDGET_GIB'),
                         help='cap RAM expert tier at N GiB (hottest first, native Basalt only)')
     parser.add_argument('--max-context', type=int, default=os.environ.get('BASALT_MAX_CONTEXT', '0'), help='0: size for this pack and available memory')
-    parser.add_argument('--kv', choices=('fp16', 'int8', 'fp8', 'nvfp4', 'rotated', 'rotated-lsa', 'fp16-lsa',
-                                         'hybrid-kvarn4', 'hybrid-kvarn4-lsa', 'hybrid-kvarn3-qjl'),
-                        help='Muse Glimmer KV profile; dense Qwen also accepts fp16, rotated, rotated-lsa and hybrid-kvarn4. '
+    parser.add_argument('--kv', choices=('fp16', 'compressed', 'int8', 'fp8', 'nvfp4', 'rotated', 'rotated-lsa', 'fp16-lsa',
+                                         'hybrid-kvarn4', 'hybrid-kvarn4-lsa', 'hybrid-kvarn3-qjl', 'hybrid-kvarn7v6'),
+                        help='Muse / dense Qwen: compressed selects hybrid-kvarn7v6; omit for model default. '
                              'Rotated KV and sparse attention (-lsa) are approximate.')
     parser.add_argument('--dense-draft', choices=('auto', 'lookup', 'dflash2'),
                         help='Muse: choose before loading; auto avoids new target spill, lookup uses no neural weights')
@@ -137,6 +137,8 @@ def arguments(argv=None):
             parser.error(str(exc))
     elif args.entry:
         parser.error('--entry requires --config')
+    if args.kv == 'compressed':
+        args.kv = 'hybrid-kvarn7v6'
     if args.vram_reserve_mib is not None and args.vram_reserve_mib < 0:
         parser.error('--vram-reserve-mib cannot be negative')
     if (args.repo or args.examples or args.install) and args.inspect:

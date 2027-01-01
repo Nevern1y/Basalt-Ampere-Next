@@ -7,22 +7,27 @@ using kernels::hybrid::Record;
 
 // One CTA per (page, attention layer, KV head, plane). The decoded FP16
 // journal remains read-only across the two axes and every balance iteration.
-template<int D, bool Compact>
-__global__ void seal(HybridKvConfig c, const uint8_t* warm, uint8_t* body, int first, int base = 0) {
-    using R = Record<D, Compact>;
+template<int D, bool Compact, bool Refined = false>
+__global__ void seal(HybridKvConfig c, const uint8_t* warm, uint8_t* body, int first) {
+    using R = Record<D, Compact, Refined>;
     const int page = first + blockIdx.x, h = blockIdx.y, plane = blockIdx.z;
     const int index = (h / c.heads * 2 + plane) * c.heads + h % c.heads;
     const int i = threadIdx.x;
-    uint8_t* p = body + ((int64_t) (page - base) * gridDim.y + h) * R::bytes;
+    uint8_t* p = body + (int64_t(page) * gridDim.y + h) * R::bytes;
     auto* sc = R::scales(p);
     __shared__ float row[G], col[D];
     __shared__ const __half* journal[G];
     if (i < G) {
         const int slot = c.slot((int64_t(page) + 1) * G + i);
-        journal[i] = reinterpret_cast<const __half*>(warm) + (int64_t(slot) * 2 * gridDim.y + index) * D;
+        const int64_t plane_index = int64_t(slot - (Refined ? G : 0)) * 2 * gridDim.y + index;
+        journal[i] = reinterpret_cast<const __half*>(warm + plane_index * (Refined ? kernels::kv8_key_bytes(D) : D * 2));
     }
     if (i < D) col[i] = 1.f;
     __syncthreads();
+    const auto recent = [&](int t, int d) {
+        if constexpr (Refined) return kernels::hybrid::recent_value(reinterpret_cast<const kernels::block_q8_0_kv*>(journal[t]), d);
+        else return journal[t][d];
+    };
     // Keep the 128-wide page in shared memory across all 16 reductions.
     // One extra bank per row makes either traversal consecutive in banks.
     __shared__ __align__(4) __half page16[D == G ? G * (G + 2) : 1];
@@ -30,8 +35,14 @@ __global__ void seal(HybridKvConfig c, const uint8_t* warm, uint8_t* body, int f
         const bool native = (page + 1) * G < c.native_rows();
         for (int k = i; k < G * D / 8; k += blockDim.x) {
             const int t = k / (D / 8), d = k % (D / 8) * 8;
-            uint4 data = *reinterpret_cast<const uint4*>(journal[t] + d);
-            if (native) data = kernels::hybrid::rotate_octet(data);
+            uint4 data;
+            if constexpr (Refined) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) reinterpret_cast<__half*>(&data)[j] = recent(t, d + j);
+            } else {
+                data = *reinterpret_cast<const uint4*>(journal[t] + d);
+                if (native) data = kernels::hybrid::rotate_octet(data);
+            }
 #pragma unroll
             for (int j = 0; j < 4; ++j)
                 reinterpret_cast<__half2*>(page16 + t * (D + 2) + d)[j] = reinterpret_cast<const __half2*>(&data)[j];
@@ -40,7 +51,7 @@ __global__ void seal(HybridKvConfig c, const uint8_t* warm, uint8_t* body, int f
     }
     const auto element = [&](int t, int d) {
         if constexpr (D == G) return __half2float(page16[t * (D + 2) + d]);
-        else return __half2float(journal[t][d]);
+        else return __half2float(recent(t, d));
     };
     // RMS(x/other_scale) is the absolute update. FP16 inputs and bounded
     // scales keep even the largest sum inside FP32. Zero axes are neutral.
@@ -72,7 +83,8 @@ __global__ void seal(HybridKvConfig c, const uint8_t* warm, uint8_t* body, int f
     const bool v = plane != 0;
     if (i < (v ? D : G)) sc[(v ? R::vc : R::kt) + i] = __float2half_rn(v ? col[i] : row[i]);
     __syncthreads();
-    constexpr int levels = Compact ? 7 : 15;
+    const int extra = Refined ? (v ? 2 : 3) : 0;
+    const int levels = Compact ? 7 : (16 << extra) - 1;
     const auto normalized = [&](int t, int d) {
         return element(t, d) / __half2float(sc[v ? R::vc + d : R::kt + t]);
     };
@@ -90,15 +102,21 @@ __global__ void seal(HybridKvConfig c, const uint8_t* warm, uint8_t* body, int f
     __syncthreads();
     for (int k = i; k < G * D / 8; k += blockDim.x) {
         const int t = k / (D / 8), d = k % (D / 8) * 8;
-        unsigned w = 0;
+        unsigned w = 0, low = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const float a = __half2float(sc[v ? R::vs + t : d + j]);
             const float b = __half2float(sc[v ? R::vz + t : D + d + j]);
             const int q = a > 0 ? min(levels, max(0, __float2int_rn((normalized(t, d + j) - b) / a))) : 0;
-            w |= unsigned(q) << (j * (v && Compact ? 3 : 4));
+            w |= unsigned(q >> extra) << (j * (v && Compact ? 3 : 4));
+            if constexpr (Refined) low |= unsigned(q & ((1 << extra) - 1)) << (j * extra);
         }
         const int at = R::octet(t, d);
+        if constexpr (Refined) {
+            auto* dst = R::low(p, v, at);
+            if (v) *reinterpret_cast<uint16_t*>(dst) = uint16_t(low);
+            else { dst[0] = uint8_t(low); dst[1] = uint8_t(low >> 8); dst[2] = uint8_t(low >> 16); }
+        }
         auto* dst = p + (v ? G * D / 2 + at * R::vbytes : at * 4);
         if (v && Compact) {
             dst[0] = uint8_t(w); dst[1] = uint8_t(w >> 8); dst[2] = uint8_t(w >> 16);
@@ -169,10 +187,13 @@ bool seal_hybrid(HybridKvConfig c, const uint8_t* warm, HybridKvView view, int f
             seal<G, true><<<grid, 256, 0, st>>>(c, warm, body, first);
             sketch<<<dim3(grid.x, grid.y, G), G, 0, st>>>(c, warm, body, first, view.projection);
         }
+    } else if (c.refined()) {
+        if (c.dim == G) seal<G, false, true><<<grid, 256, 0, st>>>(c, view.recent, body, first);
+        else seal<256, false, true><<<grid, 256, 0, st>>>(c, view.recent, body, first);
     } else if (c.dim == G) {
         const int local = std::clamp(view.resident - first, 0, count);
         if (local) seal<G, false><<<dim3(local, grid.y, 2), 256, 0, st>>>(c, warm, body, first);
-        if (local < count) seal<G, false><<<dim3(count - local, grid.y, 2), 256, 0, st>>>(c, warm, view.archive, first + local, view.resident);
+        if (local < count) seal<G, false><<<dim3(count - local, grid.y, 2), 256, 0, st>>>(c, warm, view.archive, first + local);
     } else seal<256, false><<<grid, 256, 0, st>>>(c, warm, body, first);
     const auto e = cudaGetLastError();
     if (e == cudaSuccess) return true;

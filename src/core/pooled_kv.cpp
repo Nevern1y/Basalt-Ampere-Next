@@ -1,6 +1,8 @@
 // src/core/pooled_kv.cpp - a session's per-position caches backed from a model's KV pool (pooled_kv.hpp).
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/phase_budget.hpp"
 
 #include <algorithm>
 
@@ -70,7 +72,7 @@ uint64_t want_bytes(uint64_t per_cell, uint64_t fixed, int64_t positions, uint64
 }  // namespace
 
 bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err,
-                    uint64_t keep_free, uint64_t* reserve_shortfall) {
+                    uint64_t keep_free, uint64_t* reserve_shortfall, bool physical_cap) {
     if (reserve_shortfall) *reserve_shortfall = 0;
     refused = false;
     if (arrays_.empty() || positions <= backed_) return true;
@@ -83,6 +85,18 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
         err = "the KV pool has no room for " + std::to_string((long long) positions) + " positions (" +
               std::to_string(shared.pool.free() >> 20) + " MiB free, " + std::to_string(grow >> 20) + " MiB needed)";
         return false;
+    }
+    // Only a physical shortfall permits reclaim. Never turn a shared quota
+    // denial into permission to evict another consumer's projections.
+    if (physical_cap && keep_free && grow && platform::gpu_memory_pages()) {
+        const auto missing = PhaseBudget{gpu_placement_budget().spendable, keep_free}.shortfall(grow);
+        if (missing) {
+            shared.pool.give(grow);
+            if (reserve_shortfall) *reserve_shortfall = missing;
+            refused = true;
+            err = "the VRAM reserve of " + std::to_string(keep_free >> 20) + " MiB leaves too little room for KV growth";
+            return false;
+        }
     }
     uint64_t got = 0, shortfall = 0;
     bool ok = true;
@@ -115,6 +129,25 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     return true;
 }
 
+bool PooledKv::retire(void* base, SharedKvPool& shared, uint64_t& released) {
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        auto& a = *arrays_[i];
+        if (a.data() != base) continue;
+        if (!backed_ || (!cell_[i] && !fixed_[i])) return a.usable();
+        const auto before = a.backed();
+        a.trim(0);
+        if (!a.usable()) return false;
+        if (a.backed()) return true;  // plain cudaMalloc, not revocable
+        shared.pool.give(before);
+        released += before;
+        retired_.push_back({i, cell_[i], fixed_[i]});
+        cell_[i] = fixed_[i] = 0;
+        return true;
+    }
+    return false;
+}
+
 void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     if (arrays_.empty() || positions >= backed_) return;
     if (positions < 0) positions = 0;
@@ -126,6 +159,13 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
         freed += before - arrays_[i]->backed();
     }
     shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
+    if (!positions) {
+        for (const auto& r : retired_) {
+            cell_[r.index] = r.cell;
+            fixed_[r.index] = r.fixed;
+        }
+        retired_.clear();
+    }
     backed_ = positions;
 }
 

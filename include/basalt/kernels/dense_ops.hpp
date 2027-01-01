@@ -183,6 +183,7 @@ struct KvCompactPlan {
     uint32_t bytes[kMaxPlanes];
     int n_planes;
     int journal_tile = 0;
+    bool recent = false;  // plan pointers start at the first cell following the FP16 sink
 };
 void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream);
 

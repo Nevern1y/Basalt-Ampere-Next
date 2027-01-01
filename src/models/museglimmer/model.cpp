@@ -38,10 +38,9 @@ constexpr int kTypeBF16 = 30;
 constexpr int kTypeQ2_0 = 42;
 constexpr int kTypeNvfp4Planes = 45;
 
-constexpr uint64_t kDefaultReserveMiB = 640;
-
 KvType kv_type_of(const std::string& kv) {
     if (kv == "hybrid-kvarn4") return KvType::Hybrid4;
+    if (kv == "hybrid-kvarn7v6") return KvType::Hybrid7V6;
     if (kv == "hybrid-kvarn4-lsa") return KvType::Hybrid4LSA;
     if (kv == "hybrid-kvarn3-qjl") return KvType::Hybrid3Qjl;
     if (kv == "rotated") return KvType::Rotated;
@@ -158,6 +157,9 @@ MuseGlimmerModel::MuseGlimmerModel() = default;
 
 MuseGlimmerModel::~MuseGlimmerModel() {
     const auto& dma = streamer_.stats();
+    if (!cut_.split())
+        basalt::log::info("basalt dense", "target: h2d_weight_mib=%.6f (streamed projections including refills)",
+                          double(dma.bytes_transferred) / 1048576.);
     if (dma.passes)
         basalt::log::info("basalt museglimmer", "DMA: %llu passes, %llu MiB copied, %llu on demand of %llu acquisitions, "
                           "%llu MiB served from cache, peak %llu MiB (%llu MiB borrowed, %llu returns, %llu under pressure)",
@@ -520,6 +522,9 @@ uint64_t shared_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
+    const auto reserve = core::DenseVramReserve::current(req.vram_reserve_given, req.vram_reserve_mib);
+    if (!reserve.valid()) return {model::Status::Refused, "museglimmer: " + reserve.error()};
+    card_spare_ = reserve.bytes();
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "museglimmer: " + err};
@@ -594,11 +599,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const bool draft = req.draft && g.draft.layers > 0;
     if (draft && pack_.file.find("dflash") && !pack_.file.verify_section("dflash", err))
         return fail(err);
-    const uint64_t reserve_mib = req.vram_reserve_given ? std::max(req.vram_reserve_mib, 0) : kDefaultReserveMiB;
-    const uint64_t asked = reserve_mib * kMiB;
+    const uint64_t asked = card_spare_;
+    basalt::log::info("basalt museglimmer", "VRAM reserve: %d MiB (%s)", reserve.mib, req.vram_reserve_given ? "given" : "default");
     const int64_t stage_cells = cut_.split() ? 0 : prompt_stage_cells(g, kv_, want);
     vision::Geometry vg;
-    uint64_t vision_extra = 0, vision_modules = 0, vision_host = 0;
+    uint64_t vision_extra = 0, vision_host = 0;
     if (req.vision) {
         const core::Json* kv = pack_.file.meta().get("gguf_kv");
         if (!kv || !vision::read_geometry(*kv, g.n_embd, g.rms_eps, vg, err)) return fail("--vision: the pack has no image encoder: " + err);
@@ -746,7 +751,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         const auto protect = [&](Placement& p) -> uint64_t {
             if (!gran || !p.weights.fits || p.weights.ring_slots < ob.min_ring_slots || !platform::gpu_memory_pages()) return 0;
             const auto archive = p.resident ? journal_config(g, kv_, want, p.resident).tier().host_bytes() : 0;
-            return p.weights.make_revocable(descs, ob.host_budget - archive, asked);
+            // A smaller free-space target must not cap the insurance against the
+            // observed CUDA/local-budget gap. Copies remain usable until reclaimed.
+            const uint64_t protection = std::max<uint64_t>(asked, gpu.cuda_free - gpu.spendable);
+            return p.weights.make_revocable(descs, ob.host_budget - archive, protection);
         };
         uint64_t revocable = protect(placement);
         if (placement.weights.fits && pack_fixed) {
@@ -776,8 +784,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             }
         }
         if (revocable)
-            basalt::log::info("basalt museglimmer", "elastic placement: %llu MiB less permanent VRAM after DMA staging (target %llu MiB)",
-                              (unsigned long long) (revocable >> 20), (unsigned long long) (asked >> 20));
+            basalt::log::info("basalt museglimmer", "elastic placement: %llu MiB less permanent VRAM after DMA staging (reserve %d MiB)",
+                              (unsigned long long) (revocable >> 20), reserve.mib);
         flags_.sessions = placement.slots;
         flags_.kv_resident = placement.resident;
         desc_.sealed_resident = placement.resident;
@@ -786,14 +794,25 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             const auto tier = cfg.tier();
             desc_.native_kv_rows = cfg.native_rows();
             desc_.host_kv_bytes = tier.host_bytes();
-            basalt::log::info("basalt museglimmer", "hybrid KV: sink=128 fp16 tail=%d fp16 group=128, device=%llu MiB pinned=%llu MiB, %d/%d body pages resident",
-                              cfg.tail(), (unsigned long long) ((cfg.warm_bytes() + cfg.body_bytes() + tier.workspace() + cfg.projection_bytes()) >> 20),
+            basalt::log::info("basalt museglimmer", "hybrid KV: sink=128 fp16 tail=%d %s group=128, device=%llu MiB pinned=%llu MiB, %d/%d body pages resident",
+                              cfg.tail(), cfg.refined() ? "int8" : "fp16",
+                              (unsigned long long) ((cfg.warm_bytes() + cfg.body_bytes() + tier.workspace() + tier.cache_bytes() + cfg.projection_bytes()) >> 20),
                               (unsigned long long) (tier.host_bytes() >> 20), tier.resident, tier.pages);
         }
         verify_rows_ = placement.rows;
         scratch = placement.scratch;
         pool_floor_ = placement.pool;
         const auto& offload = placement.weights;
+        if (core::diagnostics().profile)
+            basalt::log::info("basalt profile", "placement_B cuda_free=%llu wddm_local=%llu physical_free=%llu spendable=%llu "
+                              "measured=%llu asked=%llu card_slack=%llu pool_floor=%llu scratch=%llu fixed=%llu "
+                              "ring_vram_bytes=%llu vram_weights_bytes=%llu stage_cells=%lld",
+                              (unsigned long long) gpu.cuda_free, (unsigned long long) gpu.wddm_local,
+                              (unsigned long long) gpu.physical_free, (unsigned long long) gpu.spendable,
+                              (unsigned long long) ob.vram_free, (unsigned long long) asked, (unsigned long long) kCardSlack,
+                              (unsigned long long) pool_floor_, (unsigned long long) scratch, (unsigned long long) fixed_tensors,
+                              (unsigned long long) offload.ring_vram_bytes, (unsigned long long) offload.vram_weights_bytes,
+                              (long long) stage_cells);
         basalt::log::info("basalt museglimmer", "placement: %s %d/%d slots, CUDA %llu MiB, initial %llu MiB, spendable %llu MiB, "
                           "scratch %llu MiB, KV floor %llu MiB, pinned weight budget %llu MiB",
                           req.auto_sessions ? "auto" : "requested", placement.slots, req.sessions,
@@ -953,9 +972,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         const int vfd = vp ? fd_of(*vp) : fd_;
         if (!vis_.stage(vg, vfd, find, err)) return fail("vision: " + err);
         basalt::core::gpu_spendable_mem_info(&after, &total);
-        vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
-        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
-                          "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
+        const uint64_t vision_modules = before > after ? before - after : 0;
+        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (%.0f MiB device delta), "
+                          "a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
                           "the prompt path's buffers",
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
                           (double) vis_.region_bytes() / (double) kGiB,
@@ -964,13 +983,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 
     pools_.clear();
     for (int c = 0; c < cut_.cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
-    if (cut_.split()) return split_fit(want, vision_extra, vision_modules);
+    if (cut_.split()) return split_fit(want, vision_extra);
     const uint64_t free_b = core::gpu_placement_budget().spendable;
-    basalt::log::info("basalt museglimmer", "VRAM reserve: %llu MiB (%s)", (unsigned long long) reserve_mib,
-                      req.vram_reserve_given ? "given" : "default");
-    const uint64_t spare = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
-    card_spare_ = spare;
-    pool_spares_ = {spare + vision_extra};
+    pool_spares_ = {asked + vision_extra};
     // Module costs already charged during placement may have materialised. Check the remaining allocations,
     // then check the actual KV budget again after the forward buffers and cuBLAS handle are live.
     const uint64_t need = scratch + pool_spares_.front() + pool_floor_;
@@ -982,7 +997,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     // them. Don't charge every active slot for a graph we will never capture.
     if (streamer_.active() && g.atx_only) {
         const uint64_t prompt = PromptPath::bytes(g, draft, pack_.has_stq, stage_cells, pack_.mx8);
-        streamed_graphs_ = !streamer_.profiling() && streamer_.host_bytes() <= free_b - spare - scratch + prompt;
+        streamed_graphs_ = !streamer_.profiling() && streamer_.host_bytes() <= free_b - asked - scratch + prompt;
         if (!streamed_graphs_) pool_floor_ -= kSessionGraphs;
     }
     ctx_ = want;

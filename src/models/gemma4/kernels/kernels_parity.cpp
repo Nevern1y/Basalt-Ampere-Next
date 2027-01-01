@@ -1050,6 +1050,15 @@ int main() {
     prompt_case("prompt attention, full layer (32x512, 4 kv), 200 rows", {32, 4, 512, 64, 0, true}, 900, 200, KvType::F16, rng);
     prompt_case("prompt attention, window layer (32x256, 16 kv, window 64), 150 rows", {32, 16, 256, 128, 64, false}, 333, 150,
                 KvType::F16, rng);
+    // Doubling the feed-forward width must leave space for both full-chunk
+    // activation planes in a routed layer, not just one dense tile.
+    Geometry routed;
+    routed.n_layers = 1; routed.swa = {true}; routed.hd_swa = 256;
+    routed.n_head = 4; routed.n_kv_swa = 1; routed.n_embd = 1024;
+    routed.n_expert = 8; routed.n_used = 2; routed.n_ff_exp = 512;
+    const auto cost = [&](int f) { return PromptPath::bytes(routed, f, false, 4096, KvType::F16, false); };
+    const auto delta = cost(4096) - cost(2048);
+    expect(delta >= 2ull * kChunk * 2048 * sizeof(float), "Gemma MoE retains full MLP chunk", double(delta));
     mlp_tiles(false);
     mlp_tiles(true);
     glue_checks(rng);

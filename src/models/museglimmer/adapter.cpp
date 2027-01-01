@@ -122,8 +122,9 @@ public:
     int planned_spec(const program::CommonOptions& o) const override { return o.spec >= 2 ? o.spec : 0; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (o.kv.empty()) o.kv = "fp16";
+        if (o.kv == "compressed") o.kv = "hybrid-kvarn7v6";
         const bool tiered = o.kv == "hybrid-kvarn4-lsa";
-        const bool hybrid = o.kv == "hybrid-kvarn4" || o.kv == "hybrid-kvarn3-qjl" || tiered;
+        const bool hybrid = o.kv == "hybrid-kvarn4" || o.kv == "hybrid-kvarn7v6" || o.kv == "hybrid-kvarn3-qjl" || tiered;
         if (hybrid) o.single_gpu_pack = true;
         if ((tiered && o.max_running > 1) || (o.kv_resident && (!tiered || o.kv_resident < 4096 || o.kv_resident % 128 ||
                 o.kv_resident > (o.max_context ? o.max_context : kDefaultContext)))) {
@@ -134,7 +135,7 @@ public:
         if (hybrid || o.kv == "rotated" || o.kv == "rotated-lsa" || o.kv == "fp16-lsa") {
             o.lossy.push_back({"--kv=" + o.kv, "experimental " + o.kv + " attention; logits and tokens may change"});
         } else if (o.kv != "fp16" && o.kv != "fp8" && o.kv != "int8" && o.kv != "nvfp4") {
-            basalt::log::error("basalt museglimmer", "--kv %s: fp16 (default), fp8, int8, nvfp4, rotated, rotated-lsa, fp16-lsa, hybrid-kvarn4, hybrid-kvarn4-lsa or hybrid-kvarn3-qjl", o.kv.c_str());
+            basalt::log::error("basalt museglimmer", "--kv %s: fp16 (default), fp8, int8, nvfp4, rotated, rotated-lsa, fp16-lsa, hybrid-kvarn4, hybrid-kvarn7v6, hybrid-kvarn4-lsa or hybrid-kvarn3-qjl", o.kv.c_str());
             return 2;
         }
         if (!o.dense_prefill.empty() && o.atx_activations == "int8") {

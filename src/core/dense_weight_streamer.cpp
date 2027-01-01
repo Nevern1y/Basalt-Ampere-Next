@@ -927,7 +927,8 @@ cudaError_t DenseWeightStreamer::borrow(uint64_t budget, uint64_t reserve, uint6
         loan_payload_ += loans_.back().payload;
         stats_.peak_loan = std::max(stats_.peak_loan, loan_charge_);
     }
-    return cudaSuccess;
+    // Charged bytes are not a guarantee of the WDDM working-set delta.
+    return reclaim_if_needed(budget, reserve);
 }
 
 cudaError_t DenseWeightStreamer::trim(uint64_t budget) {

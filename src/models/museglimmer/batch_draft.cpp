@@ -41,7 +41,9 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         ds.tree_ready = false;
         ds.proposal.invalidate();
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
-        const int width = (int) std::min<int64_t>({tree ? kTreeNodes : B, x.max_window(), m_.context() - pos[i]});
+        int width = (int) std::min<int64_t>({tree ? kTreeNodes : B, x.max_window(), m_.context() - pos[i]});
+        if (tree && x.journal_.active()) width = x.journal_.config().tree_width(pos[i], width);
+        if (width < 2) continue;
         if (model::Result b = x.kv_back(pos[i] + std::max(width, B)); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
             return b;

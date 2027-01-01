@@ -2,6 +2,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/build_archs.hpp"
+#include "basalt/core/phase_budget.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/program/options.hpp"
@@ -87,7 +88,7 @@ struct Policy {
 };
 constexpr Policy policies[] = {
     {"qwen4exp", "fp16 int8 q4_0 nvfp4 k8v4 k8v5", "F16 BF16 F32 Q8_0 Q5_K Q6_K I8_F32", true, true},
-    {"qwen35", "fp16 int8 nvfp4 k8v5 rotated rotated-lsa hybrid-kvarn4", "Q8_0 NVFP4_PLANES F8_E4M3", true, false},
+    {"qwen35", "fp16 int8 nvfp4 k8v5 rotated rotated-lsa hybrid-kvarn4 hybrid-kvarn7v6", "Q8_0 NVFP4_PLANES F8_E4M3", true, false},
     {"qwen35moe", "fp16 int8 nvfp4 k8v5", "Q8_0 NVFP4_PLANES F8_E4M3", true, false},
     {"deepseek41", "fp8 fp16", "Q5_K Q6_K Q8_0 BF16 F32", true, true},
     {"hy4flash", "fp16 fp8 f32", "BF16 Q8_0 F32 Q4_K Q5_K Q6_K", true, true},
@@ -95,7 +96,7 @@ constexpr Policy policies[] = {
     {"ernie55", "fp8 fp16", "Q8_0 BF16 F32", false, false},
     {"gemma4", "fp16 fp8", "F8_E4M3 NVFP4_PLANES", true, false},
     {"glm5next", "", "F32", false, true},
-    {"museglimmer", "fp16 fp8 int8 nvfp4 rotated rotated-lsa fp16-lsa hybrid-kvarn4 hybrid-kvarn4-lsa hybrid-kvarn3-qjl", "NVFP4_PLANES F8_E4M3 MXFP8 BF16 F32 STQ_PAIR1 Q8_0", true, false},
+    {"museglimmer", "fp16 fp8 int8 nvfp4 rotated rotated-lsa fp16-lsa hybrid-kvarn4 hybrid-kvarn4-lsa hybrid-kvarn3-qjl hybrid-kvarn7v6", "NVFP4_PLANES F8_E4M3 MXFP8 BF16 F32 STQ_PAIR1 Q8_0", true, false},
 };
 
 const Policy* policy(std::string_view id) {
@@ -736,6 +737,12 @@ PackCheck check_pack(const std::string& path) {
 }
 
 std::string check_pack_flags(const PackCheck& pack, program::CommonOptions& options) {
+    if (!pack.experts && (pack.arch == "museglimmer" || pack.arch == "qwen35" || pack.arch == "gemma4")) {
+        const auto reserve = core::DenseVramReserve::current(options.vram_reserve_given, options.vram_reserve_mib);
+        if (!reserve.valid()) return reserve.error();
+        options.vram_reserve_mib = reserve.mib;
+        options.dense_vram_min_mib = reserve.minimum;
+    }
     if (options.vision && !policy(pack.arch)->vision) return "this adapter has no vision path";
     if (options.vision && !pack.vision) return "this pack has no vision projector";
     if (!options.dense_prefill.empty() && !pack.idle_stage_cells) return "--dense-prefill requires an all-ATX dense target";

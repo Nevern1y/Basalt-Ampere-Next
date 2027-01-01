@@ -58,12 +58,15 @@ int main(int argc, char** argv) {
         check(!a->finish_flags(o).has_value() && o.spec == 0 && o.kv == "fp16",
               "--spec 16 without a drafter turns off and empty --kv defaults to fp16");
         for (const char* fmt : {"fp16", "fp8", "int8", "nvfp4", "rotated", "rotated-lsa", "fp16-lsa", "hybrid-kvarn4",
-                                "hybrid-kvarn4-lsa", "hybrid-kvarn3-qjl"}) {
+                                "hybrid-kvarn4-lsa", "hybrid-kvarn3-qjl", "hybrid-kvarn7v6"}) {
             o.kv = fmt;
             check(!a->finish_flags(o).has_value() && o.kv == fmt, "accepted --kv format");
             if (o.kv == "rotated" || o.kv.ends_with("-lsa") || o.kv.starts_with("hybrid-"))
                 check(!o.lossy.empty() && o.lossy.back().flag == "--kv=" + o.kv, "identify approximate attention on the wire");
         }
+        o.kv = "compressed";
+        check(!a->finish_flags(o) && o.kv == "hybrid-kvarn7v6" && !o.lossy.empty() &&
+              o.lossy.back().flag == "--kv=hybrid-kvarn7v6", "default compression reports actual precision, never K4");
         o.kv = "hybrid-kvarn4-lsa"; o.kv_resident = 4097;
         check(a->finish_flags(o).has_value(), "reject a partial group quota");
         o.kv_resident = 4096;
@@ -163,10 +166,14 @@ int main(int argc, char** argv) {
         constexpr int context = 262144;
         const auto journal = mg::journal_config(g, mg::KvType::Hybrid4LSA, context, 4096);
         const auto rounded = [](uint64_t n) { return (n + page - 1) / page * page; };
+        const auto refined = mg::pool_bytes(g, mg::KvType::Hybrid7V6, context, false, mg::kRows, page, 0, g.n_layers);
+        check(refined == 5 * page + rounded(cap * 1024) + rounded(128 * 1024) + rounded(4608 * 544) +
+                         rounded(2013ull * 2 * 28160), "charge the INT8 ring, FP16 sink and all refinement bits independently");
         const auto quota = mg::pool_bytes(g, mg::KvType::Hybrid4LSA, context, false, mg::kRows, page, 0, g.n_layers, 4096);
         check(journal.tier().host_bytes() > 0 && journal.body_bytes() == 32 * 2 * 17920 &&
               quota == 5 * page + rounded(cap * 1024) + rounded(journal.warm_bytes()) + rounded(journal.body_bytes()) +
-                       rounded(journal.tier().workspace()), "host journal is not charged as local pages beside the staging workspace");
+                       rounded(journal.tier().workspace()) + rounded(journal.tier().cache_bytes()),
+              "host journal is not charged as local pages beside the staging workspace");
     }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";

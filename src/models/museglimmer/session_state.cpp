@@ -3,6 +3,7 @@
 #include "models/museglimmer/session_internal.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/phase_budget.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -187,20 +188,27 @@ model::Result Session::kv_back(int64_t positions) {
     auto* trace = core::window_trace::active;
     const auto t = trace ? core::window_trace::Clock::now() : core::window_trace::Clock::time_point{};
     auto& sm = m_.streamer();
-    const uint64_t reserve = !m_.cut().split() && (sm.active() || g_.atx_only) ? m_.card_spare() : 0;
-    for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
+    for (int c = 0; c < m_.cut().cards(); ++c) {
         const core::OnDevice on(m_.device_of(c));
         auto& pool = pooled_[(size_t) c];
-        const uint64_t growth = reserve || sm.loan_bytes() ? pool.growth(positions) : 0;
-        const uint64_t budget = growth && sm.loan_bytes() ? m_.projection_room(growth) : 0;
+        const uint64_t reserve = c == 0 ? m_.card_spare() : 0;
         const auto measure = [reserve] { return core::PhaseBudget{core::gpu_placement_budget().spendable, reserve}; };
         uint64_t late = 0;
         for (;;) {
-            if (growth) {
+            const uint64_t growth = pool.growth(positions);
+            const bool tier = journal_.tiers().host() && !journal_.tiers().archived() && pool.backed();
+            // A competing WDDM allocation can arrive in the middle of an already
+            // backed prompt, or between two decode windows in the same granule.
+            if (growth || (reserve && platform::gpu_memory_pages() && (tier || sm.loan_bytes()))) {
+                const uint64_t budget = sm.loan_bytes() ? m_.projection_room(growth) : 0;
                 uint64_t missing = 0;
-                const auto rc = platform::gpu_memory_pages() || late ? sm.reclaim_for_growth(budget, growth, measure, missing, late)
-                                                                     : sm.reclaim_if_needed(budget, 0);
+                const auto rc = sm.reclaim_for_growth(budget, growth, measure, missing, late);
                 if (rc != cudaSuccess) return {model::Status::Error, "museglimmer: cannot return projection memory to KV"};
+                if (tier && (missing || late)) {
+                    if (auto r = release_body(); !r.ok()) return r;
+                    late = 0;
+                    continue;  // remeasure physical room and the smaller growth, not a predicted refund
+                }
                 if (missing)
                     return {model::Status::Refused, "museglimmer: insufficient VRAM for KV growth (" +
                             std::to_string(1 + ((missing - 1) >> 20)) + " MiB short beside the " +
@@ -208,9 +216,8 @@ model::Result Session::kv_back(int64_t positions) {
             }
             bool refused = false;
             std::string err;
-            if (pool.back(positions, m_.kv_pool(c), m_.clear_stream(c), refused, err, reserve, &late)) break;
-            // Only a clean reserve refusal can be resolved by returning more projections.
-            if (!late || !sm.loan_bytes())
+            if (pool.back(positions, m_.kv_pool(c), m_.clear_stream(c), refused, err, reserve, &late, true)) break;
+            if (!late || (!sm.loan_bytes() && !tier))
                 return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
         }
     }
@@ -218,9 +225,25 @@ model::Result Session::kv_back(int64_t positions) {
     return {};
 }
 
-void Session::report_lsa() const {
+model::Result Session::release_body() {
+    uint64_t released = 0;
+    if (!journal_.reclaim_if_needed(pooled_.front(), m_.kv_pool(), stream_, released))
+        return {model::Status::Error, "museglimmer: cannot safely move sealed KV to the host archive"};
+    if (released) basalt::log::info("basalt dense", "KV reclaim: released_B=%llu; sealed pages in pinned RAM",
+                                     (unsigned long long) released);
+    return {};
+}
+
+void Session::report_lsa() {
     core::LsaCounters counts{};
-    if (journal_.tiers().host() && pooled_[0].backed() && journal_.tiers().stats(counts) && counts.probes)
+    if (!journal_.tiers().host() || !pooled_[0].backed()) return;
+    if (!journal_.tiers().stats(counts)) {
+        kv_metrics_valid_ = false;
+        basalt::log::warn("basalt dense", "cannot read KV transfer counters");
+        return;
+    }
+    kv_fills_ += counts.transfers;
+    if (counts.probes)
         basalt::log::info("basalt dense", "LSA: %llu/%llu page visits; %llu queries, %llu entropy and %llu mass fallbacks; %llu cache hits, %llu fills, %llu mapped, %llu stride reuses",
                           counts.selected, counts.considered, counts.probes, counts.diffuse, counts.expanded,
                           counts.hits, counts.transfers, counts.mapped, counts.reused);
@@ -228,6 +251,15 @@ void Session::report_lsa() const {
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {
+    // A single-slot request releases its predecessor's room before prefill.
+    // Sample cumulative totals here, not in the timed decode or graph capture.
+    if (core::diagnostics().profile && pooled_.size() == 1 && pooled_[0].backed()) {
+        core::LsaCounters stats{};
+        if (!journal_.tiers().host() || journal_.tiers().stats(stats)) {
+            basalt::log::info("basalt profile", "dense_totals replays=%llu probes=%llu entropy=%llu mass=%llu",
+                              (unsigned long long) replays_, stats.probes, stats.diffuse, stats.expanded);
+        } else basalt::log::warn("basalt profile", "cannot read dense totals");
+    }
     if (journal_.active() && positions < pooled_[0].backed()) journal_.truncate(positions);
     if (positions <= tail_pos_) tail_pos_ = -1;
     if (positions <= 0) {
@@ -243,6 +275,7 @@ void Session::kv_trim(int64_t positions) {
         const core::OnDevice on(m_.device_of(c));
         pooled_[(size_t) c].trim(positions, m_.kv_pool(c));
     }
+    if (positions <= 0) journal_.parked();
 }
 
 std::string Session::kv_pool_line() const {

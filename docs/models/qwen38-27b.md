@@ -48,6 +48,10 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   `--kv hybrid-kvarn4` uses a [rotated journal](museglimmer.md#memory) with full attention, 128 FP16 sink
   positions and at least 4,096 recent positions in FP16. Each sealed 128-position K/V record takes 35,072 bytes
   per head, including scales. Same restrictions; the GDN state is not quantized.
+  `--kv compressed` requests `--kv hybrid-kvarn7v6` explicitly; omitting `--kv` still selects FP16.
+  K7/V6 keeps the 128-position FP16 sink but stores recent rows in rotated INT8 with
+  an FP16 scale per 32 channels. Older pages use 7-bit keys and 6-bit values (55,552 bytes per head per
+  128 positions). These are experimental full-attention formats. Neither changes the precision of GDN or MTP.
 - **K/V streaming:** `--kv-resident N` (default 0, off) keeps each attention layer's first N positions on the card and the
   rest in page-locked RAM, so a context or slots whose cache does not fit the card still starts. Attention reads every
   position for every token, so each decoded token reads all positions past N over the bus: decode slows with every position

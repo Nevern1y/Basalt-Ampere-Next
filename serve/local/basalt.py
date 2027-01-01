@@ -237,7 +237,8 @@ def _cold_profile(state, facts):
 def _check_precision(args, pack, adapter):
     # Reject options the selected backend cannot implement before probing any hardware.
     muse = pack['arch'] == 'museglimmer'
-    qwen = pack['arch'] == 'qwen35' and not pack.get('experts') and args.kv in ('fp16', 'rotated', 'rotated-lsa', 'hybrid-kvarn4')
+    qwen = (pack['arch'] == 'qwen35' and not pack.get('experts') and
+            args.kv in ('fp16', 'rotated', 'rotated-lsa', 'hybrid-kvarn4', 'hybrid-kvarn7v6'))
     if args.kv is not None and (not (muse or qwen) or args.kv not in adapter['kv']):
         raise Problem('unsupported_feature', '--kv requires a native Muse Glimmer or dense Qwen adapter supporting this profile')
     prefill = getattr(args, 'dense_prefill', None)
@@ -313,6 +314,8 @@ def _plan(path, args):
     if (result['slots'] != (args.max_running or 1) or answer.get('vision', result['vision']) != result['vision']
             or (answer.get('kv') or 'adapter') != result['kv']):
         raise Problem('unsupported_feature', 'Native adapter changed the slot, vision or KV settings')
+    if 'min_vram_reserve_mib' in first and answer.get('vram_reserve_mib') != cards[0]['reserve_mib']:
+        raise Problem('unsupported_feature', 'Native adapter did not preserve the planned VRAM reserve')
     if answer.get('dense_prefill') != result.get('dense_prefill'):
         raise Problem('unsupported_feature', 'Native adapter did not confirm the planned --dense-prefill mode')
     if answer.get('atx_activations') != result.get('atx_activations'):

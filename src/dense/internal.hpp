@@ -36,8 +36,8 @@ constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
-inline core::HybridKvConfig journal_config(const Geometry& g, int layers, int64_t context) {
-    return {g.head_dim, g.n_kv, layers, kChunk, 4, context};
+inline core::HybridKvConfig journal_config(const Geometry& g, int layers, int64_t context, int format) {
+    return {g.head_dim, g.n_kv, layers, kChunk, format == 6 ? 7 : 4, context};
 }
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs

@@ -54,13 +54,15 @@ inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((posi
 /// E4M3), no tensor scale; used by the global layers only (layer_kv), the window layers' rings stay fp16.
 /// I8G32 uses the remaining scale padding in the two-head ATX cache, without changing the cell size.
 /// Rotated: normalized head-wise Hadamard, rotated::Block, one byte per channel including metadata.
-/// Hybrid: a bounded FP16 journal, rotated starting at the first seal, and independent packed K/V pages.
+/// Hybrid: FP16 sink, bounded FP16 or rotated Q8 journal, and independent packed K/V pages.
 enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, I8G32 = 4, Rotated = 5, RotatedLSA = 6, F16LSA = 7,
-                          Hybrid4 = 8, Hybrid4LSA = 9, Hybrid3Qjl = 10 };
+                          Hybrid4 = 8, Hybrid4LSA = 9, Hybrid3Qjl = 10, Hybrid7V6 = 11 };
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
-constexpr bool hybrid_kv(KvType t) { return t == KvType::Hybrid4 || t == KvType::Hybrid4LSA || t == KvType::Hybrid3Qjl; }
+constexpr bool hybrid_kv(KvType t) {
+    return t == KvType::Hybrid4 || t == KvType::Hybrid4LSA || t == KvType::Hybrid3Qjl || t == KvType::Hybrid7V6;
+}
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
@@ -80,6 +82,7 @@ constexpr int i8_group(KvType t) { return t == KvType::I8G32 ? 32 : 64; }
 /// --kv's word for the format.
 constexpr const char* kv_name(KvType t) {
     if (t == KvType::Hybrid4) return "hybrid-kvarn4";
+    if (t == KvType::Hybrid7V6) return "hybrid-kvarn7v6";
     if (t == KvType::Hybrid4LSA) return "hybrid-kvarn4-lsa";
     if (t == KvType::Hybrid3Qjl) return "hybrid-kvarn3-qjl";
     if (t == KvType::F16LSA) return "fp16-lsa";

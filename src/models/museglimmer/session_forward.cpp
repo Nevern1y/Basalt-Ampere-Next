@@ -60,6 +60,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     auto it = graphs_.find(key);
     if (it != graphs_.end()) {
         if (!it->second.launch(stream_, err) || !check(err)) return false;
+        ++replays_;
         if (streamed) m_.streamer().record_cached_pass();
         return true;
     }
@@ -73,6 +74,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     body(rows, head, keys, logits_, tree);
     if (!gr.end(stream_, err)) return false;
     if (!gr.launch(stream_, err)) return false;
+    ++captures_;
     graphs_.emplace(key, std::move(gr));
     return check(err);
 }

@@ -85,8 +85,6 @@ void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = 
     req.paths = {pack};
     req.max_context = kContext;
     req.sessions = 1;
-    req.vram_reserve_given = true;
-    req.vram_reserve_mib = 1280;
     req.kv = kv;
     req.kv_resident = tiered ? 4096 : 0;
     req.atx_int8 = atx_int8;
@@ -97,6 +95,9 @@ void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = 
     model::ModelSession& s = *started.sessions.front();
     need(s.prepare(), "prepare");
     const auto& loaded = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
+    const auto& tier = loaded.kv_pool().pool;
+    check(loaded.card_spare() == (uint64_t(platform::gpu_memory_pages() ? 384 : 256) << 20),
+          "default Dense reserve survives placement on every KV format");
     if (loaded.streamer().active()) {
         const auto before = greedy(s, 954, 0, 1);
         const auto free = loaded.kv_pool().pool.free();
@@ -149,6 +150,11 @@ void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = 
     need(s.prefill_chunk(p), "prefill");
     const std::vector<int32_t> lead = greedy(s, prompt.back(), kPrompt - 1, 8);
     if (loaded.geo().atx_only) {
+        const auto end = kPrompt - 1 + (int64_t) lead.size();
+        check(!s.rewind_reply(end + 1) && !s.rewind_reply(end - models::museglimmer::prompt_chunk(loaded.geo()) - 1),
+              "a live retry never exposes an unread or overwritten cell");
+        check(s.rewind_reply(kPrompt - 1) && greedy(s, prompt.back(), kPrompt - 1, 8) == lead,
+              "a live retry after a wrapped ring and no host snapshot is exact");
         p.checkpoint = {};
         const int grid = models::museglimmer::prompt_chunk(loaded.geo());
         check(cuts.size() == 2 && cuts[0].first <= kPrompt / 2 && cuts[1].first < p.n_tokens &&
@@ -258,6 +264,16 @@ void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = 
     // the 13 global layers' cells parked and put back: their bytes are the format's cells, and the tokens do not change
     std::vector<core::ConversationKv> cells;
     need(s.save_cells(cells, at), "save_cells");
+    if (tiered) {
+        const auto before = tier.taken();
+        int64_t slots = 0;
+        need(s.set_low_memory(true, slots), "release sealed body while live");
+        need(s.set_low_memory(false, slots), "resume with mapped body");
+        std::vector<core::ConversationKv> recovered;
+        need(s.save_cells(recovered, at), "save host-backed cells");
+        check(recovered[0].k == cells[0].k && recovered[0].v == cells[0].v && tier.taken() <= before,
+              "pressure evacuation preserves all heads, pages and checksums");
+    }
     const std::string name = kv;
     const size_t cell = name == "nvfp4" ? 144 : name == "int8" ? 272 : name.starts_with("rotated") ? 256 : 512;
     if (hybrid) {
@@ -328,7 +344,7 @@ int main(int argc, char** argv) {
     const bool drafter = o.spec >= 2;
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
     bool selected = false;
-    for (const char* kv : {"int8", "fp16", "nvfp4", "rotated-lsa", "hybrid-kvarn4", "hybrid-kvarn4-lsa", "hybrid-kvarn3-qjl"}) {
+    for (const char* kv : {"int8", "fp16", "nvfp4", "rotated-lsa", "hybrid-kvarn4", "hybrid-kvarn4-lsa", "hybrid-kvarn3-qjl", "hybrid-kvarn7v6"}) {
         if (argc > 2 && std::string_view(argv[2]) != kv) continue;
         selected = true;
         run(pack, kv, drafter);

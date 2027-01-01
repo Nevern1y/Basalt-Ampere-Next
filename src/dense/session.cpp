@@ -193,7 +193,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     // with the KV pool every per-position cache of the session shares one range of the whole context, a position's cells
     // side by side (core::PooledKv::add_cells), backed on demand (kv_back); the caches in the order the loop below takes them
     if (m.o.hybrid()) {
-        const auto cfg = journal_config(g, m.n_attn, m.o.max_context);
+        const auto cfg = journal_config(g, m.n_attn, m.o.max_context, m.o.kv_format());
         void* mem = pooled ? nullptr : st.arena.take_bytes(cfg.warm_bytes() + cfg.body_bytes());
         if (!st.journal.open(cfg, pooled ? &st.pooled : nullptr, mem, err)) return false;
     }
@@ -420,6 +420,8 @@ public:
             if (width > room) width = (int) room;
             if (!block_draft(m_, st_, anchor, pos, width, err)) return fail(err);
             n_draft_ = std::min(width - 1, max_window() - 1);
+            if (m_.w.dflash.sel_u_scale && st_.journal.active())
+                n_draft_ = st_.journal.config().tree_width(pos, n_draft_ + 1) - 1;
             return {};
         }
         if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
@@ -582,6 +584,8 @@ public:
         for (int i = 0; i < count; ++i) {
             const int64_t room = m_.o.max_context - pos[i];
             if (room < m_.w.dflash.block) continue;   // near the context's end: this slot skips drafting
+            if (m_.w.dflash.sel_u_scale && ss[(size_t) i]->st_.journal.active() &&
+                ss[(size_t) i]->st_.journal.config().tree_width(pos[i], share + 1) < share + 1) continue;
             const int ni = std::clamp(n[i], 1, share);
             int w = ss[(size_t) i]->block_width(ni);
             if (w > room) w = (int) room;
@@ -649,6 +653,7 @@ public:
                     }
                 }
                 n = std::min(h_dtree_.n_nodes - 1, max_n);
+                if (st_.journal.config().refined()) n = std::min(n, n_draft_);
                 for (int i = 0; i < n; ++i) {
                     ids[i] = h_dtree_.tokens[i + 1];
                     conf[i] = 2.0f;
@@ -800,7 +805,10 @@ public:
                 kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, kBatch, C, HV, tp, s);
                 const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
                 kernels::KvCompactPlan plan{};
-                if (st_.journal.active()) plan.journal_tile = st_.journal.config().tile;
+                if (st_.journal.active()) {
+                    plan.journal_tile = st_.journal.config().tile;
+                    plan.recent = st_.journal.config().refined() && r.pos >= core::HybridKvConfig::sink;
+                }
                 auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
                     if (plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
                         const int idx = plan.n_planes++;
@@ -813,7 +821,12 @@ public:
                     if (m_.o.kv_quantized()) {
                         const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
                         const size_t cs = q8.cs;
-                        if (q8.turned_values()) {
+                        if (plan.recent) {
+                            const auto& cfg = st_.journal.config();
+                            const size_t bytes = kernels::kv8_key_bytes(kv_row);
+                            add_plane(q8.journal.recent, cfg.recent_row(), bytes);
+                            add_plane(q8.journal.recent + bytes, cfg.recent_row(), bytes);
+                        } else if (q8.turned_values()) {
                             const size_t kb = q_row(), vb = v_row();
                             add_plane(q8.k, cs ? cs : kb, kb);
                             add_plane(q8.v, cs ? cs : vb, vb);
@@ -1017,7 +1030,10 @@ protected:
                                           b.rec_beta + r0v, m_.n_gdn, kBatch, C, HV, tp, v.stream);
                 const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
                 kernels::KvCompactPlan plan{};
-                if (st_.journal.active()) plan.journal_tile = st_.journal.config().tile;
+                if (st_.journal.active()) {
+                    plan.journal_tile = st_.journal.config().tile;
+                    plan.recent = st_.journal.config().refined() && r.pos >= core::HybridKvConfig::sink;
+                }
                 auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
                     if (plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
                         const int idx = plan.n_planes++;
@@ -1030,7 +1046,12 @@ protected:
                     if (m_.o.kv_quantized()) {
                         const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
                         const size_t cs = q8.cs;
-                        if (q8.turned_values()) {
+                        if (plan.recent) {
+                            const auto& cfg = st_.journal.config();
+                            const size_t bytes = kernels::kv8_key_bytes(kv_row);
+                            add_plane(q8.journal.recent, cfg.recent_row(), bytes);
+                            add_plane(q8.journal.recent + bytes, cfg.recent_row(), bytes);
+                        } else if (q8.turned_values()) {
                             const size_t kb = q_row(), vb = v_row();
                             add_plane(q8.k, cs ? cs : kb, kb);
                             add_plane(q8.v, cs ? cs : vb, vb);
@@ -1311,7 +1332,7 @@ public:
         const core::OnDevice on(m_.dev);
         bool refused = false;
         // new pages are cleared on the model's clear stream (the greatest priority, nothing queued on it)
-        if (st_.pooled.back(want, m_.kv_pool, m_.clear_stream, refused, err)) return {};
+        if (st_.pooled.back(want, m_.kv_pool, m_.clear_stream, refused, err, m_.o.vram_reserve, nullptr, !g_.moe_experts)) return {};
         return {refused ? Status::Refused : Status::Error, m_.o.arch + ": " + err};
     }
     // a slot that holds nothing gives back its own buffers and its window graphs (their memory is counted in the pool's)
@@ -1504,7 +1525,8 @@ public:
     }
 
     std::string info_words() const override {
-        const std::string kv = m_.o.hybrid() ? "kv=hybrid-kvarn4 attention=full kv_group=128 kv_sink=128 kv_tail=4096 kv_recent=fp16" :
+        const std::string kv = m_.o.rotated == Options::Rotated::KVarN7V6 ? "kv=hybrid-kvarn7v6 attention=full kv_group=128 kv_sink=128 kv_tail=4096 kv_recent=int8" :
+                               m_.o.hybrid() ? "kv=hybrid-kvarn4 attention=full kv_group=128 kv_sink=128 kv_tail=4096 kv_recent=fp16" :
                                m_.o.rotated == Options::Rotated::Sparse ? "kv=rotated-lsa attention=bounded-lsa" :
                                m_.o.rotated == Options::Rotated::Full ? "kv=rotated attention=full" :
                                m_.o.kv_k8v5 ? "kv=k8v5" : m_.o.kv_fp4 ? "kv=nvfp4" : m_.o.kv_int8 ? "kv=int8" : "kv=fp16";
@@ -1512,7 +1534,8 @@ public:
         // host_weight_bytes: model weights held in host RAM, none for the dense stack (the community check refuses a row if
         // any). gpu_weight_bytes is what the load log calls "GiB on the GPU". The token embedding and the --vision dynamic encoder wait in host RAM by design and are told apart.
         const uint64_t host_vision = m_.encoder ? m_.encoder->weights_bytes() : 0;
-        return kv + " gpu_weight_bytes=" + std::to_string(m_.o.gpu_weight_bytes) +
+        return kv + (m_.o.vram_reserve ? " vram_reserve_mib=" + std::to_string(m_.o.vram_reserve >> 20) : "") +
+               " gpu_weight_bytes=" + std::to_string(m_.o.gpu_weight_bytes) +
                " host_weight_bytes=" + std::to_string(m_.o.host_weight_bytes) +
                " host_embedding_bytes=" + std::to_string(m_.o.host_embedding_bytes) +
                " host_vision_bytes=" + std::to_string(host_vision) +

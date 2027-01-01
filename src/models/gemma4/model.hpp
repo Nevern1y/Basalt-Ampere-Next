@@ -124,6 +124,8 @@ public:
     /// card).
     int window_rows() const;
     core::SharedKvPool& kv_pool() { return kv_pool_; }
+    uint64_t kv_reserve() const { return geo().moe() ? 0 : pool_spare_; }
+    uint64_t card_spare() const { return card_spare_; }
     cudaStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
     /// What a running session takes from the pool at least (set by each session made).
     void set_least(uint64_t bytes) { least_ = bytes; }
@@ -147,6 +149,7 @@ private:
     core::SharedKvPool kv_pool_;
     cudaStream_t clear_stream_ = nullptr;
     uint64_t least_ = 0, pool_spare_ = 0;
+    uint64_t spendable() const;
     uint64_t pool_room() const;   ///< the device memory the pool may take now
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;   ///< mapped [kMoePairs][n_embd]: the host's expert rows

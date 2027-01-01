@@ -86,6 +86,40 @@ class NativePlan(unittest.TestCase):
         self.assertIn('chat', protocol({'gguf_kv': {'general.architecture': 'ernie55'}}, {})[2])
         self.assertEqual(protocol({'gguf_kv': {'general.architecture': 'gemma4'}}, {})[2], ['completion'])
 
+    def test_dense_reserve_is_not_the_expert_tier_and_is_charged_once(self):
+        from launch import arguments
+        g = {'context_length': 65536, 'attention.sliding_window_pattern': [True, False],
+             'attention.sliding_window': 2048, 'attention.head_count_kv': 2, 'attention.key_length': 128,
+             'full_attention_interval': 1, 'ssm.state_size': 128, 'ssm.time_step_rank': 2,
+             'ssm.group_count': 2, 'ssm.conv_kernel': 4}
+        def price(arch, experts, default, floor, explicit=None):
+            args = arguments(['--spec', '0', '--max-context', '4096', '--vision', 'off'])
+            args.vram_reserve_mib = explicit
+            card = dict(share=1., free_mib=8000, capacity_mib=10000)
+            pack = dict(arch=arch, prefix=arch, layers=2, experts=experts)
+            defaults = dict(spec=0, kv='fp16', vram_reserve_mib=default, min_vram_reserve_mib=floor)
+            plan = budget(args, pack, dict(gguf_kv={}, geometry=g, tensors={}),
+                          {'experts': 1024 * experts, 'experts.max_layer_bytes': 512 * experts},
+                          [card], 20000, None, dict(max_slots=8, vision=False), defaults)
+            self.assertEqual(plan['phases']['devices'][0]['reserve_mib'], card['reserve_mib'])
+            return card['reserve_mib'], card['load_mib'], plan['flags']
+        for arch in ('museglimmer', 'qwen35', 'gemma4'):
+            for default, floor in ((384, 256), (256, 128)):
+                params = (arch, 0, default, floor)
+                reserve, price0, flags = price(*params)
+                self.assertEqual(reserve, default)
+                self.assertNotIn('--vram-reserve-mib', flags)
+                for n in (floor, 300, 1152):
+                    reserve, cost, flags = price(*params, n)
+                    self.assertEqual((reserve, cost - price0), (n, n - default))
+                    self.assertEqual(flags[flags.index('--vram-reserve-mib') + 1], str(n))
+                for n in (0, floor - 1):
+                    with self.assertRaisesRegex(Problem, '--vram-reserve-mib'):
+                        price(*params, n)
+        for arch in ('gemma4', 'qwen35moe'):
+            self.assertEqual(price(arch, 128, 384, 256)[0], 800)
+            self.assertEqual(price(arch, 128, 384, 256, 0)[0], 0)
+
     def test_embedded_vision_budget_without_mmproj_section(self):
         args = Namespace(spec=0, kv_resident=None, max_context=4096, max_running=1, vision='on',
                          scenario='agent', vram_reserve_mib=768, expert_profile='', gpu_mode=None, short_read=None,
@@ -190,6 +224,13 @@ class NativePlan(unittest.TestCase):
         with self.assertRaisesRegex(Problem, '--kv'):
             basalt._check_precision(arguments(['--kv', 'nvfp4']), dict(arch='museglimmer'), {'kv': ['fp16']})
 
+    def test_compression_default_does_not_change_unrequested_or_explicit_precision(self):
+        from launch import arguments
+        self.assertIsNone(arguments([]).kv)
+        self.assertEqual(arguments(['--kv', 'compressed']).kv, 'hybrid-kvarn7v6')
+        for kv in ('fp16', 'int8', 'hybrid-kvarn4', 'hybrid-kvarn4-lsa'):
+            self.assertEqual(arguments(['--kv', kv]).kv, kv)
+
     def test_muse_cache_prices_aligned_scales_and_hybrid_window(self):
         from serve.models.admission import _cache
         g = {'attention.sliding_window_pattern': [True, False], 'attention.sliding_window': 2048,
@@ -208,9 +249,19 @@ class NativePlan(unittest.TestCase):
             extra = (128 + 256 * 32) * 128 * 4 if tail == 2048 else 0
             self.assertEqual(_cache('museglimmer', g, 2, n + 1, 0, mode),
                              ((n + 1 + 2304) * 1024 + 2 * record + extra, 0))
+        for n in (127, 128, 129, 4352, 4353, 4736, 4737, 65536):
+            with self.subTest(refined=n):
+                body = max(0, ((n - 1) // 256 * 256 - 4224) // 128)
+                hot = min(n, 128) * 1024 + max(0, min(4608, n - 128)) * 544
+                self.assertEqual(_cache('museglimmer', g, 2, n, 0, 'hybrid-kvarn7v6'),
+                                 (2304 * 1024 + hot + body * 2 * 28160, 0))
+        dense = {'attention.head_count_kv': 4, 'attention.key_length': 256, 'full_attention_interval': 1,
+                 'ssm.state_size': 128, 'ssm.time_step_rank': 32, 'ssm.group_count': 4, 'ssm.conv_kernel': 4}
+        self.assertEqual(_cache('qwen35', dense, 1, 8193, 0, 'hybrid-kvarn7v6'),
+                         (128 * 4096 + 8065 * 2176 + 31 * 4 * 55552, 0))
         full, _ = _cache('museglimmer', g, 2, 65536, 0, 'hybrid-kvarn4')
         device, pinned = _cache('museglimmer', g, 2, 65536, 4096, 'hybrid-kvarn4-lsa')
-        self.assertEqual(pinned, (478 - 1 - 32) * 2 * 17920)
+        self.assertEqual(pinned, 477 * 2 * 17920)  # also backs the first 32 pages under pressure
         self.assertGreater(device + pinned, full)
 
     def test_atx_companion_is_optional_and_charged_only_when_active(self):

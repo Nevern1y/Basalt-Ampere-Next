@@ -343,7 +343,7 @@ namespace {
 // E4M3 scales (2), or K8V5's rotated Q8_0 K and Q5_1 V blocks (3)
 uint64_t cell_bytes(const Geometry& g, int kv) {
     const uint64_t hd = (uint64_t) g.head_dim;
-    if (kv == 5) return journal_config(g, 1, 0).body_row();
+    if (kv == 5 || kv == 6) return journal_config(g, 1, 0, kv).body_row();
     if (kv == 4) return (uint64_t) g.n_kv * hd * 2;  // 32 B per 32 channels, including the escapes
     if (kv == 3) return (uint64_t) g.n_kv * (kernels::kv8_key_bytes(hd) + kernels::kv8_value_bytes(hd));
     return kv == 0 ? (uint64_t) g.n_kv * hd * 2 * 2
@@ -370,8 +370,8 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
         const uint64_t C = (uint64_t) g.conv_channels();
         return 2 * ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state + C * 3) * 4;
     }
-    if (kv == 5) {
-        const auto c = journal_config(g, 1, max_context);
+    if (kv == 5 || kv == 6) {
+        const auto c = journal_config(g, 1, max_context, kv);
         return c.body_bytes() + c.warm_bytes() + 4 * 256;
     }
     return (uint64_t) resident_cells(max_context, kv_resident) * cell_bytes(g, kv) + 4 * 256;
@@ -664,12 +664,18 @@ bool Model::ensure_chunk(std::string& err) {
     // than kChunkHeadroom for the decode windows' graphs. The layer and prompt splits size their hand-offs by kChunk.
     int rows = kChunk;
     for (;;) {
-        const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
+        const auto bytes = chunk_bytes(gg, (size_t) rows);
+        const uint64_t reserve = dev == home ? o.vram_reserve : 0;
+        const bool room = !reserve || !core::PhaseBudget{core::gpu_placement_budget().spendable, reserve}.shortfall(core::cuda_malloc_bytes(bytes));
+        const bool fits = room && pre_arena.reserve(bytes);
         const bool fixed = split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
-        if (fits && (fixed || (basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
+        if (fits && (reserve ? core::gpu_placement_budget().spendable >= reserve + (fixed ? 0 : kChunkHeadroom)
+                             : fixed || (core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
         if (fixed) {
+            if (fits) pre_arena.reserve(0);
             err = o.arch + ": out of device memory for the prompt workspaces";
+            if (reserve) err += " beside the " + std::to_string(reserve >> 20) + " MiB reserve";
             return false;
         }
         pre_arena.reserve(0);
@@ -798,17 +804,21 @@ uint64_t pool_position_bytes(const Model& m) {
     return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
 }
 uint64_t pool_room(const Model& m, uint64_t reserve) {
-    size_t free_b = 0, total_b = 0;
-    core::gpu_spendable_mem_info(&free_b, &total_b);
+    size_t free_b = 0;
+    if (m.g.moe_experts) core::gpu_spendable_mem_info(&free_b);
+    else free_b = core::gpu_placement_budget().spendable;
     const uint64_t room = core::PhaseBudget{free_b, reserve}.available();
     const uint64_t pending = m.chunk_ready ? 0 : core::cuda_malloc_bytes(chunk_bytes(m.g));
-    return core::PhaseBudget{room, pending + (m.o.vision ? (3ull << 29) : (1ull << 30))}.available();
+    // Dense slots already charge kSessionGraphs via set_unmapped. The expert
+    // path retains its original shared allowance, as does the image workspace.
+    const uint64_t extra = m.o.vision ? (3ull << 29) : m.g.moe_experts ? (1ull << 30) : 0;
+    return core::PhaseBudget{room, pending + extra}.available();
 }
 }  // namespace
 
 static uint64_t full_cache(const Model& m) {
     if (!m.o.hybrid()) return pool_position_bytes(m) * (uint64_t) m.o.max_context;
-    const auto c = journal_config(m.g, m.n_attn, m.o.max_context);
+    const auto c = journal_config(m.g, m.n_attn, m.o.max_context, m.o.kv_format());
     return c.body_bytes() + c.warm_bytes() + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) * m.o.max_context : 0);
 }
 

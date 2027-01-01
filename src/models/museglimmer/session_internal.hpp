@@ -100,7 +100,7 @@ public:
         const auto& stats = stream.stats();
         const auto pos = (int64_t) hist_.size();
         const auto& cfg = journal_.config();
-        const uint64_t prefix = journal_.active() ? cfg.warm_row() * cfg.live(pos) +
+        const uint64_t prefix = journal_.active() ? cfg.live_bytes(pos) +
                                 global_stride_ * cfg.groups(pos - 1) * core::HybridKvConfig::group : global_stride_ * pos;
         return {stream.generation(), stats.passes, stats.bytes_transferred,
                 g_.atx_only && !m_.cut().split() && (!ds_ || g_.draft.atx) && (stream.active() || ds_),
@@ -211,7 +211,10 @@ private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
     model::Result prefill(const model::PrefillRequest& r, const int32_t* tail, bool& prepared);
     model::Result decode(const model::DecodeRequest& r, bool prepared);
-    void report_lsa() const;
+    model::Result release_body();
+    void report_lsa();
+    uint64_t captures_ = 0, replays_ = 0, kv_fills_ = 0;
+    bool kv_metrics_valid_ = true;
     int64_t tail_pos_ = -1;
     int tail_row_ = 0;
     int32_t tail_token_ = -1;

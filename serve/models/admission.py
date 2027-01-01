@@ -1,5 +1,6 @@
 """Admission policies for the native loaders. Model recognition and validation belong to the binary."""
 import os
+import platform
 from math import ceil
 
 from serve.engine.flags import checkpoint_base_mib
@@ -87,22 +88,26 @@ def _muse_chunk(g):
     return 256 if g.get('native_gguf') else 2048
 
 
-def _journal(g, layers, context, tile, compact, resident):
+def _journal(g, layers, context, tile, kv, resident):
     dim, heads = g['attention.key_length'], g['attention.head_count_kv']
+    compact, refined = kv == 'hybrid-kvarn3-qjl', kv == 'hybrid-kvarn7v6'
     tail = 2048 if compact else 4096
     hot = min(context, 128 + tail + 2 * tile)
     pages = max(0, ((context - 1) // tile * tile - tail - 128) // 128)
-    record = 128 * dim * (7 if compact else 8) // 8 + 6 * (128 + dim) + (256 if compact else 0)
+    bits = 7 if compact else 13 if refined else 8
+    record = 128 * dim * bits // 8 + 6 * (128 + dim) + (256 if compact else 0)
     near = min(pages, resident // 128) if resident else pages
-    gpu = layers * heads * (4 * dim * hot + record * near)
+    fp16 = min(hot, 128) if refined else hot
+    journal = 4 * dim * fp16 + 2 * (dim // 32) * 34 * (hot - fp16)
+    gpu = layers * heads * (journal + record * near)
     if compact and pages:
         gpu += 4 * dim * (dim + tile * g['attention.head_count'])
     far = pages - near
     if far:
         cache = min(far, max(1, near // 4))
-        gpu += (far + cache * layers) * heads * record + 8 * layers * heads * pages * dim
+        gpu += (pages + cache * layers) * heads * record + 8 * layers * heads * pages * dim
         gpu += 4 * (layers * (3 * pages + 2 * cache + 2 + 32 * dim) + pages * 128 + 64 * ((pages + 31) // 32)) + 256
-    return gpu, far * layers * heads * record
+    return gpu, pages * layers * heads * record if far else 0
 
 
 def _cache(arch, g, layers, context, resident, kv='fp16'):
@@ -110,8 +115,8 @@ def _cache(arch, g, layers, context, resident, kv='fp16'):
     if arch in ('qwen35', 'qwen35moe'):
         recurrent = g.get('attention.recurrent_layers', ())
         full = layers - sum(recurrent) if len(recurrent) == layers else layers // g['full_attention_interval']
-        if arch == 'qwen35' and kv == 'hybrid-kvarn4':
-            device, _ = _journal(g, full, context, 4096, False, 0)
+        if arch == 'qwen35' and kv in ('hybrid-kvarn4', 'hybrid-kvarn7v6'):
+            device, _ = _journal(g, full, context, 4096, kv, 0)
             return device + _state_bytes(g, layers - full), 0
         pair = 2 if arch == 'qwen35' and kv in ('rotated', 'rotated-lsa') else 4
         cell = full * g['attention.head_count_kv'] * g['attention.key_length'] * pair
@@ -137,7 +142,7 @@ def _cache(arch, g, layers, context, resident, kv='fp16'):
             # A window plus one full prompt chunk, aligned to both 32- and 48-row tiles.
             ring = (g['attention.sliding_window'] + _muse_chunk(g) + 95) // 96 * 96
             if kv.startswith('hybrid-kvarn'):
-                device, pinned = _journal(g, layers - local, context, _muse_chunk(g), kv == 'hybrid-kvarn3-qjl', resident)
+                device, pinned = _journal(g, layers - local, context, _muse_chunk(g), kv, resident)
                 return device + 2 * swa * ring * local, pinned
             return 2 * (swa * ring * local + cell * context * (layers - local)), 0
         if arch == 'inkling2':
@@ -167,7 +172,7 @@ def _cache(arch, g, layers, context, resident, kv='fp16'):
 
 
 def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, vision_bytes, spec, kv, adapter,
-             native_context, host_floor_mib):
+             native_context, host_floor_mib, reserve):
     dense_stack = arch in ('qwen35', 'qwen35moe')
     tiered = arch == 'museglimmer' and kv == 'hybrid-kvarn4-lsa'
     if kv.startswith('hybrid-kvarn') and len(free) != 1:
@@ -179,7 +184,7 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
         raise Problem('unsupported_feature', '--kv-resident must be 4096..context in groups of 128')
     if args.kv_resident is not None and not (dense_stack or tiered):
         raise Problem('unsupported_feature', '--kv-resident is unavailable for this adapter')
-    if arch == 'qwen35' and kv in ('rotated', 'rotated-lsa', 'hybrid-kvarn4') and (
+    if arch == 'qwen35' and kv in ('rotated', 'rotated-lsa', 'hybrid-kvarn4', 'hybrid-kvarn7v6') and (
             args.kv_resident or len(free) != 1 or g['attention.key_length'] != 256):
         raise Problem('unsupported_feature', 'Rotated KV needs one dense Qwen GPU, 256-wide heads and no --kv-resident')
     if arch == 'qwen35moe' and args.gpu_mode:
@@ -196,9 +201,6 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
     resident = args.kv_resident or 0
     if resident and args.gpu_mode == 'peer':
         raise Problem('unsupported_feature', 'Prompt staging with peer requires resident KV')
-    reserve = args.vram_reserve_mib
-    if reserve is None:
-        reserve = max(768, min(1536, min(free) // (8 if args.scenario == 'interactive' else 10)))
     flags = []
     if (dense_stack or tiered) and args.kv_resident is not None:
         flags += ['--kv-resident', str(resident)]
@@ -350,6 +352,22 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
     fractions = tuple(c['share'] for c in cards)
     if args.vram_reserve_mib is not None and not 0 <= args.vram_reserve_mib < min(c['capacity_mib'] for c in cards):
         raise Problem('unsupported_feature', 'Invalid --vram-reserve-mib for selected GPU capacity')
+    dense = not experts and arch in ('museglimmer', 'qwen35', 'gemma4')
+    reserve = args.vram_reserve_mib
+    if dense:
+        # The binary knows which driver hosts the GPU (notably WSL2). Older workers
+        # have no reserve fields in --gpu-plan: pass the resolved value to them.
+        if 'min_vram_reserve_mib' in defaults:
+            floor, default = defaults['min_vram_reserve_mib'], defaults['vram_reserve_mib']
+        else:
+            paging = os.name == 'nt' or any(s in platform.release().lower() for s in ('microsoft', 'wsl'))
+            floor, default = (256, 384) if paging else (128, 256)
+        if reserve is None:
+            reserve = default
+        if reserve < floor:
+            raise Problem('unsupported_feature', f'--vram-reserve-mib must be at least {floor} MiB')
+    elif reserve is None and arch != 'qwen4exp':
+        reserve = max(768, min(1536, min(free) // (8 if args.scenario == 'interactive' else 10)))
     profile = f'{arch}-{layers}x{experts}' if experts and arch != 'qwen35moe' else ''
     if args.expert_profile and not profile:
         raise Problem('unsupported_feature', 'This adapter does not use a ranked expert tier')
@@ -389,7 +407,7 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
             adapter = dict(adapter, idle_stage_cells=pack['idle_stage_cells'])
         def price(width):
             return _generic(args, arch, g, layers, sizes, meta['tensors'], free, fractions, available,
-                            vision_bytes, width, kv, adapter, defaults.get('max_context'), host_floor_mib)
+                            vision_bytes, width, kv, adapter, defaults.get('max_context'), host_floor_mib, reserve)
         context, reserve, costs, ram, flags = price(0 if lookup else spec)
         if draft_mode == 'auto' and not lookup:
             plain = price(0)
@@ -410,7 +428,8 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
     flags += ['--max-context', str(context)]
     if draft_mode or args.spec is not None or arch == 'qwen4exp' or (atx and pack['dflash2'] and not spec):
         flags += ['--spec', str(spec)]
-    flags += ['--vram-reserve-mib', str(reserve)]
+    if not dense or args.vram_reserve_mib is not None or 'min_vram_reserve_mib' not in defaults:
+        flags += ['--vram-reserve-mib', str(reserve)]
     if spec < 2:
         spec = 0
     if args.pool_workers is not None:

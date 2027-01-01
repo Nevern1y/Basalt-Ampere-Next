@@ -129,6 +129,7 @@ Flow Request::restore() {
     // slot 0 is the solo session: what an idle slot 0 holds is the live conversation, in place
     if (runtime_.slot0_solo() && !in_slot && !runtime_.bs.empty() && runtime_.bs[0].cached && !runtime_.bs[0].active) {
         BSlot& s0 = runtime_.bs[0];
+        runtime_.live_prompt_tokens = 0;
         cancelled_reply = reply_start(s0);
         own_partial = same_partial(s0);
         own_partial_from0 = s0.partial_from0;
@@ -168,6 +169,14 @@ Flow Request::restore() {
                 resume = prefix;
                 from_live = true;
             }
+        } else if (runtime_.live_ok && own_slot >= 0 && runtime_.admit_slot < 0 && !runtime_.check_pool &&
+                   runtime_.checks.empty() && !runtime_.disk.enabled() && !runtime_.conversations->enabled() &&
+                   !ppl && !geni && runtime_.live_imgs.empty() && runtime_.req_imgs.empty() &&
+                   runtime_.live_prompt_tokens == n && retry_live_turn(runtime_.live, ids32, n) &&
+                   runtime_.slot_session(own_slot).rewind_reply(n - 1)) {
+            runtime_.live.resize((size_t) (n - 1));
+            resume = n - 1;
+            from_live = true;
         }
         for (const ConvCheckpoint& c : runtime_.checks)
             if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
@@ -431,6 +440,7 @@ Flow Request::restore() {
                      return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
                  }), runtime_.checks.end());
     runtime_.live_ok = false;   // until this request has finished, the session is in between
+    runtime_.live_prompt_tokens = 0;
     if (resume == 0) {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();

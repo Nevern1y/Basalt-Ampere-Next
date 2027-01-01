@@ -52,6 +52,9 @@ model::Result Session::prefill(const model::PrefillRequest& r, const int32_t* ta
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, prompt_chunk(g_) - at % prompt_chunk(g_));
+        if (t0 && journal_.tiers().host() && platform::gpu_memory_pages()) {
+            if (auto rsv = kv_back(at + n); !rsv.ok()) return rsv;
+        }
         const bool side_decode = r.beside && (at + n - 1) % prompt_chunk(g_) < kRows;
         if (journal_.active() && !journal_.prepare(at, n + (tail && t0 + n == r.n_tokens), side_decode ? stream_ : ps, err))
             return {model::Status::Error, "museglimmer: " + err};
@@ -155,8 +158,7 @@ model::Result Session::lend_encoder() {
     const uint64_t spare = m_.card_spare();
     enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
                         sh->prompt.park();
-                        size_t free_b = 0, total_b = 0;
-                        core::gpu_spendable_mem_info(&free_b, &total_b);
+                        const uint64_t free_b = core::gpu_placement_budget().spendable;
                         if (free_b >= want + spare) return true;
                         std::string ue;
                         if (!sh->prompt.unpark(ue)) basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
@@ -201,6 +203,9 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, prompt_chunk(g_) - at % prompt_chunk(g_));
+        if (t0 && journal_.tiers().host() && platform::gpu_memory_pages()) {
+            if (auto rsv = kv_back(at + n); !rsv.ok()) return rsv;
+        }
         if (journal_.active() && !journal_.prepare(at, n, stream_, err)) return {model::Status::Error, "museglimmer: " + err};
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);

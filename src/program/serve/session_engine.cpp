@@ -1,5 +1,6 @@
 // src/program/serve/session_engine.cpp - the shared server over a model's ModelSession: one token per window.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/phase_budget.hpp"
 #include "session_engine.hpp"
 
 #include "batch_plan.hpp"
@@ -189,11 +190,12 @@ public:
             const std::string spec = o.plan_drafter.empty() ? "off" : o.plan_drafter + "+exact";
             const bool custom = input != "fp16" && input != "stq-fp16" && input != "native";
             const bool exact = o.kv == "fp16" && !custom;
-            const char* tier = exact ? "exact" : custom ? "custom" : o.kv.starts_with("hybrid-kvarn4") ? "balanced" :
-                               o.kv == "hybrid-kvarn3-qjl" ? "compact" : "custom";
+            const char* tier = exact ? "exact" : custom ? "custom" : o.kv == "hybrid-kvarn7v6" ? "balanced" :
+                               o.kv.starts_with("hybrid-kvarn") ? "compact" : "custom";
             const char* attn = o.kv == "hybrid-kvarn4-lsa" ? (model_.desc().host_kv_bytes ? "full+adaptive-lsa" : "full(lsa-standby)") :
                                o.kv.ends_with("-lsa") ? "bounded-lsa" : "full";
             const char* zones = o.kv == "hybrid-kvarn3-qjl" ? " (sink=128 fp16, tail=2048 fp16)" :
+                                o.kv == "hybrid-kvarn7v6" ? " (sink=128 fp16, tail=4096 int8)" :
                                 o.kv.starts_with("hybrid-kvarn4") ? " (sink=128 fp16, tail=4096 fp16)" : "";
             basalt::log::info("dense-policy", "tier=%s | kv=%s%s | attn=%s | prefill=%s | spec=%s", tier, o.kv.c_str(), zones, attn, prefill, spec.c_str());
             std::printf("INFO dense_tier=%s dense_attn=%s dense_input=%s dense_spec=%s\n", tier, attn, prefill, spec.c_str());
@@ -829,6 +831,10 @@ public:
             basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
                               check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
         }
+        // The DMA spare is optional. Never spend a Dense reserve on it, or
+        // allocate a full device snapshot when no host block can receive it.
+        if (o.dense_vram_min_mib && (!check_pool || core::PhaseBudget{core::gpu_placement_budget().spendable,
+                uint64_t(o.vram_reserve_mib) << 20}.shortfall(bytes))) return true;
         if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
         basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
         if (session().running_state(0, false, rs).ok() && !rs.peer_regions.empty()) {
@@ -1440,6 +1446,27 @@ private:
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
     Flow prompt_end() override {
         rt_.session().end_prompt();
+        return Flow::proceed;
+    }
+    Flow complete_begin() override {
+        // A cancelled read leaves `consumed` sized for the *entire* prompt.
+        // Publish only a synchronized prefix that the adapter still owns. No
+        // history is exported, and ordinary checkpoint / BYIELD semantics win.
+        if (!rt_.o.dense_vram_min_mib || rt_.o.batch != 1 || yielded_at >= 0 || rt_.admit_slot >= 0 ||
+            !rt_.o.prompt_cache || rt_.check_pool || !rt_.checks.empty() || geni || ppl || rt_.ram_stop.load() ||
+            !kv_stop.empty()) return Flow::proceed;
+        if (!cancelled) {
+            if (req_reply < 0) rt_.live_prompt_tokens = n;
+            return Flow::proceed;
+        }
+        if (prepared_) return Flow::proceed;
+        const auto done = rt_.pp_reached;
+        if (done > 0 && done <= (int64_t) consumed.size() && rt_.session().rewind_reply(done)) {
+            consumed.resize((size_t) done);
+            rt_.live.swap(consumed);
+            rt_.live_imgs.clear();
+            rt_.live_ok = true;
+        }
         return Flow::proceed;
     }
     bool turn_checkpoint_at_last_token() const override { return true; }

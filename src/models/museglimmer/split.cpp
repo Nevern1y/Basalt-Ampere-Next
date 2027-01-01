@@ -51,7 +51,6 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
 
 namespace {
 
-constexpr uint64_t kMiB = 1ull << 20;
 constexpr int64_t kStageCells = 0;   // Split inference never expands the prompt's K and V buffers.
 
 // The main card's own part: the embedding, the head, the final norm and the drafter when it runs (the image encoder's
@@ -78,13 +77,6 @@ uint64_t card_fixed_bytes(const Geometry& g, int64_t context, int sessions, bool
            kCardSlack + (uint64_t) std::max(sessions, 1) * kSessionGraphs;
 }
 
-constexpr uint64_t kDefaultReserveMiB = 640;
-
-uint64_t main_reserve(const model::LoadRequest& req) {
-    const int mib = req.vram_reserve_given ? std::max(req.vram_reserve_mib, 0) : (int) kDefaultReserveMiB;
-    return (uint64_t) mib * kMiB;
-}
-
 }  // namespace
 
 model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
@@ -93,7 +85,7 @@ model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
     const uint64_t extra = pipeline_acc_bytes((int) c.cards.size(), split_peer_ok_, draft, prompt_chunk(g), g.n_embd);
     auto spec = split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, kv_, n, flags_.vision, draft),
-                              card_fixed_bytes(g, split_want_, n, draft, pack_.has_stq, pack_.mx8), main_reserve(flags_));
+                              card_fixed_bytes(g, split_want_, n, draft, pack_.has_stq, pack_.mx8), card_spare_);
     if (extra) spec.fixed[0] += core::cuda_malloc_bytes(extra);
     if (g.native && !g.atx_only)
         for (size_t i = 1; i < c.cards.size(); ++i)
@@ -127,15 +119,11 @@ std::string MuseGlimmerModel::split_part(size_t card) const {
 
 // Each card's fit at the context once the weights are on: what it still allocates (the main card its shared scratch, the
 // sessions' own buffers and the encoder's room; a later card its scratch and prompt path) and one conversation's cells
-// of its layers, past its spare (the main card's reserve, less what staging the encoder left on it; a later card's
-// margin).
-model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules) {
+// of its layers, past the main card's reserve or a later card's margin.
+model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
     const Geometry& g = pack_.geo;
     const int n_sess = std::max(flags_.sessions, 1);
-    const uint64_t asked = main_reserve(flags_);
-    const uint64_t reserve = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
-    card_spare_ = reserve;
     pool_spares_.clear();
     const auto conv_for = [&](int card) {
         return pool_bytes(g, kv_, want, has_drafter(), kRows, gran, cut_.begin(card), cut_.end(card));
@@ -146,12 +134,9 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
                (g.native && !g.atx_only ? native_prompt_bytes(device_of(card)) : 0);
     };
     for (int c = 0; c < cut_.cards(); ++c) {
-        size_t free_b = 0, total_b = 0;
-        {
-            const core::OnDevice on(device_of(c));
-            core::gpu_spendable_mem_info(&free_b, &total_b);
-        }
-        const uint64_t spare = c == 0 ? reserve + vision_extra : kSplitMargin;
+        const core::OnDevice on(device_of(c));
+        const uint64_t free_b = core::gpu_placement_budget().spendable;
+        const uint64_t spare = c == 0 ? card_spare_ + vision_extra : kSplitMargin;
         uint64_t taken = 0;
         for (int k = 0; k < c; ++k)
             if (device_of(k) == device_of(c)) taken += conv_for(k) + scratch(k);

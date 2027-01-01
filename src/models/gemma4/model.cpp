@@ -7,6 +7,7 @@
 #include "models/gemma4/prompt.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/phase_budget.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
@@ -246,6 +247,12 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     cudaGetDevice(&device_);
     kv_ = req.kv == "fp8" ? KvType::F8 : KvType::F16;
     const Geometry& g = pack_.geo;
+    if (!g.moe()) {
+        const auto reserve = core::DenseVramReserve::current(req.vram_reserve_given, req.vram_reserve_mib);
+        if (!reserve.valid()) return {model::Status::Refused, "gemma4: " + reserve.error()};
+        card_spare_ = reserve.bytes();
+        basalt::log::info("basalt gemma4", "VRAM reserve: %d MiB (%s)", reserve.mib, req.vram_reserve_given ? "given" : "default");
+    }
     desc_.arch = "gemma4";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
@@ -392,20 +399,19 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
 
     // [vision] the image encoder staged before the context is sized; it keeps none of the card: a request's pictures borrow
     // their region from the prompt path's buffers (lend_room) and give it back (refill). Only what those do not cover of
-    // the region stays free beside the caches. What staging leaves on the card (the encoder's kernels, stream and product
-    // handle) comes out of the card's spare, which is there for the kernels' modules.
+    // the region stays free beside the caches. Only the expert tier includes modules in its spare.
     uint64_t vision_room = 0, vision_modules = 0;
     if (req.vision) {
         size_t before = 0, after = 0, total = 0;
         basalt::core::gpu_mem_info(&before, &total);
         if (!vis_.stage(pack_.vision, g.n_embd, g.image_cells, err)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total);
-        vision_modules = std::min<uint64_t>(before > after ? before - after : 0, kCardSpare / 4);
+        vision_modules = before > after ? before - after : 0;
         const uint64_t region = vis_.region_bytes(), lent = PromptPath::bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_);
         vision_room = region > lent ? region - lent : 0;
         vis_.set_lender({[this](uint64_t bytes, std::string& e) { return lend_room(bytes, e); }, [this] { refill(); }});
-        basalt::log::info("basalt gemma4", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
-                          "card's spare), a request's pictures take %.2f GiB of the card while they are read, lent by the prompt "
+        basalt::log::info("basalt gemma4", "image encoder: %.2f GiB staged in page-locked RAM (%.0f MiB device delta), "
+                          "a request's pictures take %.2f GiB of the card while they are read, lent by the prompt "
                           "path's buffers (%.2f GiB)",
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
                           (double) region / (double) kGiB, (double) lent / (double) kGiB);
@@ -414,10 +420,11 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
-    const uint64_t asked = req.vram_reserve_mib > 0 ? (uint64_t) req.vram_reserve_mib * kMiB : kCardSpare;
-    card_spare_ = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
+    if (g.moe()) {
+        const uint64_t asked = req.vram_reserve_mib > 0 ? (uint64_t) req.vram_reserve_mib * kMiB : kCardSpare;
+        card_spare_ = core::PhaseBudget{asked, std::min(vision_modules, kCardSpare / 4)}.available();
+    }
+    const uint64_t free_b = spendable();
     const uint64_t spare = card_spare_ + vision_room;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     // the experts' least: top-k slots in every layer and a prompt's staging of every expert (two layers' worth)
@@ -533,10 +540,15 @@ bool Gemma4Model::experts_off() const { return experts_ && experts_->off_card();
 
 int Gemma4Model::window_rows() const { return (pooled_ || !pack_.geo.moe()) && !experts_off() ? kBatchRows : kRows; }
 
+uint64_t Gemma4Model::spendable() const {
+    if (!geo().moe()) return core::gpu_placement_budget().spendable;
+    size_t room = 0;
+    core::gpu_spendable_mem_info(&room);
+    return room;
+}
+
 uint64_t Gemma4Model::pool_room() const {
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
-    return free_b > pool_spare_ ? free_b - pool_spare_ : 0;
+    return core::PhaseBudget{spendable(), pool_spare_}.available();
 }
 
 // [vision] ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until refill.
@@ -545,8 +557,7 @@ bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
         prompt_->park();
         parked_ = true;
     }
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
+    const uint64_t free_b = spendable();
     if (free_b >= bytes + card_spare_) return true;
     refill();
     err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB beside the card's " +
