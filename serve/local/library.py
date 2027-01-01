@@ -46,8 +46,8 @@ class Library:
             items = [{'id': key, 'name': path.name} for key, path in self.items.items()]
             return dict(current, items=items, transfer=self.transfer, downloads=self.args.allow_downloads,
                         examples=hub.EXAMPLES, backends=['auto', *RUNNERS.values()], scenarios=SCENARIOS,
-                        defaults={key: getattr(self.args, key) for key in ('alias', 'backend', 'scenario', 'gpu', 'gpu_mode',
-                                  'gpu_share', 'max_context', 'max_running', 'spec', 'vision', 'kv', 'atx_activations')})
+                        defaults={key: getattr(self.args, key, None) for key in ('alias', 'backend', 'scenario', 'gpu', 'gpu_mode',
+                                  'gpu_share', 'max_context', 'max_running', 'spec', 'vision', 'kv', 'kv_resident', 'atx_activations', 'dense_prefill', 'dense_draft')})
 
     def _selection(self, data):
         key = data.get('id')
@@ -70,13 +70,16 @@ class Library:
         if type(context) is not int or not 0 <= context < 2**31:
             raise Problem('invalid_request', 'Context must be a nonnegative integer')
         args.max_context = context
-        for field, low, high in (('max_running', 1, 64), ('spec', 0, 2**31 - 1)):
+        for field, low, high in (('max_running', 1, 64), ('spec', 0, 2**31 - 1), ('kv_resident', 0, 2**31 - 1)):
             if field in data:
                 value = data[field]
                 if value is not None and (type(value) is not int or not low <= value <= high):
                     raise Problem('invalid_request', f'Invalid {field}')
                 setattr(args, field, value)
-        for field, modes in (('kv', ('fp16', 'int8', 'fp8', 'nvfp4')), ('atx_activations', ('fp16', 'int8'))):
+        for field, modes in (('kv', ('fp16', 'int8', 'fp8', 'nvfp4', 'rotated', 'rotated-lsa', 'fp16-lsa',
+                                     'hybrid-kvarn4', 'hybrid-kvarn4-lsa', 'hybrid-kvarn3-qjl')),
+                             ('atx_activations', ('fp16', 'int8')), ('dense_prefill', ('fp16', 'int8')),
+                             ('dense_draft', ('auto', 'lookup', 'dflash2'))):
             if field in data:
                 value = data[field]
                 if value is not None and value not in modes:

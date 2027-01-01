@@ -388,6 +388,35 @@ int main() {
             }
         }
         cudaFree(rot); cudaFree(output); cudaFree(in); cudaFree(weights);
+        // Thirteen 512-column blocks force both one- and two-block K partitions.
+        // Distinct weights in each slab catch stale reads of either shared page.
+        if (test.type != atx::ai65) {
+            constexpr int cols = 6656, wide = 640, pitch = wide + 16, count = 255;
+            const int blocks = cols / k;
+            auto* data = shared<uint8_t>(wide / 16 * blocks * slab);
+            for (int b = 0; b < wide / 16 * blocks; ++b)
+                std::memcpy(data + b * slab, slabs + (b * 13 % (n / 16 * (K / k))) * slab, slab);
+            auto* a = shared<float>(count * cols);
+            for (int i = 0; i < cols * count; ++i) {
+                r = r * 1664525u + 1013904223u;
+                a[i] = (int(r >> 13) - 262144) / 262144.f;
+            }
+            auto* buf = shared<half>(count * cols);
+            auto* dst = shared<float>(count * pitch);
+            std::fill_n(dst, count * pitch, -12345.f);
+            atx::product(test.type, data, a, false, cols, wide, count, dst, pitch, true, buf, nullptr);
+            need(cudaDeviceSynchronize() == cudaSuccess, "ATX alternating pages");
+            std::vector<float> expected(dst, dst + count * pitch);
+            for (int first = 0; first < count; first += 16) {
+                const int t = std::min(16, count - first);
+                atx::product(test.type, data, a + first * cols, false, cols, wide, t, dst + first * pitch, pitch, true, buf, nullptr);
+            }
+            need(cudaDeviceSynchronize() == cudaSuccess && !std::memcmp(dst, expected.data(), count * pitch * sizeof(float)),
+                 "wide FP16 tiles and split-K replay must have identical bits");
+            for (int i = 0; i < count; ++i)
+                for (int j = wide; j < pitch; ++j) need(dst[i * pitch + j] == -12345.f, "wide projection overwrote a neighbour");
+            cudaFree(dst); cudaFree(buf); cudaFree(a); cudaFree(data);
+        }
         cudaFree(mixed);
         cudaFree(slabs);
         cudaFree(w);

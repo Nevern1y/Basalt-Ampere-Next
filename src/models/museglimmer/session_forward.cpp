@@ -38,6 +38,7 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
                       bool tree) {
+    capturing_ = false;
     const int64_t keys = stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) rows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
@@ -51,7 +52,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         direct_.clear();
         graph_gen_ = gen;
     }
-    const bool can_graph = !m_.streamer().profiling() && (!streamed || (g_.atx_only && m_.streamer().all_cached()));
+    const bool can_graph = !m_.streamer().profiling() && (!streamed || (m_.graph_bytes() && m_.streamer().all_cached()));
     if (!can_graph) {
         body(rows, head, keys, logits_, tree);
         return check(err);
@@ -66,6 +67,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         body(rows, head, keys, logits_, tree);
         return check(err);
     }
+    capturing_ = true;
     core::CapturedGraph gr;
     if (!gr.begin(stream_, err)) return false;
     body(rows, head, keys, logits_, tree);
@@ -214,7 +216,12 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             float* v = k + kd * rows;
             const bool shared_atx = atx::supported(w.q.type) && atx::supported(w.attn_gate.type) &&
                                     atx::supported(w.k.type) && atx::supported(w.v.type);
-            if (shared_atx) {
+            if (prefix) {
+                const auto rotated = atx::rotate_input(x.act, true, E, rows, x.ws.partial, st, w.q.activations);
+                sh_->prompt.atx_qgkv(l, prefix->rows, st, &rotated, x.qg);
+                // The prefix must finish reading its oldest sliding cell before the tail can replace it.
+                sh_->prompt.prefix_attention(l, *prefix, caches_[(size_t) l], st);
+            } else if (shared_atx) {
                 const auto rotated = atx::rotate_input(x.act, true, E, rows, x.ws.partial, st, w.q.activations);
                 const auto run_rot = [&](const Mat& src, float* out) {
                     core::ScopedStreamWeight g;
@@ -291,7 +298,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             attn_rows(a, qd, rows, st);
             if (prof) prof->profile_stage(core::DenseStage::projection, st);
             core::ScopedStreamWeight go;
-            product(x, bind_m(w.o, go), x.tmp, E, rows, x.act, st);
+            const Mat o = bind_m(w.o, go);
+            if (prefix) sh_->prompt.prefix_output(o, l, prefix->rows, st);
+            product(x, o, x.tmp, E, rows, x.act, st);
         }
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
@@ -330,10 +339,13 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
                 const Mat mg = bind_m(w.gate, gg);
                 const Mat mu = bind_m(w.up, gu);
                 native_swiglu(mg, mu, x.act, x.act_h, nullptr, rows, x.ws, st);
+                if (prefix) sh_->prompt.prefix_gate_up(mg, mu, l, prefix->rows, st);
             }
             if (prof) prof->profile_stage(core::DenseStage::down, st);
             core::ScopedStreamWeight gd;
-            product(x, bind_m(w.down, gd), x.mlp, E, rows, x.act_h, st);
+            const Mat down = bind_m(w.down, gd);
+            product(x, down, x.mlp, E, rows, x.act_h, st);
+            if (prefix) sh_->prompt.prefix_down(down, l, prefix->rows, st);
         } else {
             {
                 core::ScopedStreamWeight gg, gu;

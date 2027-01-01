@@ -167,7 +167,7 @@ int SuffixDrafter::search(const int32_t* extra, size_t extra_n, int max_k, int32
         ends[sources++] = p;
     };
     int room[2] = {WAYS, WAYS};
-    if (tail == Tail::Pending && extra_n) {
+    if (tail != Tail::Branch && extra_n) {
         // The new suffix itself occupies the newest slot but cannot propose. Earlier virtual
         // positions displace one occurrence per matching key, even when their match is shorter.
         --room[1];
@@ -190,7 +190,42 @@ int SuffixDrafter::search(const int32_t* extra, size_t extra_n, int max_k, int32
     const size_t last = tail == Tail::Branch ? base_n - 1 : cur;
     const auto available = [&](size_t p) { return (int) std::min((size_t) max_k, last - p); };
     size_t best = ends[0];
-    if (e) {
+    const size_t period = cur - best;
+    // The longest match of a periodic tail can be only one token behind the
+    // anchor. Reuse its observed period, never read beyond the accepted suffix.
+    const bool repeat = tail == Tail::Consensus && sources == 1 && period <= (size_t) best_len / 2;
+    if (repeat) {
+        max_k = std::min(max_k, best_len);
+        e->sources = e->support = 1;
+        e->agree = max_k;
+    } else if (tail == Tail::Consensus && sources > 1) {
+        // Vote only among witnesses of the entire winning prefix. A token-by-token
+        // plurality across branches can invent a continuation nobody ever wrote.
+        int live = sources, depth = 0, unanimous = 0;
+        while (depth < max_k) {
+            int32_t candidate = 0;
+            int balance = 0;
+            for (int j = 0; j < live; ++j) {
+                if (available(ends[j]) <= depth) continue;
+                const auto id = at(ends[j] + depth + 1);
+                if (!balance) candidate = id;
+                balance += id == candidate ? 1 : -1;
+            }
+            int votes = 0;
+            for (int j = 0; j < live; ++j)
+                if (available(ends[j]) > depth && at(ends[j] + depth + 1) == candidate) ends[votes++] = ends[j];
+            if (votes <= sources / 2) break;
+            if (!depth) e->support = votes;
+            best = ends[0];   // freshest witness, without treating both indexes as votes
+            live = votes;
+            ++depth;
+            if (live == sources) unanimous = depth;
+        }
+        if (!depth) return 0;
+        max_k = depth;
+        e->sources = sources;
+        e->agree = unanimous;
+    } else if (e) {
         // A single recent outlier cannot beat a corroborated continuation. With equal support
         // prefer the longer observable prefix, then freshness (newest occurrence visited first).
         e->sources = sources;
@@ -211,9 +246,12 @@ int SuffixDrafter::search(const int32_t* extra, size_t extra_n, int max_k, int32
                 break;
             }
         }
+    }
+    if (e) {
         e->distance = cur - best;
         e->first = at(best + 1);
-        if (available(best) > 1) e->second = at(best + 2);
+        if (repeat && max_k > 1 && period == 1) e->second = e->first;
+        else if (available(best) > 1) e->second = at(best + 2);
         e->indexed = best < base_n ? (int) std::min((size_t) max_k, base_n - best - 1) : 0;
         e->key = mix((best_len >= LONG_ORDER ? lkey : tri_key) ^ mix((uint32_t) at(best + 1))) | 1ull;
         e->generation = generation_;
@@ -227,7 +265,9 @@ int SuffixDrafter::search(const int32_t* extra, size_t extra_n, int max_k, int32
     }
     const int count = available(best);
     for (int j = 0; j < count; ++j) out[j] = at(best + 1 + j);
-    return count;
+    if (!repeat) return count;
+    for (int j = count; j < max_k; ++j) out[j] = out[j - count];
+    return max_k;
 }
 
 void SuffixDrafter::observe(const Evidence& e, int offered, int accepted, bool terminal) {

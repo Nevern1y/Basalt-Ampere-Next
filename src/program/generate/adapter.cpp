@@ -455,13 +455,14 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
         lreq.vram_reserve_given = o.vram_reserve_given;
         lreq.spec = o.spec;
-        lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
+        lreq.draft = o.spec >= 2 && o.spec_oracle.empty() && !o.lookup_only;
         lreq.drafter_device = o.drafter_device;
         lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
         lreq.draft_experts = o.draft_experts;
         lreq.diag_tier_frozen = o.diag_tier_frozen;
         lreq.kv = o.kv;
         lreq.atx_int8 = o.atx_activations == "int8";
+        lreq.prefill_int8 = o.dense_prefill == "int8";
         lreq.ple_io = o.ple_io;
         lreq.rope = o.rope;
         lreq.route = o.route;

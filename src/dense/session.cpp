@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace basalt::dense {
 namespace {
@@ -191,12 +192,19 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
     // with the KV pool every per-position cache of the session shares one range of the whole context, a position's cells
     // side by side (core::PooledKv::add_cells), backed on demand (kv_back); the caches in the order the loop below takes them
+    if (m.o.hybrid()) {
+        const auto cfg = journal_config(g, m.n_attn, m.o.max_context);
+        void* mem = pooled ? nullptr : st.arena.take_bytes(cfg.warm_bytes() + cfg.body_bytes());
+        if (!st.journal.open(cfg, pooled ? &st.pooled : nullptr, mem, err)) return false;
+    }
     std::vector<void*> cells_at;
     size_t cell_next = 0;
     if (pooled) {
         std::vector<uint64_t> per;
         for (int i = 0; i < m.n_attn; ++i) {
-            if (m.o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
+            if (m.o.hybrid()) continue;
+            if (m.o.rotated != Options::Rotated::Off) per.insert(per.end(), {kv_row, kv_row});
+            else if (m.o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
             else if (m.o.kv_quantized())
                 per.insert(per.end(), {kernels::kv_code_bytes(kv_row, m.o.kv_fp4), kernels::kv_code_bytes(kv_row, m.o.kv_fp4),
                                        kernels::kv_scale_bytes(kv_row, m.o.kv_fp4), kernels::kv_scale_bytes(kv_row, m.o.kv_fp4)});
@@ -218,7 +226,16 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             const bool f4 = m.o.kv_fp4;
             q8.fp4 = f4;
             q8.k8v5 = m.o.kv_k8v5;
-            if (m.o.kv_k8v5) {
+            q8.rotated = m.o.rotated != Options::Rotated::Off;
+            q8.sparse = m.o.rotated == Options::Rotated::Sparse && i >= 2;
+            if (m.o.hybrid()) {
+                q8.k = (int8_t*) st.journal.keys(i);
+                q8.v = (int8_t*) st.journal.values(i);
+                q8.journal = st.journal.view(i);
+            } else if (q8.rotated) {
+                q8.k = (int8_t*) cache(kv_row, (uint64_t) near_cells);
+                q8.v = (int8_t*) cache(kv_row, (uint64_t) near_cells);
+            } else if (m.o.kv_k8v5) {
                 q8.k = (int8_t*) cache(kernels::kv8_key_bytes(kv_row), (uint64_t) near_cells);
                 q8.v = (int8_t*) cache(kernels::kv8_value_bytes(kv_row), (uint64_t) near_cells);
             } else {
@@ -237,7 +254,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             st.kc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
             st.vc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
         }
-        q8.cs = st.pooled.stride();   // (the fp16 caches' too)
+        q8.cs = m.o.hybrid() ? (int64_t) st.journal.config().warm_row() : st.pooled.stride();
         st.kq.push_back(q8);
     }
     if (mtp) {
@@ -727,6 +744,7 @@ public:
                 return fail(m_.o.arch + ": copying the diagnostic tree failed");
         }
         // A tree whose every node extends its predecessor is the ordinary causal window.
+        if (st_.journal.active() && !st_.journal.prepare(r.pos, T, st_.stream, err)) return fail(err);
         if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr)) return fail(err);
         draw(T);
         const bool spec_tree = use_tree && !sampling_.greedy && sampling_.temperature > 0.0f &&
@@ -782,6 +800,7 @@ public:
                 kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, kBatch, C, HV, tp, s);
                 const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
                 kernels::KvCompactPlan plan{};
+                if (st_.journal.active()) plan.journal_tile = st_.journal.config().tile;
                 auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
                     if (plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
                         const int idx = plan.n_planes++;
@@ -794,8 +813,8 @@ public:
                     if (m_.o.kv_quantized()) {
                         const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
                         const size_t cs = q8.cs;
-                        if (q8.k8v5) {
-                            const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
+                        if (q8.turned_values()) {
+                            const size_t kb = q_row(), vb = v_row();
                             add_plane(q8.k, cs ? cs : kb, kb);
                             add_plane(q8.v, cs ? cs : vb, vb);
                         } else {
@@ -918,6 +937,7 @@ protected:
         }
         for (int i = 0; i < v.n; ++i) {
             Session& se = *static_cast<Session*>(v.ss[i]);
+            if (se.st_.journal.active() && !se.st_.journal.prepare(v.reqs[i].pos, v.reqs[i].n_tokens, v.stream, err)) return false;
             if (se.drafter_)
                 cudaMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
         }
@@ -935,6 +955,7 @@ protected:
         std::vector<int32_t> pos3;
         batch_pack(v, segs, pos3);
         if (m_.split) return forward_batch(m_, segs.data(), v.n, v.w.tokens.data(), pos3.data(), err);
+        if (m_.w.streamer && !m_.cache_prompt_space(v.stream, err)) return false;
         batch_body(m_, segs.data(), v.n);
         return true;
     }
@@ -996,6 +1017,7 @@ protected:
                                           b.rec_beta + r0v, m_.n_gdn, kBatch, C, HV, tp, v.stream);
                 const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
                 kernels::KvCompactPlan plan{};
+                if (st_.journal.active()) plan.journal_tile = st_.journal.config().tile;
                 auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
                     if (plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
                         const int idx = plan.n_planes++;
@@ -1008,8 +1030,8 @@ protected:
                     if (m_.o.kv_quantized()) {
                         const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
                         const size_t cs = q8.cs;
-                        if (q8.k8v5) {
-                            const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
+                        if (q8.turned_values()) {
+                            const size_t kb = q_row(), vb = v_row();
                             add_plane(q8.k, cs ? cs : kb, kb);
                             add_plane(q8.v, cs ? cs : vb, vb);
                         } else {
@@ -1040,9 +1062,16 @@ protected:
 
 public:
     int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
+    // One producer owns the DMA ring. Keep the grid so queued windows can run
+    // between chunks, but never let a worker recycle a live decode slot.
+    int prefill_beside_rows() const override {
+        return m_.w.streamer && m_.w.streamer->active() ? std::numeric_limits<int>::max() : 1;
+    }
 
     Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.n_tokens == 0) return {};
+        if (r.beside && m_.w.streamer && m_.w.streamer->active())
+            return {Status::Refused, m_.o.arch + ": streamed weights require prompt chunks between decode rounds"};
         const core::OnDevice on(m_.dev);   // the read may run on a worker thread (beside other sessions' windows)
         if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (r.n_tokens < 0 || r.pos < 0 || r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the prompt passes the context");
@@ -1083,9 +1112,12 @@ public:
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
             std::string err;
+            if (st_.journal.active() && !st_.journal.prepare(p, n, st_.stream, err)) return fail(err);
             if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside)) return fail(err);
             if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
             at += n;
+            if (!g_.moe_experts && !m_.split && !m_.prompt_split && r.dense_checkpoint(at, m_.chunk) && !r.checkpoint(p + n))
+                return fail(m_.o.arch + ": saving the prompt prefix failed");
             if (r.progress) r.progress(at);
             if (at < r.n_tokens && r.stop && r.stop()) break;
         }
@@ -1132,7 +1164,8 @@ public:
         std::vector<int32_t> pos3;
         if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
         for (int at = 0; at < n_rows;) {
-            const int n = std::min(m_.chunk, n_rows - at);
+            const int bound = st_.journal.active() ? kChunk - int((pos + at) % kChunk) : m_.chunk;
+            const int n = std::min({bound, m_.chunk, n_rows - at});
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) {
                 const int j = at + t;
@@ -1141,6 +1174,7 @@ public:
                 pos3[(size_t) t * 3 + 2] = (int32_t) (grid ? p + j % nx : p + j);
             }
             std::string err;
+            if (st_.journal.active() && !st_.journal.prepare(pos + at, n, st_.stream, err)) return fail(err);
             if (!forward_chunk(m_, st_, nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, pos3.data(), err)) return fail(err);
             if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
             at += n;
@@ -1160,7 +1194,13 @@ public:
         size_t ng = (size_t) m_.n_gdn;
         for (const Model* c = m_.split_model; c != nullptr; c = c->split_model) ng += (size_t) c->n_gdn;
         return kHeadBytes + ng * st_.gdn_floats * 4 + (drafter_ ? (size_t) g_.n_embd * 4 : 0) +
-               (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0);
+               (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0) +
+               (st_.journal.active() ? st_.journal.config().max_checkpoint() : 0);
+    }
+    size_t running_bytes_at(int64_t pos) const override {
+        if (!st_.journal.active()) return running_bytes();
+        const auto& cfg = st_.journal.config();
+        return running_bytes() - cfg.max_checkpoint() + cfg.checkpoint(pos);
     }
 
     Result running_state(int64_t pos, bool save, core::RunningState& s) override {
@@ -1174,6 +1214,7 @@ public:
             s.head.assign(kHeadBytes, 0);
         }
         s.regions.clear();
+        if (st_.journal.active()) st_.journal.checkpoint(pos, s);
         if (const size_t n = (size_t) m_.n_gdn * st_.gdn_floats * 4) s.regions.push_back({st_.gdn, n});
         if (drafter_) s.regions.push_back({st_.tail, (size_t) g_.n_embd * 4});
         if (block_)
@@ -1213,6 +1254,7 @@ public:
             st_.dctx_from = pos;   // the block drafter's cells are not this conversation's
             return fail("restoring the state failed: its head does not match the position");
         }
+        if (st_.journal.active()) st_.journal.truncate(pos);
         st_.rope_delta = h[0];
         st_.tail_cell = h[2];
         st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
@@ -1232,6 +1274,7 @@ public:
     // a quantized cache's K bytes per position, and how many code bytes one scale byte covers (int8: 32, NVFP4: 8)
     size_t q_row() const {
         const size_t values = (size_t) g_.n_kv * g_.head_dim;
+        if (m_.o.hybrid()) return values * 2;
         return m_.o.kv_k8v5 ? kernels::kv8_key_bytes(values) : kernels::kv_code_bytes(values, m_.o.kv_fp4);
     }
     // K8V5's V blocks are not the same size as its K blocks; every other format's V row matches its K row
@@ -1239,8 +1282,11 @@ public:
         return m_.o.kv_k8v5 ? kernels::kv8_value_bytes((size_t) g_.n_kv * g_.head_dim) : q_row();
     }
     size_t q_per_scale() const { return m_.o.kv_fp4 ? 8 : 32; }
-    // the format a parked conversation's layer records: fp16 1, int8 2, NVFP4 3, K8V5 4
-    int q_format() const { return m_.o.kv_k8v5 ? 4 : m_.o.kv_fp4 ? 3 : 2; }
+    // A sparse prompt can change later layers even if the physical code layout is the same.
+    int q_format() const {
+        if (m_.o.rotated != Options::Rotated::Off) return m_.o.rotated == Options::Rotated::Sparse ? 6 : 5;
+        return m_.o.kv_k8v5 ? 4 : m_.o.kv_fp4 ? 3 : 2;
+    }
     // the conversation's attention layers: the main card's, then the second card's (a layer split); kv_state maps i to its
     // card's state and its index there
     size_t kv_layers() const {
@@ -1271,6 +1317,7 @@ public:
     // a slot that holds nothing gives back its own buffers and its window graphs (their memory is counted in the pool's)
     void kv_trim(int64_t positions) override {
         const core::OnDevice on(m_.dev);
+        if (st_.journal.active()) st_.journal.truncate(positions);
         const bool trim_far = far_kv_needs_trim(st_, positions);
         if ((positions <= 0 && !st_.pooled.empty()) || trim_far) {
             if (!sync_chain(st_)) return;
@@ -1290,7 +1337,8 @@ public:
     int64_t kv_bytes() const override { return st_.pooled.empty() ? -1 : (int64_t) st_.pooled.backing(); }
 
     size_t cells_bytes(int64_t positions) const override {
-        const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()
+        if (st_.journal.active()) return st_.journal.parked_bytes(positions) + (drafter_ ? 2 * positions * row_bytes(false) : 0);
+        const size_t main = m_.o.turned_values() ? q_row() + v_row()
                           : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
                                          : 2 * row_bytes(false);
         return (size_t) positions * (kv_layers() * main + (drafter_ ? 2 * row_bytes(false) : 0));
@@ -1300,6 +1348,7 @@ public:
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": invalid cell count");
         if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         kv.clear();
+        if (st_.journal.active() && !st_.journal.save(kv.emplace_back(), positions)) return fail("saving hybrid KV failed");
         // a layer's array: its first `split` bytes on the card (`dev`, cells cs_now apart), the rest streamed (`far`, host memory)
         int64_t cs_now = 0;
         const auto down = [&](const void* dev, const void* far_buf, size_t split, core::ConversationBuffer& to, size_t bytes, size_t row) {
@@ -1310,16 +1359,16 @@ public:
                        (a == n || basalt::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, cudaMemcpyDefault) == cudaSuccess);
             });
         };
-        for (size_t i = 0; i < kv_layers() + (drafter_ ? 1 : 0); ++i) {
+        for (size_t i = st_.journal.active() ? kv_layers() : 0; i < kv_layers() + (drafter_ ? 1 : 0); ++i) {
             const bool mtp = i == kv_layers();
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
             cs_now = ls.pooled.stride();
             const bool quant = !mtp && m_.o.kv_quantized();
-            const bool k5 = !mtp && m_.o.kv_k8v5;
+            const bool inline_scales = !mtp && m_.o.turned_values();
             core::ConversationKv k;
-            k.format = quant ? (k5 ? 4 : q_format()) : 1;
+            k.format = quant ? q_format() : 1;
             k.cells = positions;
             k.heads = g_.n_kv;
             k.head_dim = g_.head_dim;
@@ -1334,7 +1383,7 @@ public:
             if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];
                 ok = down(q.k, f.q8.k, split, k.k, rows, q_row()) && down(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
-                if (ok && !k5)
+                if (ok && !inline_scales)
                     ok = down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
                          down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
             } else {
@@ -1349,7 +1398,8 @@ public:
 
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
-        if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
+        const size_t layers = st_.journal.active() ? 1 : kv_layers();
+        if (kv.size() != layers + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
         if (Result b = kv_back(positions); !b.ok()) return b;
         int64_t cs_now = 0;
@@ -1360,16 +1410,17 @@ public:
                        (a == n || basalt::core::device_copy((uint8_t*) far_buf + (at + a - split), p + a, n - a, cudaMemcpyDefault) == cudaSuccess);
             });
         };
-        for (size_t i = 0; i < kv.size(); ++i) {
-            const bool mtp = i == kv_layers();
+        if (st_.journal.active() && !st_.journal.restore(kv.front(), positions)) return fail("invalid hybrid KV snapshot");
+        for (size_t i = st_.journal.active() ? 1 : 0; i < kv.size(); ++i) {
+            const bool mtp = i == layers;
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
             cs_now = ls.pooled.stride();
             const bool quant = !mtp && m_.o.kv_quantized();
-            const bool k5 = !mtp && m_.o.kv_k8v5;
+            const bool inline_scales = !mtp && m_.o.turned_values();
             const core::ConversationKv& k = kv[i];
-            if (k.format != (quant ? (k5 ? 4 : q_format()) : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
+            if (k.format != (quant ? q_format() : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
                 return fail(m_.o.arch + ": a parked conversation has other caches");
             const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
             const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
@@ -1381,7 +1432,7 @@ public:
             if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];
                 ok = up(q.k, f.q8.k, split, k.k, rows, q_row()) && up(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
-                if (ok && !k5)
+                if (ok && !inline_scales)
                     ok = up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
                          up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
             } else {
@@ -1453,7 +1504,10 @@ public:
     }
 
     std::string info_words() const override {
-        const std::string kv = m_.o.kv_k8v5 ? "kv=k8v5" : m_.o.kv_fp4 ? "kv=nvfp4" : m_.o.kv_int8 ? "kv=int8" : "kv=fp16";
+        const std::string kv = m_.o.hybrid() ? "kv=hybrid-kvarn4 attention=full kv_group=128 kv_sink=128 kv_tail=4096 kv_recent=fp16" :
+                               m_.o.rotated == Options::Rotated::Sparse ? "kv=rotated-lsa attention=bounded-lsa" :
+                               m_.o.rotated == Options::Rotated::Full ? "kv=rotated attention=full" :
+                               m_.o.kv_k8v5 ? "kv=k8v5" : m_.o.kv_fp4 ? "kv=nvfp4" : m_.o.kv_int8 ? "kv=int8" : "kv=fp16";
         // a dense model has no routed experts, so none can sit on the SSD (the community check reads this)
         // host_weight_bytes: model weights held in host RAM, none for the dense stack (the community check refuses a row if
         // any). gpu_weight_bytes is what the load log calls "GiB on the GPU". The token embedding and the --vision dynamic encoder wait in host RAM by design and are told apart.

@@ -57,10 +57,33 @@ int main(int argc, char** argv) {
         o.spec = 16, o.spec_given = true;
         check(!a->finish_flags(o).has_value() && o.spec == 0 && o.kv == "fp16",
               "--spec 16 without a drafter turns off and empty --kv defaults to fp16");
-        for (const char* fmt : {"fp16", "fp8", "int8", "nvfp4"}) {
+        for (const char* fmt : {"fp16", "fp8", "int8", "nvfp4", "rotated", "rotated-lsa", "fp16-lsa", "hybrid-kvarn4",
+                                "hybrid-kvarn4-lsa", "hybrid-kvarn3-qjl"}) {
             o.kv = fmt;
             check(!a->finish_flags(o).has_value() && o.kv == fmt, "accepted --kv format");
+            if (o.kv == "rotated" || o.kv.ends_with("-lsa") || o.kv.starts_with("hybrid-"))
+                check(!o.lossy.empty() && o.lossy.back().flag == "--kv=" + o.kv, "identify approximate attention on the wire");
         }
+        o.kv = "hybrid-kvarn4-lsa"; o.kv_resident = 4097;
+        check(a->finish_flags(o).has_value(), "reject a partial group quota");
+        o.kv_resident = 4096;
+        check(!a->finish_flags(o), "admit complete groups");
+        o.kv = "fp16";
+        check(a->finish_flags(o).has_value(), "do not silently stream the reference");
+        o.kv_resident = 0;
+        o.lookup_only = true;
+        check(a->finish_flags(o).has_value(), "do not override explicit spec=0 for a history request");
+        o.spec = 16;
+        check(!a->finish_flags(o) && o.spec == 16, "history requires no companion");
+        o.lookup_only = false;
+        o.require_dflash = true;
+        check(a->finish_flags(o).has_value(), "do not substitute history for an explicit neural source");
+        o.require_dflash = false;
+        o.dense_prefill = "int8";
+        check(!a->finish_flags(o) && o.lossy.back().flag == "--dense-prefill=int8", "prefill-only rounding is explicit");
+        o.atx_activations = "int8";
+        check(a->finish_flags(o).has_value(), "reject a prefill-only request combined with lossy decode");
+        o.dense_prefill.clear(); o.atx_activations.clear();
         o.kv = "k8v5";
         check(a->finish_flags(o).has_value(), "an unknown --kv is refused");
         o.kv = "int8", o.spec = 99;
@@ -121,6 +144,12 @@ int main(int argc, char** argv) {
         check(bytes(120, mg::KvType::I8) == 7 * page && bytes(121, mg::KvType::I8) == 9 * page,
               "the two 544-byte INT8 strides cross a page independently");
         check(bytes(32768, mg::KvType::N4, 1) == 144 * page, "later card: only global NVFP4, no logits or window");
+        for (const auto type : {mg::KvType::Rotated, mg::KvType::RotatedLSA}) {
+            check(bytes(32768, type) == (5 + 256 + 65) * page && bytes(128, type, 1) == page &&
+                  bytes(129, type, 1) == 2 * page && !mg::prompt_stage_cells(g, type, 32768),
+                  "rotated globals grow in 128-position pages without expanding a staging copy; FP16 rings");
+        }
+        check(bytes(32768, mg::KvType::F16LSA) == bytes(32768, mg::KvType::F16), "selection alone saves no KV storage");
         check(bytes(32768, mg::KvType::N4) == (5 + 144 + 65) * page, "NVFP4 keeps the window in FP16 and caps it at the ring");
         check(bytes(8192, mg::KvType::I8) - bytes(4096 + 32, mg::KvType::I8) == 33 * page,
               "only global cells grow after the sliding ring fills");
@@ -130,6 +159,14 @@ int main(int argc, char** argv) {
               "one in-flight chunk must not overwrite the previous window before its snapshot");
         check(bytes(cap + 1, mg::KvType::F16) - bytes(cap, mg::KvType::F16) == page,
               "the next cell maps only the global layer beyond a native ring");
+        g.n_head = 32;
+        constexpr int context = 262144;
+        const auto journal = mg::journal_config(g, mg::KvType::Hybrid4LSA, context, 4096);
+        const auto rounded = [](uint64_t n) { return (n + page - 1) / page * page; };
+        const auto quota = mg::pool_bytes(g, mg::KvType::Hybrid4LSA, context, false, mg::kRows, page, 0, g.n_layers, 4096);
+        check(journal.tier().host_bytes() > 0 && journal.body_bytes() == 32 * 2 * 17920 &&
+              quota == 5 * page + rounded(cap * 1024) + rounded(journal.warm_bytes()) + rounded(journal.body_bytes()) +
+                       rounded(journal.tier().workspace()), "host journal is not charged as local pages beside the staging workspace");
     }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";

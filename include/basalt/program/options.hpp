@@ -53,6 +53,7 @@ struct CommonOptions {
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     std::string atx_activations;  ///< Effective ATX projection input type, empty for packs without ATX.
+    std::string dense_prefill;    ///< Independent gate/up precision for native prompt rows only.
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;
     /// --route-tail-skip, --route-prior: taken by the mixture-of-experts models (basalt/model/route_flags.hpp)
@@ -122,6 +123,8 @@ struct CommonOptions {
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = 3;
     bool suffix_draft_given = false;   ///< --suffix-draft explicitly passed on the command line
+    bool lookup_only = false;         ///< Verify history without loading the pack's optional drafter.
+    bool require_dflash = false;      ///< An explicit neural source may not resolve to history or plain decode.
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.

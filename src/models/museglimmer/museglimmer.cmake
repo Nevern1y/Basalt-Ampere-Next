@@ -10,7 +10,7 @@ add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu sr
   src/models/museglimmer/kernels/stq_prompt.cu src/models/museglimmer/kernels/stq_prompt_q8.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCHS_A}")   # packed E2M1 KV decode (guarded)
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 prefill_q8 ${_gpu_runtime_target})
+target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 prefill_q8 core ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/placement.cpp
   src/models/museglimmer/native.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
@@ -86,6 +86,10 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_mx8_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_mx8_parity COMMAND museglimmer_mx8_parity)
   set_tests_properties(museglimmer_mx8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_executable(museglimmer_rotated_kv_parity tests/models/museglimmer/rotated_kv_parity.cu)
+  target_link_libraries(museglimmer_rotated_kv_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_rotated_kv_parity COMMAND museglimmer_rotated_kv_parity)
+  set_tests_properties(museglimmer_rotated_kv_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   # the NVFP4 KV cache's format, decode and prompt readers against references (GPU, synthetic)
   add_executable(museglimmer_kv_nvfp4_parity tests/models/museglimmer/kv_nvfp4_parity.cu)
   target_link_libraries(museglimmer_kv_nvfp4_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})

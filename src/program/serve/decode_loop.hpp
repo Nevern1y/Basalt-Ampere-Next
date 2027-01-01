@@ -108,7 +108,6 @@ Flow Request::decode_loop(B& b) {
             b.upload_history(T);
         }
         auto* trace_window = capture ? capture->begin(p, T) : nullptr;
-        b.mark_before_run();
         runtime_.stats_lookups_begin();
         typename B::TierStep tier(b);
         tier.before_window(T, e0, from_sfx || from_grammar);
@@ -262,8 +261,7 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point tw2 = Clock::now();
         bool drafted = true;
         if constexpr (kSpec) {
-            drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold, gguard != nullptr && gguard->on(), will_draft,
-                                   after_launch);
+            drafted = b.draft_next(T, a, e0, tw0, gguard != nullptr && gguard->on(), will_draft, after_launch);
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (trace_window) trace_window->draft = basalt::core::window_trace::us(tw2, Clock::now());

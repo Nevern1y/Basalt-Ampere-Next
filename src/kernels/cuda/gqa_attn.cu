@@ -1,6 +1,8 @@
 // src/kernels/cuda/gqa_attn.cu - see include/basalt/kernels/gqa_attn.hpp.
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kv_cells.cuh"
+#include "basalt/kernels/rotated_kv.cuh"
+#include "basalt/kernels/hybrid_kv.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 
@@ -199,6 +201,12 @@ __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(smem_u32(p)));
 }
 
+// Decode one octet in place. The pool strides, unlike the packed strides, span all layers.
+__device__ __forceinline__ uint4 rotated_octet(const int8_t* p, int64_t cs, int64_t cell, int n_kv, int h, int d) {
+    const auto* group = kv_head(reinterpret_cast<const rotated::Block*>(p), cs, cell, n_kv, h, HD / 32);
+    return rotated::load8(group[d / 32], (d / 8) & 3);
+}
+
 // ---------------------------------------------------------------- decode on the tensor cores
 // Block (split b, KV head, NTL tiles of 16 query rows): the rows are the window's (row, head) pairs of the KV group,
 // m = t G + h.  Its chunks b, b + gx, ... of CHUNK cells: K and V decoded to fp16 in shared memory once for every tile,
@@ -243,8 +251,11 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
     const float* q = q_all + (int64_t) row0 * n_head * HD;
     float* part = part_all + (int64_t) row0 * n_head * gx * (HD + 2);
     const int M = T * G, m0 = ((int) blockIdx.z - tile0[sk]) * R;
+    const auto journal = q8.journal.shape(HD);
+    const bool hybrid_cache = HD == 256 && I8 && !F4 && q8.journal.tile;
+    const int boundary = hybrid_cache ? journal.boundary(row_pos0(r)) : 0;
     // the chunk's cells [from, to) of K and V as fp16 (int8: code x scale), zero past the last row's cells
-    const auto load_kv = [&](int64_t c0, int64_t hi_max, int from, int to) {
+    const auto load_kv = [&](int64_t c0, int64_t hi_max, int from, int to, int cut) {
         const int64_t cell0 = c0 % r.cap;
         for (int idx = tid; idx < CHUNK * HD / 8; idx += 128) {
             const int cell = idx / (HD / 8), d8 = (idx - cell * (HD / 8)) * 8;
@@ -254,7 +265,13 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
-                if (q8.k8v5) {
+                if (hybrid_cache) {
+                    kw = hybrid::load8<HD>(q8.journal, q8.k, q8.cs, kvh, int(ce), d8, cut, false);
+                    vw = hybrid::load8<HD>(q8.journal, q8.v, q8.cs, kvh, int(ce), d8, cut, true);
+                } else if (q8.rotated) {
+                    kw = rotated_octet(q8.k, q8.cs, ce, n_kv, kvh, d8);
+                    if (!q8.sparse) vw = rotated_octet(q8.v, q8.cs, ce, n_kv, kvh, d8);
+                } else if (q8.k8v5) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
                     const auto* kb = kv_head(reinterpret_cast<const block_q8_0_kv*>(c8.k), c8.cs, ce, n_kv, kvh,
                                              (int64_t) (kv8_key_bytes(HD) / sizeof(block_q8_0_kv))) + d8 / 32;
@@ -394,7 +411,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
     if (first_c0 >= hi_max) return;   // a split past every row's cells: the merge reads none of its rows
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
     const int pre = (int) i64_max(0, i64_min((int64_t) CHUNK, own - first_c0));
-    if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) load_kv(first_c0, hi_max, 0, pre);
+    if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) load_kv(first_c0, hi_max, 0, pre, boundary);
     pdl_wait();
     for (int idx = tid; idx < R * HD; idx += 128) {
         const int i = idx / HD, d = idx - i * HD, m = m0 + i;
@@ -409,14 +426,19 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
     float acc2[HD / 16][4], rmr[2] = {kNeg, kNeg}, rlr[2] = {0.0f, 0.0f};   // two tiles: a warp's rows g, g + 8 of its tile
 #pragma unroll
     for (int n = 0; n < HD / 16; ++n) acc2[n][0] = acc2[n][1] = acc2[n][2] = acc2[n][3] = 0.0f;
+    const int last_cut = hybrid_cache ? journal.boundary(own + T - 1) : 0;
     for (int chunk = blockIdx.x; chunk < n_chunks; chunk += gx) {
         const int64_t c0 = (base + chunk) * CHUNK;
         if (c0 >= hi_max) break;   // past every row's cells
+        // Only the transition band of a verification window straddling a seal
+        // has two views. A row sees the same one as single-token decoding.
+        const bool transition = hybrid_cache && c0 >= boundary && c0 < last_cut;
+        for (int pass = 0; pass <= int(transition); ++pass) {
         if (staged) commit();
-        else load_kv(c0, hi_max, chunk == (int) blockIdx.x ? pre : 0, CHUNK);   // the first chunk's earlier cells are in
+        else load_kv(c0, hi_max, !pass && chunk == (int) blockIdx.x ? pre : 0, CHUNK, pass ? last_cut : boundary);
         staged = false;
         __syncthreads();
-        if (!q8.k8v5 && chunk + gx < n_chunks) {   // the chunk after this one, in flight while this one is computed
+        if (!q8.k8v5 && !q8.rotated && chunk + gx < n_chunks) {   // the chunk after this one, in flight while this one is computed
             const int64_t c02 = (base + chunk + gx) * CHUNK;
             if (c02 < hi_max) {
                 fetch(c02, hi_max);
@@ -528,6 +550,29 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                 ss[16 * j + g + 8][nc * 8 + 2 * c + 1] = s4[3];
             }
             __syncthreads();
+            // Only the 256-wide target uses this layout. Decide for each query independently;
+            // a neighbouring row may require a V load, but it cannot change the mask.
+            if constexpr (HD == 256 && NTL == 1 && I8 && !F4) {
+                if (q8.sparse) {
+                    bool need = false;
+                    for (int i = warp; i < R; i += 4) {
+                        const int64_t hi = rhi[i];
+                        float mx = ss[i][lane];
+#pragma unroll
+                        for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                        const bool skip = rotated::negligible(c0, CHUNK, hi, mx, rm[i]);
+                        if (skip) ss[i][lane] = -INFINITY;
+                        need |= !skip && c0 < hi;
+                    }
+                    if (!__syncthreads_or(need)) continue;
+                    for (int j = tid; j < CHUNK * (HD / 8); j += 128) {
+                        const int row = j / (HD / 8), d = (j % (HD / 8)) * 8;
+                        if (c0 + row < hi_max)
+                            *reinterpret_cast<uint4*>(&vs[row][d]) = rotated_octet(q8.v, q8.cs, c0 + row, n_kv, kvh, d);
+                    }
+                    __syncthreads();
+                }
+            }
             // each row: the chunk's max over its cells, p = exp2(s - max') there (0 elsewhere), the running {max, sum}
             for (int i = warp; i < R; i += 4) {
                 if (c0 >= tile_hi[i / 16]) continue;
@@ -536,7 +581,10 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                 for (int u = 0; u < CHUNK / 32; ++u) {
                     const int cc = lane + 32 * u;
                     const int64_t pos = c0 + cc;
-                    pv[u] = row_vis(r, (m0 + i) / G, pos, rlo[i], rhi[i], own) ? ss[i][cc] : -INFINITY;
+                    const int t = (m0 + i) / G;
+                    const int offset = transition && r.tree_mask && t < T ? __popc(r.tree_mask[t]) - 1 : t;
+                    const bool visible = !transition || (journal.boundary(own + offset) == last_cut) == (pass != 0);
+                    pv[u] = visible && row_vis(r, t, pos, rlo[i], rhi[i], own) ? ss[i][cc] : -INFINITY;
                     mx = fmaxf(mx, pv[u]);
                 }
 #pragma unroll
@@ -594,6 +642,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
             }
         }
         __syncthreads();   // the shared tiles are free for the next chunk
+        }
     }
     if constexpr (NTL == 2) {
         const int j = warp >> 1, dh = warp & 1;
@@ -960,6 +1009,23 @@ __global__ void __launch_bounds__(PNW * 32) prompt_k8v5_kernel(const IO* __restr
     for (int ti = 0; ti < n_tiles; ++ti) {
         const int64_t c0 = (int64_t) ti * PBN;
         __syncthreads();   // the previous tile is consumed (and the query tile is written)
+        const auto expand = [&](bool value) {
+            for (int i = tid; i < PBN * (HD / 8); i += PNW * 32) {
+                const int r = i / (HD / 8), d = (i % (HD / 8)) * 8;
+                uint4 v = make_uint4(0, 0, 0, 0);
+                if (c0 + r < cells) {
+                    const auto* src = value ? q8.v : q8.k;
+                    if (q8.journal.tile) v = hybrid::load8<HD>(q8.journal, src, q8.cs, kvh, int(c0 + r), d,
+                                                               q8.journal.shape(HD).boundary(pos0), value);
+                    else v = rotated_octet(src, q8.cs, c0 + r, n_kv, kvh, d);
+                }
+                *reinterpret_cast<uint4*>(value ? &sm.v[r][d] : &sm.k[r][d]) = v;
+            }
+        };
+        if (q8.rotated) {
+            expand(false);
+            if (!q8.sparse) expand(true);
+        } else {
         // the cells' K and V blocks decoded to fp16 tiles (K's Q8_0 code x scale; V's Q5_1 d*code + m). One 32-value
         // block per item, so its header (scale, min, fifth bits) is read once for all 32 values.
         constexpr int KBLK = HD / K8V5_BLOCK;
@@ -996,6 +1062,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_k8v5_kernel(const IO* __restr
                     __floats2half2_rn(vd * (float) code0 + vm, vd * (float) code1 + vm);
             }
         }
+        }
         __syncthreads();
 
         // S = Q K^T for the warp's 16 rows and the tile's 32 cells (four 8-cell tiles)
@@ -1013,6 +1080,26 @@ __global__ void __launch_bounds__(PNW * 32) prompt_k8v5_kernel(const IO* __restr
                 mma16816(s[n], a0, a1, a2, a3, b0, b1);
                 mma16816(s[n + 1], a0, a1, a2, a3, b2, b3);
             }
+        }
+        if (q8.sparse) {
+            bool load = false;
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int64_t pos = e ? pos_b : pos_a;
+                float mx = kNeg;
+#pragma unroll
+                for (int n = 0; n < PBN / 8; ++n)
+                    mx = fmaxf(mx, fmaxf(s[n][2 * e], s[n][2 * e + 1]));
+                const bool skip = rotated::negligible(c0, PBN, pos0 + pos + 1, quad_max(mx) * kScaleLog2, e ? m_b : m_a);
+                load |= pos < T && !skip;
+                if (skip) {
+#pragma unroll
+                    for (int n = 0; n < PBN / 8; ++n) s[n][2 * e] = s[n][2 * e + 1] = -INFINITY;
+                }
+            }
+            if (!__syncthreads_or(load)) continue;
+            expand(true);
+            __syncthreads();
         }
         // mask and online softmax: thread holds rows ra (s[n][0..1]) and rb (s[n][2..3])
         float mx_a = m_a, mx_b = m_b;
@@ -1735,7 +1822,7 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
     const cudaStream_t st = (cudaStream_t) stream;
     const __nv_bfloat16* qb = reinterpret_cast<const __nv_bfloat16*>(q);
     __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(out);
-    if (q8.k8v5) {
+    if (q8.k8v5 || q8.rotated) {
         launch_prompt_k8v5(qb, q8, n_head, n_kv, pos0, T, ob, st);
         return;
     }
@@ -1755,7 +1842,7 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
-    if (q8.k8v5) {
+    if (q8.k8v5 || q8.rotated) {
         launch_prompt_k8v5(q, q8, n_head, n_kv, pos0, T, out, st);
     } else if (q8.k) {
         const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0);

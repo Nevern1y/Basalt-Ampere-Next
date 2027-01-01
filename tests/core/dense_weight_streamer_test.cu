@@ -3,6 +3,7 @@
 // steady-state prefetch efficiency, out-of-order / mid-pass abort recovery, partial-range begin_pass,
 // forced OOM rollback, and multi-cycle lifecycle leak freedom.
 #include "basalt/core/dense_weight_streamer.hpp"
+#include "basalt/core/phase_budget.hpp"
 
 #include <cuda_runtime.h>
 
@@ -123,6 +124,8 @@ void test_ring_parity_and_prefetch(int dev, cudaStream_t s, uint32_t* d_bad) {
         // Warm one pass first, then reset stats to inspect steady-state hits.
         for (int pass = 0; pass < 8; ++pass) {
             if (pass == 1) sm.reset_stats();
+            const auto before = sm.stats().bytes_transferred;
+            if (pass % 2) sm.prefetch_pass();   // neural round, alternating with a skipped launch
             sm.begin_pass();
             int i = 0;
             while (i < 24) {
@@ -146,6 +149,8 @@ void test_ring_parity_and_prefetch(int dev, cudaStream_t s, uint32_t* d_bad) {
                     ++i;
                 }
             }
+            check(sm.stats().bytes_transferred - before == plan.host_streamed_bytes && !sm.stats().wasted_prefetch_bytes,
+                  "a pass after either a neural prefetch or a pause transfers each weight exactly once");
         }
         const uint32_t bad = read_bad(d_bad, s);
         const auto st = sm.stats();
@@ -308,6 +313,42 @@ void test_fragmented_loan(int dev, cudaStream_t st, uint32_t* bad) {
           "no extra transfer or graph invalidation on the second window");
     check(sm.reclaim_if_needed(20 * kMiB - 1, 0) == cudaSuccess && sm.loan_bytes() == 16 * kMiB,
           "one byte of pressure releases the last rounded allocation only");
+    // The working set contracts as the first pages are given back. The second
+    // reading is still short, although the charged bytes suggested a fit.
+    uint64_t missing = 0;
+    const auto moving = [&] {
+        const uint64_t free = sm.loan_bytes() == 16 * kMiB ? 10 : sm.loan_bytes() == 12 * kMiB ? 11 : 12;
+        return PhaseBudget{free * kMiB, 8 * kMiB};
+    };
+    {
+        ScopedStreamWeight first(&sm, 0, nullptr, st);
+        check(sm.reclaim_for_growth(16 * kMiB, 4 * kMiB, moving, missing) == cudaErrorNotReady &&
+                  sm.loan_bytes() == 16 * kMiB, "a live consumer prevents partial returns");
+    }
+    check(sm.reclaim_for_growth(16 * kMiB, 4 * kMiB, moving, missing) == cudaSuccess && !missing &&
+              sm.loan_bytes() == 8 * kMiB, "KV remeasures actual room and keeps the unneeded loan prefix");
+    // A per-map reserve refusal survives a stale, optimistic preflight. Release exactly
+    // one rounded region, remeasure, and invalidate the captured addresses only once.
+    const auto epoch = sm.generation();
+    int samples = 0;
+    const auto fits = [&] { ++samples; return PhaseBudget{12 * kMiB, 8 * kMiB}; };
+    {
+        ScopedStreamWeight held(&sm, 0, nullptr, st);
+        check(sm.reclaim_for_growth(16 * kMiB, 4 * kMiB, fits, missing, 1) == cudaErrorNotReady &&
+                  sm.loan_bytes() == 8 * kMiB && sm.generation() == epoch, "late reserve miss cannot revoke an active lease");
+    }
+    samples = 0;
+    check(sm.reclaim_for_growth(16 * kMiB, 4 * kMiB, fits, missing, 1) == cudaSuccess && !missing && samples == 2 &&
+              sm.loan_bytes() == 4 * kMiB && sm.generation() == epoch + 1, "one-byte late reserve miss retires one region before remap");
+    const auto stuck = [] { return PhaseBudget{12 * kMiB - 1, 8 * kMiB}; };
+    check(sm.reclaim_for_growth(16 * kMiB, 4 * kMiB, stuck, missing) == cudaSuccess && missing == 1 && !sm.loan_bytes(),
+          "persistent one-byte shortage refuses only after all revocable regions are gone");
+    sm.begin_pass();
+    for (const auto& d : descs) {
+        ScopedStreamWeight w(&sm, d.id, nullptr, st);
+        check(launch_verify(w.get(), d.bytes, d.id + 7, bad, st), "ring access after a refused growth");
+    }
+    check(read_bad(bad, st) == 0, "refused growth leaves the DMA ring and every weight usable");
 }
 
 void test_sparse_leases(int dev, cudaStream_t st, uint32_t* bad) {

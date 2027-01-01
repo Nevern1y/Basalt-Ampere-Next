@@ -529,8 +529,8 @@ class Service(ServiceThink):
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
             self.engine.restart(tries=tries) if tries else self.engine.restart()
             # A successful READY is not enough if a worker ignored a precision setting on (re)load.
-            if self.launch_plan and self.dialect.name == "museglimmer":
-                for key in ("kv", "atx_activations"):
+            if self.launch_plan and (self.dialect.name == "museglimmer" or "attention" in self.launch_plan):
+                for key in ("kv", "atx_activations", "dense_prefill", "attention"):
                     expected = self.launch_plan.get(key)
                     if expected and self.engine.info.get(key) != expected:
                         self.engine.close()
@@ -1295,6 +1295,8 @@ class Service(ServiceThink):
             width = info.get("spec")
             actual = {k: info.get(k) for k in ("kv", "kv_resident", "drafter", "expert_slots", "ram_experts_mib", "pool_workers")}
             actual.update((k, info[k]) for k in ("atx_activations", "swa_kv", "kv_group", "attention", "lossy", "verify_rows",
+                                                "dense_prefill", "dense_tier", "dense_attn", "dense_input", "dense_spec",
+                                                "kv_recent", "kv_tail", "kv_sink", "host_kv_bytes",
                                                 "gpu_weight_bytes", "host_weight_bytes", "host_embedding_bytes",
                                                 "host_selector_bytes") if k in info)
             if width in (0, 1) or actual.get("drafter") in ("off", ""):

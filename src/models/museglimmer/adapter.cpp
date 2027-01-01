@@ -68,17 +68,32 @@ public:
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
     int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool ? kMaxSlots : 1; }
-    // --kv: attention caches as fp16 (default), fp8, int8 or nvfp4; --spec, --suffix-draft, --draft-log: drafter windows
+    // --kv chooses the attention profile. --spec, --suffix-draft, --draft-log control proposal windows.
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (a == "--kv") {
             o.kv = args.next("--kv");
+        } else if (a == "--drafter") {
+            const std::string_view mode = args.next("--drafter");
+            if (mode != "lookup" && mode != "dflash2") {
+                basalt::log::error("basalt museglimmer", "--drafter: lookup or dflash2");
+                code = 2;
+            } else {
+                o.lookup_only = mode == "lookup";
+                o.require_dflash = !o.lookup_only;
+            }
+        } else if (a == "--dense-prefill") {
+            o.dense_prefill = args.next("--dense-prefill");
+            if (o.dense_prefill != "int8" && o.dense_prefill != "fp16") {
+                basalt::log::error("basalt museglimmer", "--dense-prefill: fp16 or int8");
+                code = 2;
+            }
         } else if (a == "--atx-activations") {
             o.atx_activations = args.next("--atx-activations");
             if (o.atx_activations != "fp16" && o.atx_activations != "int8") {
                 basalt::log::error("basalt museglimmer", "--atx-activations: fp16 or int8");
                 code = 2;
             }
-        } else if (a == "--spec" || a == "--suffix-draft") {
+        } else if (a == "--spec" || a == "--suffix-draft" || a == "--kv-resident") {
             const std::string_view raw = args.next(a.c_str());
             int n = 0;
             const auto end = raw.data() + raw.size();
@@ -86,6 +101,8 @@ public:
             if (parsed.ec != std::errc{} || parsed.ptr != end || n < 0) {
                 basalt::log::error("basalt museglimmer", "%s needs a non-negative integer", a.c_str());
                 code = 2;
+            } else if (a == "--kv-resident") {
+                o.kv_resident = n;
             } else if (a == "--spec") {
                 o.spec = n;
                 o.spec_given = true;
@@ -105,10 +122,27 @@ public:
     int planned_spec(const program::CommonOptions& o) const override { return o.spec >= 2 ? o.spec : 0; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (o.kv.empty()) o.kv = "fp16";
-        if (o.kv != "fp16" && o.kv != "fp8" && o.kv != "int8" && o.kv != "nvfp4") {
-            basalt::log::error("basalt museglimmer", "--kv %s: the attention caches are fp16 (the default), fp8, int8 or nvfp4", o.kv.c_str());
+        const bool tiered = o.kv == "hybrid-kvarn4-lsa";
+        const bool hybrid = o.kv == "hybrid-kvarn4" || o.kv == "hybrid-kvarn3-qjl" || tiered;
+        if (hybrid) o.single_gpu_pack = true;
+        if ((tiered && o.max_running > 1) || (o.kv_resident && (!tiered || o.kv_resident < 4096 || o.kv_resident % 128 ||
+                o.kv_resident > (o.max_context ? o.max_context : kDefaultContext)))) {
+            basalt::log::error("basalt museglimmer", "--kv-resident requires hybrid-kvarn4-lsa, one slot and 4096..context in groups of 128");
             return 2;
         }
+        if (tiered && !o.max_running && o.batch > 1) o.batch = 1;
+        if (hybrid || o.kv == "rotated" || o.kv == "rotated-lsa" || o.kv == "fp16-lsa") {
+            o.lossy.push_back({"--kv=" + o.kv, "experimental " + o.kv + " attention; logits and tokens may change"});
+        } else if (o.kv != "fp16" && o.kv != "fp8" && o.kv != "int8" && o.kv != "nvfp4") {
+            basalt::log::error("basalt museglimmer", "--kv %s: fp16 (default), fp8, int8, nvfp4, rotated, rotated-lsa, fp16-lsa, hybrid-kvarn4, hybrid-kvarn4-lsa or hybrid-kvarn3-qjl", o.kv.c_str());
+            return 2;
+        }
+        if (!o.dense_prefill.empty() && o.atx_activations == "int8") {
+            basalt::log::error("basalt museglimmer", "--dense-prefill requires A16 decode; remove --atx-activations int8");
+            return 2;
+        }
+        if (o.dense_prefill == "int8")
+            o.lossy.push_back({"--dense-prefill=int8", "prompt gate/up only: INT8 may change the prefix and generated tokens"});
         if (o.atx_activations == "int8")
             o.lossy.push_back({"--atx-activations=int8", "quantizes rotated activations except global Q/gate/K/V; logits and tokens may change"});
         core::ModelFile file;
@@ -117,7 +151,15 @@ public:
         const auto* size = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
         const auto* native = kv ? kv->get("museglimmer.native_gguf") : nullptr;
         const int block = size ? std::min(kRows, (int) size->num()) : 0;
-        const bool lookup_only = !block && o.suffix_draft_given && o.suffix_draft > 0;
+        if (o.require_dflash && (!block || !o.spec_oracle.empty() || (o.spec_given && o.spec < 2))) {
+            basalt::log::error("basalt museglimmer", "--drafter dflash2 requires a neural companion and --spec >= 2");
+            return 2;
+        }
+        if (o.lookup_only && (!o.suffix_draft || (o.spec_given && o.spec < 2))) {
+            basalt::log::error("basalt museglimmer", "--drafter lookup needs suffix lookup and a verification window of at least 2");
+            return 2;
+        }
+        const bool lookup_only = o.lookup_only || (!block && o.suffix_draft_given && o.suffix_draft > 0);
         const int limit = lookup_only || (native && native->b) ? kRows : kTreeNodes;
         if (o.spec_given && (o.spec < 0 || o.spec > limit)) {
             basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d for this target", o.spec, limit);
@@ -128,7 +170,7 @@ public:
             const auto* fc = tensors ? tensors->get("dflash.fc.0.weight") : nullptr;
             const auto* type = fc ? fc->get("type_id") : nullptr;
             // An ATX drafter competes with the target for resident pages. Never enable it implicitly.
-            o.spec = lookup_only ? kRows : type && type->num() == atx::ait2 ? 0 : block;
+            o.spec = lookup_only ? kRows : !o.require_dflash && type && type->num() == atx::ait2 ? 0 : block;
         }
         if (o.spec >= 2 && !block && !lookup_only && o.spec_oracle.empty()) {
             basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);

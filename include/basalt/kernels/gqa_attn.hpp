@@ -15,6 +15,7 @@
 //                     summed in fp16 per 32-cell tile.  Online softmax and the output in fp32.
 #pragma once
 
+#include "basalt/core/hybrid_kv.hpp"
 #include "basalt/kernels/kv_k8v5.cuh"
 #include "basalt/kernels/window_segs.hpp"
 
@@ -40,9 +41,13 @@ struct KvInt8 {
     bool fp4 = false;
     /// K8V5 instead: `k`/`v` point at block_q8_0_kv / block_q5_1_kv rows (kv_k8v5.cuh), `ks`/`vs` null.
     bool k8v5 = false;
+    // Inline rotated::Block rows. No side planes or expansion workspace.
+    bool rotated = false, sparse = false;
+    bool turned_values() const { return k8v5 || rotated; }
     /// Bytes from one cell to the next in every buffer of this cache, the fp16 one too (`k` null): a sequence's caches in
     /// one range, a position's cells side by side (core::PooledKv). 0: each buffer holds its cells alone.
     int64_t cs = 0;
+    core::HybridKvView journal{};
 };
 /// Bytes of a run of `values` cache values' codes, and of their scales, in either quantized format.
 constexpr size_t kv_code_bytes(size_t values, bool fp4) { return fp4 ? values / 2 : values; }

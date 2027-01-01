@@ -107,12 +107,21 @@ public:
             if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
             // A different activation precision changes the cached residuals even when the KV cell width agrees.
             if (!o.atx_activations.empty()) {
-                text += " atx-v1 " + o.atx_activations + " kv " + o.kv + " attention full";
+                text += " atx-v1 " + o.atx_activations + " kv " + o.kv;
+                text += o.kv == "hybrid-kvarn4-lsa" ? " attention adaptive-lsa" :
+                        o.kv.ends_with("-lsa") ? " attention bounded-lsa" : " attention full";
                 if (o.atx_activations == "int8") {
                     text += " global-qgkv-fp16";
                     if (o.kv == "int8") text += " kv-g32";
                 }
             }
+            if (o.kv.starts_with("hybrid-kvarn")) {
+                text += " dense-journal-v1 " + o.kv + " " + std::to_string(model_.desc().sealed_resident);
+                if (const int n = model_.desc().native_kv_rows) text += " native-prefix " + std::to_string(n);
+                if (model_.desc().sealed_resident) text += " " + std::to_string(o.max_context);
+            } else if (o.kv == "rotated" || o.kv.ends_with("-lsa")) text += " dense-kv-v1 " + o.kv;
+            if (o.dense_prefill == "int8") text += " prefill-gate-up-i8-v1";
+            if (model_.desc().dense_input == "stq-int8") text += " stq-int8-v1";
             const uint64_t identity = basalt::core::conversation_store_hash_file(
                 o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
             std::string de;
@@ -173,7 +182,24 @@ public:
             basalt::log::info("basalt profile", "checkpoint and warmup_us=%lld", core::window_trace::us(start, Clock::now()));
         // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
         if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
-        std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
+        const auto words = sessions_[0]->info_words();
+        if (!model_.desc().dense_input.empty()) {
+            const auto& input = model_.desc().dense_input;
+            const char* prefill = input.c_str();
+            const std::string spec = o.plan_drafter.empty() ? "off" : o.plan_drafter + "+exact";
+            const bool custom = input != "fp16" && input != "stq-fp16" && input != "native";
+            const bool exact = o.kv == "fp16" && !custom;
+            const char* tier = exact ? "exact" : custom ? "custom" : o.kv.starts_with("hybrid-kvarn4") ? "balanced" :
+                               o.kv == "hybrid-kvarn3-qjl" ? "compact" : "custom";
+            const char* attn = o.kv == "hybrid-kvarn4-lsa" ? (model_.desc().host_kv_bytes ? "full+adaptive-lsa" : "full(lsa-standby)") :
+                               o.kv.ends_with("-lsa") ? "bounded-lsa" : "full";
+            const char* zones = o.kv == "hybrid-kvarn3-qjl" ? " (sink=128 fp16, tail=2048 fp16)" :
+                                o.kv.starts_with("hybrid-kvarn4") ? " (sink=128 fp16, tail=4096 fp16)" : "";
+            basalt::log::info("dense-policy", "tier=%s | kv=%s%s | attn=%s | prefill=%s | spec=%s", tier, o.kv.c_str(), zones, attn, prefill, spec.c_str());
+            std::printf("INFO dense_tier=%s dense_attn=%s dense_input=%s dense_spec=%s\n", tier, attn, prefill, spec.c_str());
+            if (const int n = model_.desc().native_kv_rows) std::printf("INFO kv_native_rows=%d\n", n);
+        }
+        std::printf("INFO %s%s\n", (identity_words() + words).c_str(),
                     sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1" : "");
         kv_ceiling_note();
         // A client can request metrics immediately after READY, before the first STATS reply.
@@ -1015,7 +1041,8 @@ public:
     void decode_state_begin() {
         draws_ = (uint64_t) reply_drawn();
         n_draft_ = 0;
-        hybrid_drafts_ = false;
+        if (!ppl && max_window() > 1)
+            timed_.enable(rt_.session(), runtime_.o.reproducible, hist_n, req_logprobs, gguard && gguard->on());
         drafts_.assign((size_t) max_window(), 0);
         conf_.assign((size_t) max_window(), 0.0f);
         sbuf_.assign((size_t) max_window(), 0);
@@ -1056,6 +1083,14 @@ public:
     // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
     // expects more tokens per ms from it
     void lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+        if (timed_.source) {
+            if (!first_window && timed_.arm == TimedDraft::Arm::Lookup) {
+                from_sfx = true;
+                T = (int) std::min<int64_t>(timed_.width, most_rows());
+                sfx_match = timed_.copy.match;
+            }
+            return;
+        }
         if (!rt_.sfx || first_window || ppl != nullptr) return;
         const int most = (int) std::min<int64_t>(max_window(), most_rows());
         if (most < 2) return;
@@ -1123,7 +1158,6 @@ public:
         return history_.data();
     }
     void upload_history(int) {}
-    void mark_before_run() {}
     bool run_window(int T, int e0, int&) {
         basalt::model::DecodeRequest d;
         d.tokens = window.data();
@@ -1195,11 +1229,13 @@ public:
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
-    bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch) {
+    bool draft_next(int T, int a, int e0, Clock::time_point verify, bool grammar_window, bool will_draft, After& after_launch) {
         // The next launch invalidates the proposal. Calibrate only the path just visited,
         // not terminal tails or nodes whose parents the target never reached.
         typed_window_ = false;
-        if (ppl == nullptr && !grammar_window && rt_.session().streamed_verification()) {
+        if (timed_.source && timed_.start != Clock::time_point{} && will_draft) {
+            paid_ms_ = timed_.finish(rt_.session(), rt_.sfx ? &*rt_.sfx : nullptr, verify, T, a - e0 + 1, draft_log_);
+        } else if (ppl == nullptr && !grammar_window && rt_.session().streamed_verification()) {
             if (own_drafts_ && tree_ && T > 1) {
                 price_tree(rt_.session(), *rt_.policy, *tree_, T, max_new - produced_n, most_rows(), proposal_start_, !will_draft);
                 rt_.policy->observe_tree(*tree_, T, outv.data(), a, !will_draft);
@@ -1213,11 +1249,18 @@ public:
         tree_ = nullptr;
         evidence_ = {};
         n_draft_ = 0;
-        hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         if (capture) proposal_start_ = Clock::now();
-        // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
-        if (rt_.sfx && !grammar_window && a >= e0 && (!hist_n || !rt_.session().streamed_verification())) {
+        int n = drafts_ahead(T, max_window());
+        if (timed_.source) {
+            const int emitted = a - e0 + 1;
+            n = timed_.plan(rt_.session(), *rt_.policy, rt_.sfx ? &*rt_.sfx : nullptr, outv.data() + e0, emitted, sbuf_.data(),
+                            std::min<int64_t>(max_new - produced_n - emitted, runtime_.o.max_context - p - a - 1));
+            if (!n) {
+                after_launch();
+                return true;
+            }
+        } else if (rt_.sfx && !grammar_window && a >= e0 && (!hist_n || !rt_.session().streamed_verification())) {
             int pre_match = 0;
             const bool streamed = rt_.session().streamed_verification();
             const auto evidence = streamed ? rt_.sfx->evidence_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data())
@@ -1232,7 +1275,6 @@ public:
                 return true;
             }
         }
-        const int n = drafts_ahead(T, max_window());
         bool hooked = false;
         const std::function<void()> hook = [&] { hooked = true; after_launch(); };
         rt_.session().set_draft_launch_hook(&hook);
@@ -1253,7 +1295,7 @@ public:
         }
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
         // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1 && !is_tree_draft()) {
+        if (!timed_.source && rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1 && !is_tree_draft()) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
             if (joint >= 0.60) {
@@ -1264,7 +1306,6 @@ public:
                     const float q = (float) rt_.policy->lookup_rate(tail_match);
                     for (int j = 0; j < ext; ++j) conf_[(size_t) (n_draft_ + j)] = q;
                     n_draft_ += ext;
-                    hybrid_drafts_ = true;
                 }
             }
         }
@@ -1281,9 +1322,10 @@ public:
     bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
     bool window_cold() const { return rt_.session().window_cold(); }
     void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
-        if (ppl != nullptr || (rt_.session().streamed_verification() && produced_n >= max_new)) return;
+        if (ppl != nullptr || ((timed_.source || rt_.session().streamed_verification()) && produced_n >= max_new)) return;
         const basalt::model::ModelSession& s = rt_.session();
-        const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
+        const double ms = timed_.source ? paid_ms_ : s.window_cold() ? 0.0 :
+            std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
         if (typed_window_ || (!window_conf_.empty() && window_conf_.front() > 1.5f)) {
             rt_.policy->observe_cost(T, ms);
         } else if (!from_grammar) {
@@ -1424,13 +1466,14 @@ private:
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
     bool own_drafts_ = false;
-    bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
     spec::DraftProposal* tree_ = nullptr;
     spec::SuffixDrafter::Evidence evidence_;
     Clock::time_point proposal_start_{};
+    TimedDraft timed_;
+    double paid_ms_ = 0;
     bool typed_window_ = false;
     FILE* draft_log_ = nullptr;
     basalt::model::ModelSession::ExpertCounts counts0_;
@@ -1470,6 +1513,7 @@ bool SessionRuntime::swap_out(int b) {
         sl.n_dr = 0;
         sl.proposal_start = {};
     }
+    sl.timed = {};
     sl.swapped = true;
     ++preempted_total_;
     basalt::log::info("basalt serve", "KV pool: slot %d preempted at %lld positions, its cells in RAM (%s)", b, (long long) sl.p,
@@ -1801,6 +1845,7 @@ Flow SessionRequest::read_to(int64_t to) {
             if (to == turn_at && !geni && !ppl && req_score < 0 && req_reply < 0 && !gs.beside && !rt_.batch_running() &&
                 rt_.o.prompt_cache >= 2 && rt_.check_pool >= 2 &&
                 rt_.checks.size() + 1 < std::min((size_t) rt_.o.prompt_cache, rt_.check_pool)) {
+                pr.spare_checkpoints = (int) (std::min((size_t) rt_.o.prompt_cache, rt_.check_pool) - rt_.checks.size() - 1);
                 pr.checkpoint = [this](int64_t done) {
                     if (runtime_.halted()) return true;
                     if (!rt_.checkpoint_at(done, ConvCheckpoint::kPeriodic, ids32.data())) return false;

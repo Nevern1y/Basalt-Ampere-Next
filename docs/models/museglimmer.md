@@ -23,9 +23,13 @@ python launch.py --model Compact.basalt --gpu 0 --max-context 65536 --max-runnin
 `--kv int8` compresses the attention cache, not the inputs to the projections. `--atx-activations int8`
 quantizes the rotated inputs in both prompt and decode, except for the shared Q, gate, K and V input to
 global attention. That input stays in FP16 even when the resulting keys and values are stored in INT8.
-The library's **Muse Glimmer KV** and **ATX activations** controls are independent. Either option can
+The library's **Dense KV** and **ATX activations** controls are independent. Either option can
 change logits and generated tokens. Keep both at FP16 for accuracy-sensitive work.
 Check the registered plan and the settings **at load**; use **Model default** for other families.
+For all-ATX targets, `--dense-prefill int8` changes only the rotated gate/up input on prompt tiles.
+Attention and down projections, short decode-path prefixes, and all verification rows retain A16.
+Do not combine it with `--atx-activations int8`, which also changes decoding. Prefixes from these
+modes cannot be exchanged. Use `--dense-prefill fp16` or omit both overrides for the original arithmetic.
 On a small card, the useful speed depends on free VRAM and how much of the context is already occupied.
 
 A [companion](../model-file/museglimmer.md#optional-atx-dflash-2-companion) adds the neural drafter without
@@ -34,6 +38,20 @@ verification with at most 16 rows including the anchor. The drafter defaults to 
 weights out of VRAM to make generation slower. The native worker can also try repeats without a companion:
 `bin/basalt --serve --model Compact.basalt --gpu 0 --max-context 65536 --max-running 1 --spec 8 --suffix-draft 3`.
 With `--spec 0` neither source proposes tokens. To revert, select the standalone target and FP16 defaults.
+
+`launch.py --dense-draft lookup` (native `--drafter lookup`) uses history even with a companion and does not load
+its weights. `--dense-draft auto` estimates both placements before launch. It prefers history if the companion is
+absent, shrinks the automatic context, adds host spill or exceeds the estimated budget. This is an admission
+heuristic, not a speed prediction. `--dense-draft dflash2` requires a companion. These explicit choices use
+16 verification rows unless `--spec 2..16` is supplied. Omit `--dense-draft` when disabling speculation.
+
+For a single ATX request, the worker can pause neural proposals and try them again
+if measured time per emitted token favors a plain pass. Transfer bytes break close ties. A pause keeps the
+loaded weights and updates the draft context; it does not free the companion's VRAM. A resident target or a
+global KV footprint at least as large as a transfer pass triggers a plain timing sample. Conflicting repeats
+stop at the last prefix supported by a majority of matching sources. `--reproducible`, shared batches,
+grammar, logprobs and penalty histories keep their existing window rules. `--draft-log FILE` records eligible
+rounds as `G draft|copy|plain rows emitted milliseconds H2D_bytes` (streamed weights only).
 
 ### STQ packs
 
@@ -131,6 +149,8 @@ checkpoint packs. The 13 global layers grow with
 | `fp16` (default) | 13 KiB | 512 bytes |
 | `int8` | 6.9 KiB | 272 bytes: 256 signed codes, an FP16 scale per 64 channels (32 with INT8 ATX activations, using the same padding) |
 | `fp8` | 6.5 KiB | 256 bytes, unit-scale E4M3 |
+| `rotated`, `rotated-lsa` | 6.5 KiB | 256 bytes, mixed FP16/INT8/INT4 with a per-head rotation |
+| `fp16-lsa` | 13 KiB | 512 bytes, FP16, experimental sparse attention |
 | `nvfp4` | 3.7 KiB | 144 bytes: 128 bytes of E2M1 codes (two channels a byte) and 16 E4M3 scale bytes, a scale per 16 channels |
 
 `nvfp4` is Meta's recipe for the release (its model card and GETTING_STARTED: global layers NVFP4 in 1x16 blocks without a
@@ -140,6 +160,34 @@ group's scale is its largest magnitude divided by 6 rounded to E4M3, and each ch
 quantize the rings too. Every reader decodes the cells to fp16 tiles for the same attention: a decode window, a prompt chunk
 (the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
 quantized) and a tree window's kept path.
+
+`--kv rotated` is experimental. It keeps the window layers in FP16, rotates global Q/K/V independently per
+head, saves the largest magnitude in each group of 32 in FP16 and uses the largest rounding errors to choose
+which INT4 codes to refine to INT8. The gate runs after the inverse transform. No conversion or map is needed.
+`--kv rotated-lsa` adds query-dependent sparsity; `--kv fp16-lsa` isolates that choice without KV compression.
+Both score all keys. They omit the contribution of a historical value tile only when its scores are negligible
+relative to a retained score, protecting at least the first 128 and latest 256 positions. Ambiguous or short
+histories use full attention over the selected KV format. This is not a trained LSA index. These opt-in
+profiles can change outputs and are not accuracy or speed guarantees. Use `--kv fp16` for the original path.
+
+**Experimental single-GPU journals (opt in, not quality-certified).** `--kv hybrid-kvarn4` uses full attention,
+a head-wise rotation and [KVarN](https://arxiv.org/abs/2606.03458) dual-axis scaling. The first 128 and at least
+4,096 recent positions stay in FP16. Before the first seal (position 4,352 on ATX), attention uses the
+ordinary FP16 basis and tile order. Later queries rotate the original rows as needed, without changing
+a saved prefix. Older experimental journal snapshots are incompatible. The body takes 17,920 bytes per 128 positions per KV head,
+including scales. `--kv hybrid-kvarn3-qjl` shortens that tail to 2,048, uses 3-bit codes on both planes and adds a
+[one-bit residual sketch](https://arxiv.org/abs/2504.19874) to the key scores. It costs 16,128 bytes per page
+plus a query projection buffer. Both keep the local windows in FP16. The same group is never sealed from a future
+or rejected token. The packed layout is internal and is not interchangeable with other engines' journals.
+
+`--kv hybrid-kvarn4-lsa` allows host pages for one running session. The planner tries to avoid weight streaming;
+`--kv-resident N` explicitly caps the permanently resident **body**, in multiples of 128 from 4096. The FP16
+journal, index, bounded cache and one-layer prefill staging are additional. Until the cap is reached, attention
+is full. Prefill and the first global layer always use all keys. Other decode layers rank pages using rotated
+key extrema and half-page means. The selector protects high-mass prompt regions, keeps at least a quarter of
+sealed pages and returns to full attention on diffuse or uncertain scores. These scores are not a guarantee of
+retained attention mass. A fallback may read every host page over PCIe. Check `dense-policy` at startup and
+**At load** in the library. All three modes can change answers; `--kv fp16` is still the default.
 
 On ATX Compact, `--kv int8` reads prompt keys and values in tiles. Raising `--max-context` still costs
 space for the cache itself, but does not reserve another full-length FP16 copy of the active layer.
@@ -158,14 +206,21 @@ Between image requests, spare vision and unbacked KV capacity can cache packed p
 conversation or an image takes priority over those copies. Decode can reuse the prompt workspace. A short
 prompt takes back only the part it needs, so weights in the unused part can survive across turns without another
 transfer. The amount streamed per round therefore differs from the pinned weight size at startup.
+On a paging GPU, a streamed load can back additional projections with pinned RAM even for a short context.
+The engine targets one desktop reserve of reclaimable space, subject to whole matrices, staging costs and
+available host memory after the KV archive. The startup log reports the net reduction in permanent VRAM.
+The weights can stay on the card until other allocations need the space. A fully resident load stays resident.
 The cache can skip a large projection and fit a smaller one. Growth can return part of the cache without reloading
 all remaining projections. The engine does not lower the requested context or desktop reserve to hold more weights.
 
-On a single streamed PAIR1 slot, a fresh text prompt can share its last weight pass with the first decode row.
+On a single streamed PAIR1 or all-ATX slot, a fresh text prompt can share its last weight pass with the first decode row.
+ATX keeps the FP32 prompt inputs separate from the BF16 decode input, including when the sliding window wraps.
 That row still uses decode math, and the turn checkpoint still ends before it. Images, partial resumes, active
 neighbours, scoring and constrained requests retain separate passes. Compare **time to first token** and full request
 time, not the first decode timer alone. When several slots are already running, they share the available target
 rows and weight transfers without waiting to form a larger group.
+For long text on one GPU, spare prompt-cache entries can keep the prefix before the last question and, if space
+allows, a midpoint for edits. The end of the turn takes priority. `--prompt-cache 1` keeps only the turn.
 A short rewind within a slot also reuses the part of the drafter's context that is still in its rings. A slot restored
 from host memory rebuilds its draft context from the next input; it never borrows another conversation's drafts.
 

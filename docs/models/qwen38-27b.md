@@ -13,8 +13,12 @@ DFlash 2 block drafter ([z-lab/Qwen3.8-27B-DFlash2](https://huggingface.co/z-lab
 - Output head: QUASAR's BF16 head as FP8 rows (E4M3 codes, an FP32 scale per row), rounded once by the converter.
 - The MTP layer and the block drafter: BF16 projections as Q8_0; at load the block drafter's projections are rounded to
   NVFP4 (drafts only: the target model checks every draft). Vision: the BF16 tower, as stored.
-- The BF16 token embedding stays in page-locked RAM (2.4 GiB); everything else sits on the main card (16.0 GiB with
-  the block drafter, 14.0 GiB without a drafter).
+- The BF16 token embedding stays in page-locked RAM (2.4 GiB). Fully resident weights take 16.0 GiB on the card with
+  the block drafter, 14.0 GiB without it. On one card, projections that do not fit can stream from pinned RAM.
+  Decode reuses idle prompt buffers to avoid repeated transfers. With streamed weights, incoming prompts run between
+  decode rounds, not concurrently with them. Neither the weights nor the requested KV format change.
+- On one GPU, long text prompts can reuse a late chunk after an edit and a middle chunk when two spare checkpoints
+  fit. The turn end keeps its own slot. `--prompt-cache 1` disables these extra saves.
 
 Download it from [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) (`hf download jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt --local-dir models`),
 or build the same file yourself: [model file](../model-file/qwen38-27b.md). NVIDIA's NVFP4 checkpoint converts with the
@@ -38,6 +42,12 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   full 262,144 in int8. `--kv nvfp4` adds one int8 copy of a layer's positions that prompt chunks read (2 KiB per position
   of `--max-context`); it and `--kv k8v5` run on one card (a second card in either `gpu-mode` is refused with the reason) and
   not with `--kv-resident`. The start refuses a context that does not fit and names the free memory.
+- **Experimental dense profiles:** `--kv rotated` uses 32 KiB per target position, a head-wise rotation and
+  mixed FP16/INT8/INT4 cells. `--kv rotated-lsa` adds [bounded value-tile skipping](museglimmer.md#memory).
+  One GPU, no `--kv-resident`, no routed experts. Both can change tokens. MTP's own KV stays FP16.
+  `--kv hybrid-kvarn4` uses a [rotated journal](museglimmer.md#memory) with full attention, 128 FP16 sink
+  positions and at least 4,096 recent positions in FP16. Each sealed 128-position K/V record takes 35,072 bytes
+  per head, including scales. Same restrictions; the GDN state is not quantized.
 - **K/V streaming:** `--kv-resident N` (default 0, off) keeps each attention layer's first N positions on the card and the
   rest in page-locked RAM, so a context or slots whose cache does not fit the card still starts. Attention reads every
   position for every token, so each decoded token reads all positions past N over the bus: decode slows with every position

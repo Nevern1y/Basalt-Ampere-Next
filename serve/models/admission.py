@@ -87,12 +87,34 @@ def _muse_chunk(g):
     return 256 if g.get('native_gguf') else 2048
 
 
+def _journal(g, layers, context, tile, compact, resident):
+    dim, heads = g['attention.key_length'], g['attention.head_count_kv']
+    tail = 2048 if compact else 4096
+    hot = min(context, 128 + tail + 2 * tile)
+    pages = max(0, ((context - 1) // tile * tile - tail - 128) // 128)
+    record = 128 * dim * (7 if compact else 8) // 8 + 6 * (128 + dim) + (256 if compact else 0)
+    near = min(pages, resident // 128) if resident else pages
+    gpu = layers * heads * (4 * dim * hot + record * near)
+    if compact and pages:
+        gpu += 4 * dim * (dim + tile * g['attention.head_count'])
+    far = pages - near
+    if far:
+        cache = min(far, max(1, near // 4))
+        gpu += (far + cache * layers) * heads * record + 8 * layers * heads * pages * dim
+        gpu += 4 * (layers * (3 * pages + 2 * cache + 2 + 32 * dim) + pages * 128 + 64 * ((pages + 31) // 32)) + 256
+    return gpu, far * layers * heads * record
+
+
 def _cache(arch, g, layers, context, resident, kv='fp16'):
     """Device and pinned host state per slot, before device page rounding."""
     if arch in ('qwen35', 'qwen35moe'):
         recurrent = g.get('attention.recurrent_layers', ())
         full = layers - sum(recurrent) if len(recurrent) == layers else layers // g['full_attention_interval']
-        cell = full * g['attention.head_count_kv'] * g['attention.key_length'] * 4
+        if arch == 'qwen35' and kv == 'hybrid-kvarn4':
+            device, _ = _journal(g, full, context, 4096, False, 0)
+            return device + _state_bytes(g, layers - full), 0
+        pair = 2 if arch == 'qwen35' and kv in ('rotated', 'rotated-lsa') else 4
+        cell = full * g['attention.head_count_kv'] * g['attention.key_length'] * pair
         cells = min(context, resident or context)
         return cells * cell + _state_bytes(g, layers - full), context * cell if cells < context else 0
     window = min(context, g.get('attention.sliding_window', context))
@@ -109,11 +131,14 @@ def _cache(arch, g, layers, context, resident, kv='fp16'):
             elif kv == 'nvfp4':
                 cell = heads * (dim // 2 + dim // 16)
             else:
-                cell = heads * dim * (1 if kv == 'fp8' else 2)
+                cell = heads * dim * (1 if kv in ('fp8', 'rotated', 'rotated-lsa') else 2)
             cell = (cell + 15) // 16 * 16
-            swa = 2 * heads * dim if kv == 'nvfp4' else cell
+            swa = 2 * heads * dim if kv in ('nvfp4', 'rotated', 'rotated-lsa') else cell
             # A window plus one full prompt chunk, aligned to both 32- and 48-row tiles.
             ring = (g['attention.sliding_window'] + _muse_chunk(g) + 95) // 96 * 96
+            if kv.startswith('hybrid-kvarn'):
+                device, pinned = _journal(g, layers - local, context, _muse_chunk(g), kv == 'hybrid-kvarn3-qjl', resident)
+                return device + 2 * swa * ring * local, pinned
             return 2 * (swa * ring * local + cell * context * (layers - local)), 0
         if arch == 'inkling2':
             # loop_visits(), visit_cells() and session_bytes(): each pass has independent KV and convolution rings.
@@ -144,8 +169,19 @@ def _cache(arch, g, layers, context, resident, kv='fp16'):
 def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, vision_bytes, spec, kv, adapter,
              native_context, host_floor_mib):
     dense_stack = arch in ('qwen35', 'qwen35moe')
-    if args.kv_resident is not None and not dense_stack:
+    tiered = arch == 'museglimmer' and kv == 'hybrid-kvarn4-lsa'
+    if kv.startswith('hybrid-kvarn') and len(free) != 1:
+        raise Problem('unsupported_feature', 'Hybrid KV requires a single GPU')
+    if tiered and (args.max_running or 1) != 1:
+        raise Problem('unsupported_feature', 'Tiered KV requires one running slot')
+    if tiered and args.kv_resident and (args.kv_resident < 4096 or args.kv_resident % 128 or
+                                     (args.max_context and args.kv_resident > args.max_context)):
+        raise Problem('unsupported_feature', '--kv-resident must be 4096..context in groups of 128')
+    if args.kv_resident is not None and not (dense_stack or tiered):
         raise Problem('unsupported_feature', '--kv-resident is unavailable for this adapter')
+    if arch == 'qwen35' and kv in ('rotated', 'rotated-lsa', 'hybrid-kvarn4') and (
+            args.kv_resident or len(free) != 1 or g['attention.key_length'] != 256):
+        raise Problem('unsupported_feature', 'Rotated KV needs one dense Qwen GPU, 256-wide heads and no --kv-resident')
     if arch == 'qwen35moe' and args.gpu_mode:
         raise Problem('unsupported_feature', 'This expert stack requires a single GPU')
     if arch == 'glm5next' and spec >= 2 and (spec != 2 or not sizes.get('mtp/experts')):
@@ -164,7 +200,7 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
     if reserve is None:
         reserve = max(768, min(1536, min(free) // (8 if args.scenario == 'interactive' else 10)))
     flags = []
-    if dense_stack and args.kv_resident is not None:
+    if (dense_stack or tiered) and args.kv_resident is not None:
         flags += ['--kv-resident', str(resident)]
     if not single_slot:
         flags += ['--max-running', str(slots)]
@@ -223,13 +259,16 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
 
     def price(n, *, allow_streaming=True):
         state, pinned = _cache(arch, g, layers, n, resident, kv)
-        if muse and not split and kv != 'fp16':
+        if muse and not split and kv in ('fp8', 'int8', 'nvfp4'):
             # ATX carves the two planes from dead projection buffers. Older workers and mixed
             # layouts stage in the two FP32 embedding planes instead.
             pair = 4 * g['attention.head_count_kv'] * g['attention.key_length']
             idle = adapter.get('idle_stage_cells')
             reused = idle * pair if idle is not None else 8 * _muse_chunk(g) * g['embedding_length']
             state += max(0, n * pair - reused)
+        if arch == 'qwen35' and spec >= 2 and 'mtp.fc.weight' in tensors and 'dflash.fc.0.weight' not in tensors:
+            # MTP has an independent FP16 attention layer, even with compact target cells.
+            state += 4 * n * g['attention.head_count_kv'] * g['attention.key_length']
         # The shared pool guarantees one full context, not a full context per idle session.
         stack = weights + state * (1 if muse and not split else slots)
         costs = []
@@ -269,6 +308,8 @@ def _generic(args, arch, g, layers, sizes, tensors, free, fractions, available, 
         # unavoidable, start with the binary's own default. Explicit context sizes are never changed.
         if movable and native_context:
             context = max(context, min(native_context, g['context_length']))
+    if tiered and resident > context:
+        raise Problem('unsupported_feature', '--kv-resident exceeds the chosen context')
     costs, ram = price(context)
     return context, reserve, costs, ram, flags
 
@@ -277,6 +318,10 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
     arch, layers, experts = pack['arch'], pack['layers'], pack['experts']
     requested_kv = getattr(args, 'kv', None)
     requested_atx = getattr(args, 'atx_activations', None)
+    prefill = getattr(args, 'dense_prefill', None)
+    draft_mode = getattr(args, 'dense_draft', None)
+    if draft_mode and (arch != 'museglimmer' or (args.spec is not None and not 2 <= args.spec <= 16)):
+        raise Problem('unsupported_feature', '--dense-draft needs Muse Glimmer with a 2..16 row verification window')
     atx = pack.get('atx_activations') if arch == 'museglimmer' else None
     prefix = pack['prefix'] + '.'
     g = {k[len(prefix):]: v for k, v in meta['gguf_kv'].items() if k.startswith(prefix)}
@@ -330,10 +375,11 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
         if (args.short_read is not None or args.adapt_swaps is not None or args.queue_cost or args.vram_value
                 or args.dm_a3b or args.q8_index or args.ampere_top8 or args.no_branch_cache):
             raise Problem('unsupported_feature', 'This adapter has no local expert scheduler, verify reads or branch cache controls')
-        spec = defaults['spec'] if args.spec is None else args.spec
+        spec = (16 if draft_mode else defaults['spec']) if args.spec is None else args.spec
         if atx and spec > 16:
             raise Problem('unsupported_feature', 'Muse Glimmer ATX supports --spec up to 16')
-        if arch == 'museglimmer' and spec >= 2 and not pack['dflash2']:
+        lookup = draft_mode == 'lookup' or (draft_mode == 'auto' and not pack['dflash2'])
+        if arch == 'museglimmer' and spec >= 2 and not pack['dflash2'] and not lookup:
             raise Problem('unsupported_feature', 'No DFlash 2 drafter in this pack; use --spec 0')
         kv = requested_kv or defaults['kv'] or 'adapter'
         if atx and kv == 'int8' and pack.get('inline_int8_kv'):
@@ -341,16 +387,28 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
             adapter = dict(adapter, idle_stage_cells=limit)
         elif atx and 'idle_stage_cells' in pack:
             adapter = dict(adapter, idle_stage_cells=pack['idle_stage_cells'])
-        context, reserve, costs, ram, flags = _generic(args, arch, g, layers, sizes, meta['tensors'], free,
-                                                      fractions, available, vision_bytes, spec, kv, adapter, defaults.get('max_context'),
-                                                      host_floor_mib)
+        def price(width):
+            return _generic(args, arch, g, layers, sizes, meta['tensors'], free, fractions, available,
+                            vision_bytes, width, kv, adapter, defaults.get('max_context'), host_floor_mib)
+        context, reserve, costs, ram, flags = price(0 if lookup else spec)
+        if draft_mode == 'auto' and not lookup:
+            plain = price(0)
+            # No acceptance history at first load. A smaller context or more host
+            # traffic cannot be justified by an unmeasured proposal hit rate.
+            if context < plain[0] or ram > plain[3] or ram > available or any(c > f for c, f in zip(costs, free)):
+                lookup = True
+                context, reserve, costs, ram, flags = plain
+        if draft_mode:
+            flags += ['--drafter', 'lookup' if lookup else 'dflash2']
         if requested_kv is not None:
             flags += ['--kv', requested_kv]
         if requested_atx is not None:
             flags += ['--atx-activations', requested_atx]
-        drafter = (defaults.get('drafter') or pack.get('drafter') or 'adapter') if spec >= 2 else ''
+        if prefill:
+            flags += ['--dense-prefill', prefill]
+        drafter = 'lookup' if lookup else (defaults.get('drafter') or pack.get('drafter') or 'adapter') if spec >= 2 else ''
     flags += ['--max-context', str(context)]
-    if args.spec is not None or arch == 'qwen4exp' or (atx and pack['dflash2'] and not spec):
+    if draft_mode or args.spec is not None or arch == 'qwen4exp' or (atx and pack['dflash2'] and not spec):
         flags += ['--spec', str(spec)]
     flags += ['--vram-reserve-mib', str(reserve)]
     if spec < 2:
@@ -377,6 +435,9 @@ def budget(args, pack, meta, sizes, cards, available, modern, adapter, defaults)
                 profile=profile, profile_layers=ranked,
                 vision=vision, kv=kv, drafter=drafter, spec=spec, flags=flags,
                 **({'atx_activations': requested_atx or 'fp16'} if atx else {}),
+                **({'dense_prefill': prefill} if prefill else {}),
+                **({'attention': 'adaptive-lsa' if kv == 'hybrid-kvarn4-lsa' else 'bounded-lsa' if kv.endswith('-lsa') else 'full'}
+                   if kv in ('rotated', 'rotated-lsa', 'fp16-lsa') or kv.startswith('hybrid-kvarn') else {}),
                 phases=dict(
                     devices=[dict(index=c.get('index', i), reserve_mib=reserve, total_mib=cost)
                              for i, (c, cost) in enumerate(zip(cards, costs))],

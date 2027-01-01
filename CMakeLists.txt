@@ -329,7 +329,7 @@ target_link_libraries(model_gemma4 PUBLIC model engine_session gemma4_kernels ex
 if(BUILD_TESTING)
   add_executable(gemma4_kernels_parity src/models/gemma4/kernels/kernels_parity.cpp)
   target_include_directories(gemma4_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(gemma4_kernels_parity PRIVATE gemma4_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
+  target_link_libraries(gemma4_kernels_parity PRIVATE model_gemma4 ${_gpu_runtime_target})
   basalt_gpu_test(NAME gemma4_kernels_parity COMMAND gemma4_kernels_parity)
   add_executable(gemma4_vision_test src/models/gemma4/vision_test.cpp src/models/gemma4/vision.cpp)
   target_include_directories(gemma4_vision_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -501,6 +501,10 @@ if(BUILD_TESTING)
   target_include_directories(qwen35_linear_types_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen35_linear_types_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen35_linear_types_test COMMAND qwen35_linear_types_test)
+  add_executable(dense_streamed_session_test tests/models/qwen35/streamed_session_test.cpp)
+  target_link_libraries(dense_streamed_session_test PRIVATE dense ${_gpu_runtime_target})
+  basalt_gpu_test(NAME dense_streamed_session_test COMMAND dense_streamed_session_test)
+  set_tests_properties(dense_streamed_session_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
   # a qwen35moe pack's routed experts: the per-pair INT8 kernels against the grouped FP4 products and a host reference (a pack:
   # argument; skipped without)
   add_executable(qwen35_moe_parity_test tests/models/qwen35/moe_parity_test.cpp)
@@ -760,7 +764,8 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/kv_arena.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp src/core/head_draws.cpp src/core/dense_weight_streamer.cpp)
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp src/core/head_draws.cpp src/core/dense_weight_streamer.cpp
+                             src/core/hybrid_kv.cpp src/core/hybrid_kv.cu src/core/tiered_lsa.cu)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -947,6 +952,10 @@ if(BUILD_TESTING)
   target_link_libraries(region_copy_test PRIVATE core)
   basalt_gpu_test(NAME region_copy_test COMMAND region_copy_test)
   set_tests_properties(region_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_executable(hybrid_kv_parity tests/core/hybrid_kv_parity.cu)
+  target_link_libraries(hybrid_kv_parity PRIVATE core)
+  basalt_gpu_test(NAME hybrid_kv_parity COMMAND hybrid_kv_parity)
+  set_tests_properties(hybrid_kv_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_executable(dense_weight_plan_test tests/core/dense_weight_plan_test.cpp)
   target_link_libraries(dense_weight_plan_test PRIVATE core)
   basalt_cpu_test(NAME dense_weight_plan_test COMMAND dense_weight_plan_test)

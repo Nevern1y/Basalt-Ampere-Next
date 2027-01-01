@@ -1,6 +1,7 @@
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
+#include "basalt/core/hybrid_kv.hpp"
 #include "basalt/core/kv_arena.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
@@ -35,6 +36,9 @@ constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
+inline core::HybridKvConfig journal_config(const Geometry& g, int layers, int64_t context) {
+    return {g.head_dim, g.n_kv, layers, kChunk, 4, context};
+}
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
@@ -68,6 +72,7 @@ public:
     void rewind(size_t mark) { used_ = mark; }
     size_t mark() const { return used_; }
     size_t size() const { return size_; }
+    size_t bytes_from(const void* p) const { return size_ - (static_cast<const uint8_t*>(p) - base_); }
 private:
     uint8_t* base_ = nullptr;
     size_t size_ = 0, used_ = 0;
@@ -242,6 +247,7 @@ public:
     int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
     ~Model();
     bool ensure_chunk(std::string& err);
+    bool cache_prompt_space(cudaStream_t stream, std::string& err);
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).
     bool ready_products(std::string& err);
     /// The image encoder placed in device memory for pictures of up to `tokens` merged tokens.
@@ -278,6 +284,7 @@ struct SessionState {
     size_t gdn_floats = 0;                       // per layer
     std::vector<uint16_t*> kc, vc;               // per attention layer: [cell][n_kv][head_dim] fp16 (null with int8)
     std::vector<kernels::KvInt8> kq;             // per attention layer: the int8 cache ({} with fp16)
+    core::HybridKvPolicy journal;
     // per attention layer, with K/V streaming: the cells from Options::kv_resident on, in elastic host VMM memory
     // (or page-locked fallback); {} without.  kc/vc/kq then hold only the first kv_resident cells
     std::vector<kernels::KvFar> far_kv;

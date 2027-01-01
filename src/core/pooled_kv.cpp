@@ -69,7 +69,9 @@ uint64_t want_bytes(uint64_t per_cell, uint64_t fixed, int64_t positions, uint64
 }
 }  // namespace
 
-bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free) {
+bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err,
+                    uint64_t keep_free, uint64_t* reserve_shortfall) {
+    if (reserve_shortfall) *reserve_shortfall = 0;
     refused = false;
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
@@ -82,11 +84,12 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
               std::to_string(shared.pool.free() >> 20) + " MiB free, " + std::to_string(grow >> 20) + " MiB needed)";
         return false;
     }
-    uint64_t got = 0;
+    uint64_t got = 0, shortfall = 0;
     bool ok = true;
     for (size_t i = 0; i < arrays_.size() && ok; ++i) {
         const uint64_t before = arrays_[i]->backed();
-        ok = arrays_[i]->ensure(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), keep_free, err, stream);
+        ok = arrays_[i]->ensure(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()),
+                                keep_free, err, stream, &shortfall);
         got += arrays_[i]->backed() - before;
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
@@ -103,6 +106,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
         }
         if (rolled_back > 0) shared.pool.give(rolled_back);
         if (backed_ == 0) shared.pool.give(extra);
+        if (reserve_shortfall && shortfall && rolled_back == got && usable()) *reserve_shortfall = shortfall;
         refused = true;
         err = "the KV cells could not be mapped (" + err + ")";
         return false;

@@ -105,6 +105,9 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.kv_int8 = kv == "int8" || kv == "nvfp4";
     o.kv_fp4 = kv == "nvfp4";
     o.kv_k8v5 = kv == "k8v5";
+    if (kv == "rotated") o.rotated = dense::Options::Rotated::Full;
+    if (kv == "rotated-lsa") o.rotated = dense::Options::Rotated::Sparse;
+    if (kv == "hybrid-kvarn4") o.rotated = dense::Options::Rotated::KVarN4;
     o.kv_resident = kv_resident;
     o.arch = is_moe(gg) ? "qwen35moe" : "qwen35";
     return o;
@@ -199,6 +202,7 @@ private:
         const std::string& path = req.paths.front();
         const GgufFile gg(path);
         desc_ = describe_meta(gg);
+        if (!is_moe(gg)) desc_.dense_input = "native";
         dense::Geometry g = geometry(gg, err);
         if (!err.empty()) return false;
         if (req.spec > 16 && g.n_embd != 5120) {
@@ -233,6 +237,10 @@ private:
         // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them
         o.kv_pool = req.kv_pool && req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
+        if (o.rotated != dense::Options::Rotated::Off && (moe_ || req.gpus.cards.size() > 1 || o.kv_resident || g.head_dim != 256)) {
+            err = "rotated KV requires a dense 256-wide target, one card and no --kv-resident";
+            return false;
+        }
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";
             return false;
@@ -1021,11 +1029,17 @@ public:
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v5") {
-            basalt::log::error("basalt qwen35", "--kv %s: fp16 (the default), int8, nvfp4 or k8v5", o.kv.c_str());
+        const bool rotated = !moe_ && (o.kv == "rotated" || o.kv == "rotated-lsa" || o.kv == "hybrid-kvarn4");
+        if (!rotated && !o.kv.empty() && o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v5") {
+            basalt::log::error("basalt qwen35", "--kv %s: fp16 (the default), int8, nvfp4 or k8v5%s", o.kv.c_str(),
+                               moe_ ? "" : ", or experimental rotated / rotated-lsa / hybrid-kvarn4");
             return 2;
         }
-        if ((o.kv == "nvfp4" || o.kv == "k8v5") && o.kv_resident > 0) {
+        if (rotated) {
+            o.single_gpu_pack = true;
+            o.lossy.push_back({"--kv=" + o.kv, "experimental rotated KV; logits and tokens may change"});
+        }
+        if ((rotated || o.kv == "nvfp4" || o.kv == "k8v5") && o.kv_resident > 0) {
             basalt::log::error("basalt qwen35", "--kv %s keeps every cell on the card: leave --kv-resident off", o.kv.c_str());
             return 2;
         }

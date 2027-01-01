@@ -59,6 +59,12 @@ struct ModelDesc {
     /// ggml type id of the gate/up/down blobs of one routed expert, per layer (empty: read from the tensors).
     std::vector<int32_t> expert_gate_up_type;
     std::vector<int32_t> expert_down_type;
+    // Set only by dense loaders. Arithmetic identity must not depend on which
+    // copies of unchanged weights happened to fit on the device at startup.
+    std::string dense_input;
+    int64_t sealed_resident = 0;
+    uint64_t host_kv_bytes = 0;
+    int native_kv_rows = 0;    ///< Journal rows originally stored without rotation, before the first seal.
 };
 
 /// A per-token side table read from storage (a per-layer embedding or an Engram table).
@@ -116,6 +122,7 @@ struct LoadRequest {
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     bool atx_int8 = false;            ///< Opt into quantizing the rotated ATX activations, independent of the KV cache.
+    bool prefill_int8 = false;        ///< Only the prompt MLP's gate/up input, never decode or verification rows.
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
@@ -168,6 +175,18 @@ struct PrefillRequest {
     /// Optional save at an absolute position inside an exclusive read. Call only after every layer and
     /// the recurrent state have reached that position, before advancing the state to the next chunk.
     std::function<bool(int64_t)> checkpoint;
+    int spare_checkpoints = 0;   ///< excludes the turn end and the already retained chain
+
+    // Dense reads keep the original absolute grid. Prefer a late cut for an edited
+    // question, then a midpoint for document edits. Never split a tile for a save.
+    bool dense_checkpoint(int read, int chunk) const {
+        if (!checkpoint || !spare_checkpoints || beside || between || others || yield || rows_after > 0 ||
+            read >= n_tokens || n_tokens < 4LL * chunk) return false;
+        const int64_t done = pos + read;
+        const int64_t late = (pos + n_tokens - chunk / 2) / chunk * chunk;
+        const int64_t middle = (pos + (n_tokens + 1LL) / 2) / chunk * chunk;
+        return done == late || (spare_checkpoints > 1 && done == middle);
+    }
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
@@ -180,7 +199,14 @@ struct ImageGrid {
 class TreeDraftSession {
 public:
     virtual spec::DraftProposal* draft_proposal() = 0;
-    virtual uint64_t placement_generation() const = 0;
+    // Snapshot before proposal (including any prefetch), and after its target commit.
+    struct Traffic {
+        uint64_t generation, passes, h2d;
+        bool linear;   // independent linear proposals, not a tree or a shared pass
+        bool streamed;
+        uint64_t prefix_bytes;  // global K+V footprint, not a claim about memory-controller traffic
+    };
+    virtual Traffic verification_traffic() const = 0;
     virtual int verification_kv() const = 0;
 protected:
     ~TreeDraftSession() = default;

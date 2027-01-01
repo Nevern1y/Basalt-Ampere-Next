@@ -95,8 +95,19 @@ public:
     model::Result prefill_tail(const model::PrefillRequest& r, int32_t token, bool& prepared) override;
     model::Result decode_tail(const model::DecodeRequest& row) override;
     spec::DraftProposal* draft_proposal() override { return ds_ ? &ds_->proposal : nullptr; }
-    uint64_t placement_generation() const override { return m_.streamer().generation(); }
+    Traffic verification_traffic() const override {
+        const auto& stream = m_.streamer();
+        const auto& stats = stream.stats();
+        const auto pos = (int64_t) hist_.size();
+        const auto& cfg = journal_.config();
+        const uint64_t prefix = journal_.active() ? cfg.warm_row() * cfg.live(pos) +
+                                global_stride_ * cfg.groups(pos - 1) * core::HybridKvConfig::group : global_stride_ * pos;
+        return {stream.generation(), stats.passes, stats.bytes_transferred,
+                g_.atx_only && !m_.cut().split() && (!ds_ || g_.draft.atx) && (stream.active() || ds_),
+                stream.active(), prefix};
+    }
     int verification_kv() const override { return (int) m_.kv_type(); }
+    bool window_cold() const override { return capturing_; }
     /// The drafter's view of the target's states: tap j (0..kTaps-1) is the residual after layer kTapLayers[j], `rows`
     /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
     void drafter_tap(int j, const float* x, int rows);
@@ -168,7 +179,10 @@ public:
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
     // row at `pos` or later reads; the ring holds them up to prompt_chunk(g_) rows past `pos`, including a prepared tail.
     // session_state.cpp
-    size_t running_bytes() const override { return running_bytes_at(m_.context()); }
+    size_t running_bytes() const override {
+        return running_bytes_at(m_.context()) + (journal_.active() ? journal_.config().max_checkpoint() -
+                                                journal_.config().checkpoint(m_.context()) : 0);
+    }
     size_t running_bytes_at(int64_t pos) const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
@@ -177,6 +191,8 @@ public:
     /// Parked cells with the same stride but a different group width must never be restored interchangeably.
     int cell_format() const {
         const KvType t = m_.kv_type();
+        if (t == KvType::F16LSA) return 9;
+        if (rotated_kv(t)) return sparse_kv(t) ? 8 : 7;
         return t == KvType::I8G32 ? 6 : t == KvType::N4 ? 5 : t == KvType::I8 ? 4 : t == KvType::F8 ? 1 : 3;
     }
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
@@ -195,6 +211,7 @@ private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
     model::Result prefill(const model::PrefillRequest& r, const int32_t* tail, bool& prepared);
     model::Result decode(const model::DecodeRequest& r, bool prepared);
+    void report_lsa() const;
     int64_t tail_pos_ = -1;
     int tail_row_ = 0;
     int32_t tail_token_ = -1;
@@ -264,6 +281,7 @@ private:
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: global layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
     uint64_t graph_gen_ = 0;                           // streamer placement generation bound by graphs_
+    bool capturing_ = false;
     std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, including the optional head
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
@@ -273,6 +291,8 @@ private:
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
+    uint64_t global_stride_ = 0;
+    core::HybridKvPolicy journal_;
     std::vector<int32_t> hist_;
     bool stale_ = false;
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows

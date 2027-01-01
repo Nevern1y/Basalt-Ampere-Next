@@ -93,7 +93,7 @@ inline void price_tree(model::ModelSession& s, spec::DraftPolicy& policy, const 
     const auto& d = w.dense;
     if (!d.generation || d.dropped || d.refill || started == Clock::time_point{}) return;
     auto& source = dynamic_cast<model::TreeDraftSession&>(s);
-    if (source.placement_generation() != d.generation) return;
+    if (source.verification_traffic().generation != d.generation) return;
     const spec::DraftPolicy::Context context{d.generation, d.h2d, source.verification_kv(), 1, s.window_cold()};
     const auto z = policy.shadow(proposal, remaining, room, context);
     w.shadow = z.width;
@@ -105,6 +105,60 @@ inline void price_tree(model::ModelSession& s, spec::DraftPolicy& policy, const 
         policy.record(context, proposal.kind, width, timing);
     }
 }
+
+// One paid proposal, from the decision (before prefetch) to the target commit.
+// Slots own this state, not the shared policy. A group, another pass, a restored
+// snapshot or a changed placement breaks the interval; no synchronization added.
+struct TimedDraft {
+    using Pace = spec::DraftPolicy::Pace;
+    using Arm = Pace::Arm;
+    model::TreeDraftSession* source = nullptr;
+    model::TreeDraftSession::Traffic before{};
+    Clock::time_point start{}, ready{};
+    Pace pace;
+    Arm arm = Arm::Plain;
+    spec::SuffixDrafter::Evidence copy;
+    int width = 1;
+
+    void enable(model::ModelSession& session, bool fixed, int penalties, int logprobs, bool grammar) {
+        if (fixed || penalties || logprobs >= 0 || grammar || !session.copy_drafts()) return;
+        auto* s = dynamic_cast<model::TreeDraftSession*>(&session);
+        if (s && s->verification_traffic().linear) source = s;
+    }
+    // Proposed IDs live in the request's existing lookup buffer. No second search
+    // after the pending emitted prefix has been appended to the suffix index.
+    int plan(model::ModelSession& s, const spec::DraftPolicy& policy, spec::SuffixDrafter* history,
+             const int32_t* extra, int count, int32_t* buf, int64_t room) {
+        start = Clock::now();
+        ready = {};
+        const auto now = source->verification_traffic();
+        if (now.generation != before.generation) pace = {};
+        before = now;
+        width = reply_window(s.max_window(), room);
+        copy = history && width > 1 ? history->evidence_after(extra, count, width - 1, buf, spec::SuffixDrafter::Tail::Consensus)
+                                    : spec::SuffixDrafter::Evidence{};
+        arm = pace.choose(policy, copy, s.max_neural_path() > 1, width);
+        if (arm == Arm::Lookup) width = copy.count + 1;
+        if (arm == Arm::Plain) width = 1;
+        return arm == Arm::Neural ? width - 1 : 0;
+    }
+    double finish(model::ModelSession& s, spec::SuffixDrafter* history, Clock::time_point verify, int rows, int emitted, FILE* log) {
+        const auto end = Clock::now();
+        const auto now = source->verification_traffic();
+        const auto ms = std::chrono::duration<double, std::milli>(end - start).count();
+        if (now.generation != before.generation || now.passes != before.passes + (before.streamed ? 1 : 0) || now.h2d < before.h2d) {
+            pace = {};
+            return 0;
+        }
+        if (s.window_cold() || s.window_capture_ms() > 0) return 0;
+        if (arm == Arm::Lookup) history->observe(copy, rows - 1, emitted - 1, false);
+        const auto bytes = now.h2d - before.h2d;
+        pace.observe(arm, emitted, ms, std::chrono::duration<double, std::milli>(end - verify).count(), bytes, before.prefix_bytes);
+        if (log) std::fprintf(log, "G %s %d %d %.3f %llu\n", arm == Arm::Neural ? "draft" : arm == Arm::Lookup ? "copy" : "plain",
+                              rows, emitted, ms, (unsigned long long) bytes);
+        return ms;
+    }
+};
 
 struct SlotWin;
 
@@ -425,6 +479,7 @@ public:
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
         Clock::time_point proposal_start{};   // profiled lone rounds only
+        TimedDraft timed;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)

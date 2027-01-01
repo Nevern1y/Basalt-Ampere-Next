@@ -10,8 +10,8 @@ const options = (sel, values) => values.forEach(v => sel.add(new Option(v, v)));
 function config() {
   const values = fields(picker);
   values.max_context = Number(values.max_context);
-  for (const key of ["max_running", "spec"]) values[key] = values[key] === "" ? null : Number(values[key]);
-  for (const key of ["kv", "atx_activations"]) if (!values[key]) values[key] = null;
+  for (const key of ["max_running", "spec", "kv_resident"]) values[key] = values[key] === "" ? null : Number(values[key]);
+  for (const key of ["kv", "atx_activations", "dense_prefill", "dense_draft"]) if (!values[key]) values[key] = null;
   return values;
 }
 
@@ -58,9 +58,16 @@ function act(id, fn) {
 function execution(info) {
   const parts = [`${info.context.toLocaleString()} tokens`, `slots ${info.slots}`];
   if (info.atx_activations) parts.push(`ATX activations ${info.atx_activations}`);
-  if (info.kv) parts.push(`KV ${info.kv}`);
+  if (info.dense_tier) {
+    const journal = info.kv_sink ? ` (sink=${info.kv_sink} fp16, tail=${info.kv_tail} ${info.kv_recent})` : "";
+    const host = info.host_kv_bytes == null ? "" : info.host_kv_bytes ? `, ${mib(info.host_kv_bytes / 1048576)} host KV` : ", resident";
+    parts.push(`dense-policy: tier=${info.dense_tier} | kv=${info.kv}${journal} | attn=${info.dense_attn}${host} | prefill=${info.dense_input} | spec=${info.dense_spec}`);
+  } else {
+    if (info.kv) parts.push(`KV ${info.kv}`);
+    if (info.dense_prefill) parts.push(`Prompt gate/up ${info.dense_prefill}`);
+    if (info.attention) parts.push(`attention ${info.attention}`);
+  }
   if (info.swa_kv) parts.push(`SWA KV ${info.swa_kv}`);
-  if (info.attention) parts.push(`attention ${info.attention}`);
   if (info.spec != null) parts.push(info.spec > 1 ? `${info.drafter || "verify"} ×${info.spec}` : "draft off");
   if (info.vision != null) parts.push(`vision ${info.vision ? "on" : "off"}`);
   if (info.expert_slots != null) parts.push(`${info.expert_slots} GPU expert slots`);
@@ -81,6 +88,8 @@ function details(plan, title) {
     ...(plan.cache_bytes ? [["Additional disk", mib(Math.ceil(plan.cache_bytes / 1048576))]] : []),
     ["Requested", `${plan.requested.context ?? "auto"} tokens · slots ${plan.requested.slots ?? "auto"} · draft ${plan.requested.spec ?? "auto"} · vision ${plan.requested.vision}`
       + (plan.requested.kv ? ` · KV ${plan.requested.kv}` : "")
+      + (plan.requested.dense_prefill ? ` · Prompt gate/up ${plan.requested.dense_prefill}` : "")
+      + (plan.requested.dense_draft ? ` · Draft source ${plan.requested.dense_draft}` : "")
       + (plan.requested.atx_activations ? ` · ATX activations ${plan.requested.atx_activations}` : "")],
     ["Planned", execution(plan)], ["Host budget", mib(plan.host_mib)],
     ...(plan.context_limit ? [["Model limit", `${plan.context_limit.toLocaleString()} tokens`]] : []),

@@ -101,6 +101,7 @@ def _features(args, backend):
     native = ('expert_profile', 'kv', 'atx_activations', 'kv_resident', 'pool_workers', 'adapt_swaps', 'queue_cost', 'short_read',
               'resident_budget_gib', 'ram_reserve_mib')
     flags = [name for name in native if getattr(args, name) not in (None, '')]
+    flags += [name for name in ('dense_prefill', 'dense_draft') if getattr(args, name, None)]
     flags += [name for name in ('dm_a3b', 'vram_value', 'q8_index', 'ampere_top8', 'no_branch_cache') if getattr(args, name)]
     if args.spec not in (None, 0):
         flags.append('spec')
@@ -172,8 +173,12 @@ def plan(path: Path, options) -> Selection:
     facts.update(schema=1, estimate=True, requested=dict(context=args.max_context or None, slots=args.max_running,
                  spec=args.spec, kv_resident=args.kv_resident, vision=args.vision, gpu=args.gpu,
                  gpu_mode=args.gpu_mode, gpu_share=args.gpu_share))
-    if facts['architecture'] == 'museglimmer':
+    if facts['architecture'] == 'museglimmer' or args.kv is not None:
         facts['requested']['kv'] = args.kv
+        if getattr(args, 'dense_prefill', None) is not None:
+            facts['requested']['dense_prefill'] = args.dense_prefill
+        if getattr(args, 'dense_draft', None):
+            facts['requested']['dense_draft'] = args.dense_draft
         if 'atx_activations' in facts:
             facts['requested']['atx_activations'] = args.atx_activations
     facts.update(alias=args.alias, scenario=args.scenario, selection='explicit' if args.backend != 'auto' else 'auto',

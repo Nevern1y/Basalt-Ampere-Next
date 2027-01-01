@@ -9,6 +9,8 @@
 #include "kv_fp4.cuh"
 #include "stq_pair_common.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/rotated_kv.cuh"
+#include "basalt/kernels/hybrid_kv.cuh"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
@@ -71,7 +73,8 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     if (item >= sh.n_head + 2 * sh.n_kv || r >= rows) return;
     const int pos = p.pos[r];
     const SegKv& c = seg_kv(p.kv, r);
-    const int64_t cell = tree_cell(p.tree ? p.tree + (size_t) r * kTreeSlots : nullptr, pos) % c.cap;
+    const int64_t absolute = tree_cell(p.tree ? p.tree + (size_t) r * kTreeSlots : nullptr, pos);
+    const int64_t cell = hybrid_kv(p.kv_type) ? c.journal.shape(kHeadDim).slot(absolute) : absolute % c.cap;
     float x[D];
     const float* src;
     int kind;   // 0 q, 1 k, 2 v
@@ -99,6 +102,8 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         }
         if (sh.rot) rotate(x, lane, sh.rot, pos, p.rope);
     }
+    if (rotated_kv(p.kv_type) && (!hybrid_kv(p.kv_type) || pos >= c.journal.shape(kHeadDim).native_rows()))
+        bk::hybrid::rotate128(x);
     if (kind == 0) {
         float* o = p.q_out + ((size_t) r * sh.n_head + head) * kHeadDim + lane * D;
         *reinterpret_cast<float4*>(o) = make_float4(x[0], x[1], x[2], x[3]);
@@ -107,7 +112,21 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     const int64_t stride = kind == 2 ? c.vcs : c.cs;
     const int64_t cs = stride ? stride : kv_cell_bytes(p.kv_type, sh.n_kv, kHeadDim);
     uint8_t* base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
-    if (p.kv_type == KvType::F16) {
+    if (rotated_kv(p.kv_type) && !hybrid_kv(p.kv_type)) {
+        auto* out = reinterpret_cast<bk::rotated::Block*>(base + cell * cs + head * kHeadDim);
+#pragma unroll
+        for (int j = 0; j < D; ++j) {
+            float y = 0.f;
+#pragma unroll
+            for (int i = 0; i < D; ++i) {
+                const float t = __shfl_sync(0xffffffffu, x[i], j * 8 + lane / D);
+                if (lane % D == i) y = t;
+            }
+            bk::rotated::store(out + j, y, lane);
+        }
+        return;
+    }
+    if (kv_elem_bytes(p.kv_type) == 2) {
         __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D);
         o[0] = __floats2half2_rn(x[0], x[1]);
         o[1] = __floats2half2_rn(x[2], x[3]);
@@ -161,6 +180,20 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     }
 }
 
+// One projection per query, not per KV tile. Index by physical node so siblings
+// sharing a logical position and different segments cannot overwrite each other.
+__global__ void project_query(Prep p) {
+    const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    const auto& j = seg_kv(p.kv, r).journal;
+    if (!j.shape(kHeadDim).groups(p.pos[r])) return;
+    const auto ix = tree_cell(p.tree ? p.tree + (size_t) r * kTreeSlots : nullptr, p.pos[r]);
+    const float* src = p.q_out + ((size_t) r * p.sh.n_head + h) * kHeadDim;
+    float sum = 0;
+#pragma unroll 8
+    for (int i = 0; i < kHeadDim; ++i) sum = fmaf(src[i], j.projection[i * kHeadDim + d], sum);
+    bk::hybrid::projected(j, ix, p.sh.n_head, h)[d] = sum * (1.2533141373155003f / kHeadDim);
+}
+
 // ---- decode attention: the chunks on the tensor cores (attn_mma.cu), then their merge
 
 // grid (row * n_head), a thread per dim: the row's chunks merged in chunk order, each chunk's weight exp(max - M) computed
@@ -210,7 +243,10 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
 #pragma unroll
     for (int c = 0; c < kMaxChunks; ++c)
         if (c < sp.chunks) A += pv[c] * wt[c];
-    const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
+    float value = A * inv_l;
+    if (rotated_kv(a.kv_type) && (!hybrid_kv(a.kv_type) || a.pos[r] >= seg_kv(a.kv, r).journal.shape(hd).native_rows()))
+        value = stq_detail::fwht128(value, fwht_sm, d);
+    const float o = value * (1.0f / (1.0f + expf(-gt)));
     if (a.stq_suh) {
         const float sv = __half2float(__ushort_as_half(a.stq_suh[(size_t) head * hd + d]));
         const float v = stq_detail::fwht128(o * sv, fwht_sm, d);
@@ -230,8 +266,9 @@ __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     const int n4 = cb / 4;
     for (int k = 1; k < t.len; ++k) {
         if (t.path[k] == k) continue;
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((t.w0 + t.path[k]) % c.cap) * stride);
-        uint32_t* dst = reinterpret_cast<uint32_t*>(base + ((t.w0 + k) % c.cap) * stride);
+        const auto slot = [&](int64_t x) { return c.journal.tile ? (int64_t) c.journal.shape(kHeadDim).slot(x) : x % c.cap; };
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + slot(t.w0 + t.path[k]) * stride);
+        uint32_t* dst = reinterpret_cast<uint32_t*>(base + slot(t.w0 + k) * stride);
         for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
         __syncthreads();
     }
@@ -250,6 +287,8 @@ void attn_prep(const Prep& p, int rows, void* stream) {
     check_shape(p.sh);
     const int items = p.sh.n_head + 2 * p.sh.n_kv;
     bk::launch_pdl(prep_kernel, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
+    if (p.kv_type == KvType::Hybrid3Qjl)
+        project_query<<<dim3(rows, p.sh.n_head), kHeadDim, 0, (cudaStream_t) stream>>>(p);
     check("attn_prep");
 }
 

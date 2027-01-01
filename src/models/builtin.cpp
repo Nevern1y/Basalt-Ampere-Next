@@ -87,7 +87,7 @@ struct Policy {
 };
 constexpr Policy policies[] = {
     {"qwen4exp", "fp16 int8 q4_0 nvfp4 k8v4 k8v5", "F16 BF16 F32 Q8_0 Q5_K Q6_K I8_F32", true, true},
-    {"qwen35", "fp16 int8 nvfp4 k8v5", "Q8_0 NVFP4_PLANES F8_E4M3", true, false},
+    {"qwen35", "fp16 int8 nvfp4 k8v5 rotated rotated-lsa hybrid-kvarn4", "Q8_0 NVFP4_PLANES F8_E4M3", true, false},
     {"qwen35moe", "fp16 int8 nvfp4 k8v5", "Q8_0 NVFP4_PLANES F8_E4M3", true, false},
     {"deepseek41", "fp8 fp16", "Q5_K Q6_K Q8_0 BF16 F32", true, true},
     {"hy4flash", "fp16 fp8 f32", "BF16 Q8_0 F32 Q4_K Q5_K Q6_K", true, true},
@@ -95,7 +95,7 @@ constexpr Policy policies[] = {
     {"ernie55", "fp8 fp16", "Q8_0 BF16 F32", false, false},
     {"gemma4", "fp16 fp8", "F8_E4M3 NVFP4_PLANES", true, false},
     {"glm5next", "", "F32", false, true},
-    {"museglimmer", "fp16 fp8 int8 nvfp4", "NVFP4_PLANES F8_E4M3 MXFP8 BF16 F32 STQ_PAIR1 Q8_0", true, false},
+    {"museglimmer", "fp16 fp8 int8 nvfp4 rotated rotated-lsa fp16-lsa hybrid-kvarn4 hybrid-kvarn4-lsa hybrid-kvarn3-qjl", "NVFP4_PLANES F8_E4M3 MXFP8 BF16 F32 STQ_PAIR1 Q8_0", true, false},
 };
 
 const Policy* policy(std::string_view id) {
@@ -197,7 +197,8 @@ std::string capabilities_json(const PackCheck* pack) {
              ",\"mtp\":" + yes(pack->mtp) + ",\"dflash2\":" + yes(pack->dflash2) +
              ",\"vision\":" + yes(pack->vision) + ",\"drafter\":" + json_quote(pack->drafter) +
              (pack->atx ? ",\"atx_activations\":[\"fp16\",\"int8\"]" : "") +
-             (pack->idle_stage_cells ? ",\"inline_int8_kv\":true,\"idle_stage_cells\":" + std::to_string(pack->idle_stage_cells) : "") + "}";
+             (pack->idle_stage_cells ? ",\"dense_prefill\":[\"fp16\",\"int8\"],\"inline_int8_kv\":true,\"idle_stage_cells\":" +
+                                       std::to_string(pack->idle_stage_cells) : "") + "}";
     }
     return s + '}';
 }
@@ -737,6 +738,7 @@ PackCheck check_pack(const std::string& path) {
 std::string check_pack_flags(const PackCheck& pack, program::CommonOptions& options) {
     if (options.vision && !policy(pack.arch)->vision) return "this adapter has no vision path";
     if (options.vision && !pack.vision) return "this pack has no vision projector";
+    if (!options.dense_prefill.empty() && !pack.idle_stage_cells) return "--dense-prefill requires an all-ATX dense target";
     if (!pack.atx && !options.atx_activations.empty()) return "--atx-activations requires an ATX target";
     if (pack.atx && options.atx_activations.empty()) options.atx_activations = "fp16";
     // Adapters with a different default (DeepSeek and ERNIE) resolve it in finish_flags.
@@ -761,7 +763,7 @@ std::string check_pack_flags(const PackCheck& pack, program::CommonOptions& opti
     }
 #endif
     if (options.plan_spec >= 2)
-        options.plan_drafter = !pack.drafter.empty() ? pack.drafter : (options.suffix_draft > 0 ? "lookup" : "");
+        options.plan_drafter = options.lookup_only ? "lookup" : !pack.drafter.empty() ? pack.drafter : (options.suffix_draft > 0 ? "lookup" : "");
     else
         options.plan_drafter.clear();
     return {};

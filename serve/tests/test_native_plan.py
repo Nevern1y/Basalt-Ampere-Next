@@ -174,7 +174,7 @@ class NativePlan(unittest.TestCase):
     def test_muse_precision_requests_are_not_generic_native_or_external_options(self):
         from launch import arguments
         from serve.local.catalog import _features
-        for flag in ('--kv', '--atx-activations'):
+        for flag in ('--kv', '--atx-activations', '--dense-prefill'):
             args = arguments([flag, 'fp16'])
             for backend in ('llama', 'transformers'):
                 with self.subTest(flag=flag, backend=backend), self.assertRaisesRegex(Problem, flag):
@@ -182,6 +182,9 @@ class NativePlan(unittest.TestCase):
             for arch in ('qwen4exp', 'gemma4'):
                 with self.subTest(flag=flag, arch=arch), self.assertRaisesRegex(Problem, flag):
                     basalt._check_precision(args, dict(arch=arch), {'kv': ['fp16']})
+        for arch in ('qwen35moe', 'qwen4exp', 'inkling2'):
+            with self.assertRaisesRegex(Problem, '--kv'):
+                basalt._check_precision(arguments(['--kv', 'rotated-lsa']), dict(arch=arch), {'kv': ['rotated-lsa']})
         with self.assertRaisesRegex(Problem, 'ATX pack'):
             basalt._check_precision(arguments(['--atx-activations', 'int8']), dict(arch='museglimmer'), {})
         with self.assertRaisesRegex(Problem, '--kv'):
@@ -191,10 +194,24 @@ class NativePlan(unittest.TestCase):
         from serve.models.admission import _cache
         g = {'attention.sliding_window_pattern': [True, False], 'attention.sliding_window': 2048,
              'attention.head_count_kv': 2, 'attention.key_length': 128, 'native_gguf': True}
-        for mode, full, window in [('fp16', 512, 512), ('fp8', 256, 256), ('int8', 272, 272), ('nvfp4', 144, 512)]:
+        for mode, full, window in [('fp16', 512, 512), ('fp8', 256, 256), ('int8', 272, 272), ('nvfp4', 144, 512),
+                                   ('rotated', 256, 512), ('rotated-lsa', 256, 512), ('fp16-lsa', 512, 512)]:
             with self.subTest(kv=mode):
                 self.assertEqual(_cache('museglimmer', g, 2, 65536, 0, mode),
                                  (2 * (65536 * full + 2304 * window), 0))
+
+        g['attention.head_count'] = 32
+        for mode, record, tail in [('hybrid-kvarn4', 17920, 4096), ('hybrid-kvarn3-qjl', 16128, 2048)]:
+            # No sealed pages before the first absolute boundary. One journal for each global layer only.
+            n = tail + 256
+            self.assertEqual(_cache('museglimmer', g, 2, n, 0, mode), ((n + 2304) * 1024, 0))
+            extra = (128 + 256 * 32) * 128 * 4 if tail == 2048 else 0
+            self.assertEqual(_cache('museglimmer', g, 2, n + 1, 0, mode),
+                             ((n + 1 + 2304) * 1024 + 2 * record + extra, 0))
+        full, _ = _cache('museglimmer', g, 2, 65536, 0, 'hybrid-kvarn4')
+        device, pinned = _cache('museglimmer', g, 2, 65536, 4096, 'hybrid-kvarn4-lsa')
+        self.assertEqual(pinned, (478 - 1 - 32) * 2 * 17920)
+        self.assertGreater(device + pinned, full)
 
     def test_atx_companion_is_optional_and_charged_only_when_active(self):
         from launch import arguments
@@ -232,6 +249,16 @@ class NativePlan(unittest.TestCase):
         for flags in ([], ['--spec', '0']):
             off, price = estimate(*flags)
             self.assertEqual((off['host_mib'], price, off['spec'], off['drafter']), (base['host_mib'], floor, 0, ''))
+        # No staging planes or loss of SWA precision for the mixed codec.
+        rotated, tiled_floor = estimate('--kv', 'rotated-lsa')
+        self.assertEqual((floor - tiled_floor, base['host_mib'] - rotated['host_mib'], rotated['attention']),
+                         (32, 32, 'bounded-lsa'))
+        self.assertEqual(estimate('--kv', 'fp16-lsa')[1], floor)
+        with self.assertRaisesRegex(Problem, 'groups of 128'):
+            estimate('--kv', 'hybrid-kvarn4-lsa', '--kv-resident', '4097')
+        hybrid = estimate('--kv', 'hybrid-kvarn4-lsa', '--kv-resident', '4096', '--dense-prefill', 'int8')[0]
+        self.assertEqual((hybrid['attention'], hybrid['dense_prefill'], hybrid['atx_activations']), ('adaptive-lsa', 'int8', 'fp16'))
+        self.assertIn('--kv-resident', hybrid['flags'])
         # One global layer saves 46 MiB, but staging adds 51 MiB beyond the shared prompt planes.
         compact, price = estimate('--kv', 'nvfp4')
         self.assertEqual((price - floor, compact['host_mib'] - base['host_mib']), (5, 5))
@@ -245,6 +272,13 @@ class NativePlan(unittest.TestCase):
         # A different format still needs its staging workspace on the same binary.
         self.assertEqual(estimate('--kv', 'nvfp4', idle_stage_cells=46336, inline_int8_kv=True)[0]['host_mib'],
                          compact['host_mib'])
+        for mode in ('auto', 'lookup'):
+            chosen, cost = estimate('--dense-draft', mode)
+            self.assertEqual((chosen['drafter'], chosen['spec'], cost, chosen['host_mib']), ('lookup', 16, floor, base['host_mib']))
+        with self.assertRaisesRegex(Problem, '--dense-draft'):
+            estimate('--dense-draft', 'auto', '--spec', '0')
+        with self.assertRaisesRegex(Problem, 'DFlash'):
+            estimate('--dense-draft', 'dflash2', companion=False)
         active, price = estimate('--spec', '16')
         self.assertEqual((active['spec'], active['drafter']), (16, 'dflash2'))
         # Five FP16 draft rings occupy 41.25 MiB. The packed selector can move; FC cannot.
@@ -346,6 +380,22 @@ class NativePlan(unittest.TestCase):
         after = _cache('inkling2', g, 4, 8192, 0)[0]
         self.assertEqual(after - before, 4096 * 4 * 8 * 128 * 4)
         self.assertGreater(before, 4 * (4096 + 1024) * 8 * 128 * 4)
+
+    def test_only_dense_qwen_can_use_resident_rotated_cells(self):
+        from launch import arguments
+        from serve.models.admission import _cache
+        g = {'attention.head_count_kv': 4, 'attention.key_length': 256, 'full_attention_interval': 4,
+             'ssm.state_size': 128, 'ssm.time_step_rank': 16, 'ssm.group_count': 4, 'ssm.conv_kernel': 4,
+             'context_length': 262144}
+        args = arguments(['--kv', 'rotated-lsa', '--kv-resident', '4096'])
+        pack = dict(arch='qwen35', prefix='qwen35', layers=64, experts=0)
+        cards = [dict(share=1., free_mib=8000, capacity_mib=10000)]
+        with self.assertRaisesRegex(Problem, 'kv-resident'):
+            budget(args, pack, dict(gguf_kv={}, geometry=g, tensors={}), {}, cards, 16000, None,
+                   dict(max_slots=64, vision=False), dict(spec=0, kv='fp16'))
+        def size(profile):
+            return _cache('qwen35', g, 64, 262144, 0, profile)[0]
+        self.assertEqual(size('fp16') - size('rotated-lsa'), 8 << 30)
 
     def test_dense_sliding_window_has_no_expert_or_hybrid_flags(self):
         args = Namespace(spec=0, kv_resident=None, max_context=4096, max_running=1, vision='auto',

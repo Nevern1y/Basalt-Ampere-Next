@@ -343,6 +343,8 @@ namespace {
 // E4M3 scales (2), or K8V5's rotated Q8_0 K and Q5_1 V blocks (3)
 uint64_t cell_bytes(const Geometry& g, int kv) {
     const uint64_t hd = (uint64_t) g.head_dim;
+    if (kv == 5) return journal_config(g, 1, 0).body_row();
+    if (kv == 4) return (uint64_t) g.n_kv * hd * 2;  // 32 B per 32 channels, including the escapes
     if (kv == 3) return (uint64_t) g.n_kv * (kernels::kv8_key_bytes(hd) + kernels::kv8_value_bytes(hd));
     return kv == 0 ? (uint64_t) g.n_kv * hd * 2 * 2
                    : (uint64_t) g.n_kv * (kernels::kv_code_bytes(hd, kv == 2) + kernels::kv_scale_bytes(hd, kv == 2)) * 2;
@@ -367,6 +369,10 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
     if (g.kinds[(size_t) il] == Mixer::Gdn) {
         const uint64_t C = (uint64_t) g.conv_channels();
         return 2 * ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state + C * 3) * 4;
+    }
+    if (kv == 5) {
+        const auto c = journal_config(g, 1, max_context);
+        return c.body_bytes() + c.warm_bytes() + 4 * 256;
     }
     return (uint64_t) resident_cells(max_context, kv_resident) * cell_bytes(g, kv) + 4 * 256;
 }
@@ -409,6 +415,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
 
 Model::~Model() {
     const core::OnDevice on(dev);
+    if (w.streamer) w.streamer->drop_cache();  // the adapter can outlive pre_arena
     if (pre_stream) cudaStreamDestroy(pre_stream);
     if (clear_stream) cudaStreamDestroy(clear_stream);
     if (pre_in) cudaEventDestroy(pre_in);
@@ -676,13 +683,16 @@ bool Model::ensure_chunk(std::string& err) {
     const size_t VD = (size_t) gg.value_width(), HV = (size_t) gg.gdn_v_heads, KV = (size_t) gg.n_kv * gg.head_dim;
     const size_t widest = std::max<size_t>({H, (size_t) gg.n_ff, VD, AQ});
     ChunkScratch& b = cs;
+    // Only the row index survives a prompt. On a streamed placement keep it
+    // outside the transient range starting at x. Leave resident layouts alone.
+    if (w.streamer) b.iota = pre_arena.take<int32_t>(T);
     b.x = pre_arena.take<float>(T * H);
     b.xn = pre_arena.take<float>(T * H);
     b.tmp = pre_arena.take<float>(T * H);
     b.xq = pre_arena.take_bytes(std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)));
     b.tok = pre_arena.take<int32_t>(T);
     b.pos = pre_arena.take<int32_t>(3 * T);
-    b.iota = pre_arena.take<int32_t>(T);
+    if (!w.streamer) b.iota = pre_arena.take<int32_t>(T);
     b.bounds = pre_arena.take<int32_t>(2);
     if (o.drafter == Drafter::Mtp) {
         b.cat = pre_arena.take<float>(T * H);
@@ -730,6 +740,15 @@ bool Model::ensure_chunk(std::string& err) {
     }
     chunk_ready = true;
     return true;
+}
+
+bool Model::cache_prompt_space(cudaStream_t stream, std::string& err) {
+    auto& sm = *w.streamer;
+    if (!chunk_ready || sm.streamed_count() <= (size_t) sm.ring_slots()) return true;
+    const auto rc = sm.cache_region(cs.x, pre_arena.bytes_from(cs.x), stream);
+    if (rc == cudaSuccess) return true;
+    err = o.arch + ": caching projections in the prompt workspace: " + cudaGetErrorString(rc);
+    return false;
 }
 
 namespace {
@@ -787,10 +806,16 @@ uint64_t pool_room(const Model& m, uint64_t reserve) {
 }
 }  // namespace
 
+static uint64_t full_cache(const Model& m) {
+    if (!m.o.hybrid()) return pool_position_bytes(m) * (uint64_t) m.o.max_context;
+    const auto c = journal_config(m.g, m.n_attn, m.o.max_context);
+    return c.body_bytes() + c.warm_bytes() + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) * m.o.max_context : 0);
+}
+
 bool room_for_session(Model& m, uint64_t reserve) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    return pool_room(m, reserve) >= m.last_fixed + pool_position_bytes(m) * (uint64_t) m.o.max_context;
+    return pool_room(m, reserve) >= m.last_fixed + full_cache(m);
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
@@ -799,7 +824,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     if (!m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
     const uint64_t budget = pool_room(m, reserve);
     const uint64_t pos_bytes = pool_position_bytes(m);
-    const uint64_t full = m.last_fixed + pos_bytes * (uint64_t) m.o.max_context;
+    const uint64_t full = m.last_fixed + full_cache(m);
     if (budget < full) {
         err = m.o.arch + ": the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of the whole context (" +
               std::to_string(full >> 20) + " MiB); lower --max-context or --max-running";
@@ -828,6 +853,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     // the int8 buffers, and streamed cells are only ever read as int8
     if (o.kv_fp4 && (g.head_dim != 256 || !o.kv_int8 || o.kv_resident > 0)) {
         err = o.arch + ": --kv nvfp4 needs 256-wide heads, the int8 buffers (kv_int8) and every cell on the card (no --kv-resident)";
+        return nullptr;
+    }
+    if (o.rotated != Options::Rotated::Off && (g.moe_experts || g.head_dim != 256 || o.kv_resident || o.kv_int8 || o.kv_k8v5)) {
+        err = o.arch + ": rotated KV requires dense 256-wide attention and an on-device cache";
         return nullptr;
     }
     if (o.kv_k8v5 && (g.head_dim != 256 || o.kv_resident > 0)) {

@@ -1,4 +1,4 @@
-// Exact ATX: keep one warp per K block modulo eight, and the original m16n8k16
+// Exact ATX: keep the eight K partitions and the original m16n8k16
 // reduction order. Quantized and exact projections share the H256 transform.
 #pragma once
 
@@ -12,10 +12,6 @@ __device__ __forceinline__ unsigned pair(unsigned a, unsigned b) {
     const half2 h = __hsub2(__halves2half2(__ushort_as_half(u), __ushort_as_half(u >> 16)),
                             __float2half2_rn(1024.f + Bias));
     return __half_as_ushort(h.x) | (unsigned(__half_as_ushort(h.y)) << 16);
-}
-
-__device__ __forceinline__ unsigned nibbles(unsigned x) {
-    return (x >> 28) + ((x >> 24) & 15) + ((x >> 20) & 15) + ((x >> 16) & 15);
 }
 
 template <int Type>
@@ -35,7 +31,8 @@ __device__ __forceinline__ unsigned levels(const unsigned* codes, int row, int c
         const unsigned u = __byte_perm(a, b, 0x6521u);
         const half2 h = __hsub2(__halves2half2(__ushort_as_half(u), __ushort_as_half(u >> 16)), __float2half2_rn(1152.f));
         return __half_as_ushort(h.x) | (unsigned(__half_as_ushort(h.y)) << 16);
-    } else if constexpr (Type == ai65) {
+    } else {
+        static_assert(Type == ai65);
         // Two 416-bit streams per row. The last pair never loads a fourteenth word.
         const unsigned* h = codes + col / 64 * 13 * 16 + row;
         const int bit = (col % 64 / 2) * 13, i = bit / 32;
@@ -43,21 +40,6 @@ __device__ __forceinline__ unsigned levels(const unsigned* codes, int row, int c
         const unsigned ab = __ldg(&kAi65Lut.v[code & 2047]);
         const int a = ab & 255, b = ab >> 8;
         return pair<128>(128 + (code & 2048 ? -a : a), 128 + (code & 4096 ? -b : b));
-    } else {
-        // AIF V3 has an independent, permuted LSB-first stream per 128 columns.
-        constexpr int bits = Type == aif25 ? 5 : 7, words = 2 * bits;
-        const unsigned* stream = codes + (col / 128 * 16 + row) * words;
-        const int p = ((col & 12) << 2) | ((col & 96) >> 3) | ((col & 16) >> 3) | ((col & 2) >> 1);
-        const int i = p * bits / 32;
-        const unsigned state = __funnelshift_r(stream[i], stream[i + 1 == words ? 0 : i + 1], p * bits & 31) & 65535;
-        if constexpr (Type == aif35) return pair<30>(nibbles(state * 0xaa73876bu), nibbles(state * 0xc3ccd12du));
-        const unsigned u = state * 0x87d8d12du;
-        // AIF25 needs half steps. Half precision in [512, 1024) has that exact spacing.
-        const unsigned lo = (u >> 28) + ((u >> 24) & 15) + ((u >> 8) & 15);
-        const unsigned hi = ((u >> 20) & 15) + ((u >> 16) & 15) + ((u >> 12) & 15);
-        const half2 h = __hsub2(__halves2half2(__ushort_as_half(0x6000 | (lo << 1)), __ushort_as_half(0x6000 | (hi << 1))),
-                                __float2half2_rn(534.5f));
-        return __half_as_ushort(h.x) | (unsigned(__half_as_ushort(h.y)) << 16);
     }
 }
 
@@ -85,11 +67,121 @@ __device__ __forceinline__ void aif_rows(const unsigned* codes, int row, int col
 }
 
 constexpr int warps = 8;
+
+template <int Type>
+struct Slab {
+    static constexpr int span = Type <= ait4 ? 512 : Type == ai65 ? 128 : 256;
+    static constexpr int bytes = Type <= ait4 ? 32 + (Type - ait2 + 2) * 1024 : Type == ai65 ? 1696 : Type == aif25 ? 1312 : 1824;
+    static constexpr int words = (bytes - 32) / 4;
+};
+
+struct Fragment {
+    unsigned a0, a1, a2, a3;
+
+    __device__ __forceinline__ void accumulate(float (&sum)[4], uint2 x) const {
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+            : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(x.x), "r"(x.y));
+    }
+};
+
+template <int Type>
+__device__ __forceinline__ Fragment fragment(const unsigned* codes, int r, int col) {
+    Fragment a;
+    if constexpr (Type >= aif25) {
+        aif_rows<Type>(codes, r, col, a.a0, a.a1);
+        aif_rows<Type>(codes, r, col + 8, a.a2, a.a3);
+    } else {
+        a.a0 = levels<Type>(codes, r, col);
+        a.a1 = levels<Type>(codes, r + 8, col);
+        a.a2 = levels<Type>(codes, r, col + 8);
+        a.a3 = levels<Type>(codes, r + 8, col + 8);
+    }
+    return a;
+}
+
+// Four independent output slabs share the same 64 rotated input rows. A warp
+// visits the eight former split-K partials in order, including the short last
+// one. Never fold a scale into the operands or add a partial to the next MMA.
+template <int Type>
+__global__ void wide(const uint8_t* __restrict__ weight, const uint4* __restrict__ x, int k, int tokens,
+                     float* dst, int ld, bool rotary) {
+    constexpr int span = Slab<Type>::span, bytes = Slab<Type>::bytes, words = Slab<Type>::words;
+    constexpr int steps = 4, groups = 8, width = groups * 8, slabs = 4;
+    static_assert((span / 16) % (2 * steps) == 0 && Type != ai65);  // each block finishes on page 1
+    __shared__ uint4 tile[2][steps * width * 2];
+    __shared__ __align__(16) unsigned packed[slabs][words];
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int r = lane / 4, c = 2 * (lane % 4);
+    const int slab_id = blockIdx.x * slabs + warp, first = blockIdx.y * width;
+    const int blocks = k / span;
+    const uint8_t* slab = weight + size_t(slab_id) * blocks * bytes;
+    const auto stage = [&](int b, int i, int page) {
+#pragma unroll
+        for (int q = tid; q < steps * width * 2; q += slabs * 32) {
+            const int row = first + q / 2 % width;
+            const int idx = ((b * (span / 16) + i + q / (width * 2)) * tokens + row) * 2 + (q & 1);
+            cp_async16_cg_pred(tile[page] + q, row < tokens ? x + idx : x, row < tokens);
+        }
+        cp_async_commit();
+    };
+    const auto policy = l2_evict_first_policy();
+    float total[groups][4] = {};
+    for (int p = 0; p < warps; ++p) {
+        float sum[groups][4] = {};
+        for (int b = p; b < blocks; b += warps) {
+            const uint8_t* block = slab + b * bytes;
+            const half* scale = reinterpret_cast<const half*>(block);
+            const unsigned* codes = reinterpret_cast<const unsigned*>(block + 32);
+#pragma unroll
+            for (int q = lane * 4; q < words; q += 128) cp_async16_cg_ef(packed[warp] + q, codes + q, policy);
+            stage(b, 0, 0);
+            const float lo = __half2float(scale[r]), hi = __half2float(scale[r + 8]);
+            float part[groups][4] = {};
+#pragma unroll 1
+            for (int i = 0; i < span / 16; i += steps) {
+                const int page = (i / steps) & 1;
+                cp_async_wait<0>();
+                // The other page is writable only AFTER every warp has finished reading it.
+                __syncthreads();
+                if (i + steps < span / 16) stage(b, i + steps, page ^ 1);
+#pragma unroll
+                for (int h = 0; h < steps; ++h) {
+                    const auto a = fragment<Type>(packed[warp], r, (i + h) * 16 + c);
+#pragma unroll
+                    for (int j = 0; j < groups; ++j)
+                        a.accumulate(part[j], reinterpret_cast<const uint2*>(tile[page])[(h * groups + j) * 32 + lane]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < groups; ++j) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) sum[j][q] += part[j][q] * (q < 2 ? lo : hi);
+            }
+            __syncwarp();  // only this warp reuses its packed weight block
+        }
+#pragma unroll
+        for (int j = 0; j < groups; ++j) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) total[j][q] += sum[j][q];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < groups; ++j) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int t = first + j * 8 + c + q % 2;
+            const int y = rotary_row(slab_id * 16 + r + 8 * (q / 2), rotary);
+            if (t < tokens) dst[t * ld + y] = total[j][q];
+        }
+    }
+}
+
 template <int Type, int Groups>
 __global__ void __launch_bounds__(32 * warps) multiply(const uint8_t* weight, const unsigned* x, int k, int tokens,
                                                        float* dst, int ld, bool rotary) {
-    constexpr int span = Type <= ait4 ? 512 : Type == ai65 ? 128 : 256;
-    constexpr int bytes = Type <= ait4 ? 32 + (Type - ait2 + 2) * 1024 : Type == ai65 ? 1696 : Type == aif25 ? 1312 : 1824;
+    constexpr int span = Slab<Type>::span, bytes = Slab<Type>::bytes, words = Slab<Type>::words;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int r = lane / 4, c = 2 * (lane % 4);
     const int first = blockIdx.y * Groups * 8;
@@ -97,9 +189,8 @@ __global__ void __launch_bounds__(32 * warps) multiply(const uint8_t* weight, co
     const uint8_t* slab = weight + size_t(blockIdx.x) * blocks * bytes;
     float sums[Groups][4] = {};
     // A trellis word feeds several adjacent lanes. Stage each block once per warp
-    // and reuse that storage for reduction. Wide tiles already occupy 32 KiB.
-    constexpr bool staged = Groups <= 4 && Type <= ait4;
-    constexpr int words = (bytes - 32) / 4;
+    // and reuse that storage for reduction.
+    constexpr bool staged = Type <= ait4;
     __shared__ __align__(16) union {
         unsigned tile[staged ? warps * words : 1];
         float partial[warps][Groups][4][32];
@@ -124,26 +215,12 @@ __global__ void __launch_bounds__(32 * warps) multiply(const uint8_t* weight, co
         // More independent bit extracts hide decode latency until wider groups exhaust the register file.
 #pragma unroll (staged ? (Groups <= 2 ? 4 : 1) : (Groups == 4 && Type <= ai65) || (Type >= ai65 && Groups == 1) ? 8 : 2)
         for (int start = 0; start < span; start += 16) {
-            const int col = start + c;
-            unsigned a0, a1, a2, a3;
-            if constexpr (Type >= aif25 && Groups <= 4) {
-                aif_rows<Type>(codes, r, col, a0, a1);
-                aif_rows<Type>(codes, r, col + 8, a2, a3);
-            } else {
-                a0 = levels<Type>(codes, r, col);
-                a1 = levels<Type>(codes, r + 8, col);
-                a2 = levels<Type>(codes, r, col + 8);
-                a3 = levels<Type>(codes, r + 8, col + 8);
-            }
+            const auto a = fragment<Type>(codes, r, start + c);
 #pragma unroll
             for (int j = 0; j < Groups; ++j) {
                 const int t = first + 8 * j + r;
                 const int i = (((b * span + start) / 16) * tokens + t) * 4 + lane % 4;
-                const uint2 pair = t < tokens ? reinterpret_cast<const uint2*>(x)[i] : make_uint2(0u, 0u);
-                asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                    : "+f"(part[j][0]), "+f"(part[j][1]), "+f"(part[j][2]), "+f"(part[j][3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(pair.x), "r"(pair.y));
+                a.accumulate(part[j], t < tokens ? reinterpret_cast<const uint2*>(x)[i] : make_uint2(0u, 0u));
             }
         }
 #pragma unroll
@@ -180,9 +257,15 @@ void dispatch(const void* weights, const void* rotated, int k, int n, int t, flo
         kernel<<<grid, warps * 32, 0, s>>>(static_cast<const uint8_t*>(weights), static_cast<const unsigned*>(rotated),
                                            k, t, y, ld, rotary);
     };
+    if constexpr (Type != ai65) {
+        if (t > 32 && n > 512 && n % 64 == 0 && (reinterpret_cast<uintptr_t>(rotated) & 15) == 0) {
+            wide<Type><<<dim3(n / 64, (t + 63) / 64), 128, 0, s>>>(static_cast<const uint8_t*>(weights),
+                static_cast<const uint4*>(rotated), k, t, y, ld, rotary);
+            return;
+        }
+    }
     if (t <= 8) run(multiply<Type, 1>, 8);
     else if (t <= 16) run(multiply<Type, 2>, 16);
-    else if (t <= 32 || Type == ai65) run(multiply<Type, 4>, 32);
-    else run(multiply<Type, 8>, 64);
+    else run(multiply<Type, 4>, 32);
 }
 }  // namespace fp16

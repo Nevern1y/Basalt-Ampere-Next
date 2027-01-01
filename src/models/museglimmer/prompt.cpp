@@ -357,12 +357,57 @@ void PromptPath::embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream
 void PromptPath::begin_prefix(const int32_t* tokens, Prefix p, cudaStream_t st) {
     embed(tokens, p.rows, p.pos, st);
     const auto& g = m_->geo();
-    stq_rms_norm_f32(x_, m_->layer(0).attn_norm, g.rms_eps, p.rows, g.n_embd, tmp_, st);
+    if (!g.atx_only) stq_rms_norm_f32(x_, m_->layer(0).attn_norm, g.rms_eps, p.rows, g.n_embd, tmp_, st);
 }
 
 void PromptPath::prefix_query(const StqDenseMat& q, int l, Prefix p, const SegKv& kv, cudaStream_t st) {
     stq_prompt_gemm(q, tmp_, false, qg_, q.rows, p.rows, stq_, st);
+    prefix_attention(l, p, kv, st);
+}
+
+void PromptPath::prefix_attention(int l, Prefix p, const SegKv& kv, cudaStream_t st) {
     attend(l, p.rows, p.pos, io_ + kChunk, kv, st);
+}
+
+void PromptPath::atx_qgkv(int l, int rows, cudaStream_t st, const atx::Rotated* tail, float* tail_out) {
+    const auto& w = m_->layer(l);
+    const auto& g = m_->geo();
+    if (tail) bk::rms_norm_rows(x_, w.attn_norm, tmp_, rows, g.n_embd, g.rms_eps, st);
+    const auto input = atx::rotate_input(tmp_, false, g.n_embd, rows, q8_, st, w.q.activations);
+    const int qd = (int) w.q.rows, kd = (int) w.k.rows, stride = 2 * (qd + kd);
+    auto& sm = m_->streamer();
+    const auto run = [&](const Mat& m, int offset) {
+        if (sm.profiling() && m.stream_id == core::kNoStreamId) sm.profile_resident(m.bytes);
+        core::ScopedStreamWeight guard(&sm, m.stream_id, m.w, st);
+        atx::product_rotated(m.type, guard.get(), input, (int) m.rows, qg_ + offset, stride, m.rotary_rows, st);
+        if (tail) atx::product_rotated(m.type, guard.get(), *tail, (int) m.rows, tail_out + offset, (int) m.rows, m.rotary_rows, st);
+    };
+    run(w.q, 0);
+    run(w.attn_gate, qd);
+    run(w.k, 2 * qd);
+    run(w.v, 2 * qd + kd);
+}
+
+void PromptPath::prefix_output(const Mat& o, int l, int n, cudaStream_t st) {
+    const auto& g = m_->geo();
+    atx::product(o.type, o.w, att_, false, (int) o.K, g.n_embd, n, tmp_, g.n_embd, false, q8_, st, o.activations);
+    add_norm(x_, tmp_, m_->layer(l).post_attn, g.post_eps, n, g.n_embd, st);
+}
+
+void PromptPath::prefix_gate_up(const Mat& gate, const Mat& up, int l, int n, cudaStream_t st) {
+    const auto& g = m_->geo();
+    bk::rms_norm_rows(x_, m_->layer(l).ffn_norm, tmp_, n, g.n_embd, g.rms_eps, st);
+    const auto type = m_->flags().prefill_int8 ? atx::Activations::Int8 : gate.activations;
+    const auto input = atx::rotate_input(tmp_, false, g.n_embd, n, q8_, st, type);
+    atx::product_rotated(gate.type, gate.w, input, g.n_ff, gate_, g.n_ff, false, st);
+    atx::product_rotated(up.type, up.w, input, g.n_ff, up_, g.n_ff, false, st);
+    bk::swiglu_scaled(gate_, up_, nullptr, nullptr, hidden_, n, g.n_ff, g.n_ff, st);
+}
+
+void PromptPath::prefix_down(const Mat& down, int l, int n, cudaStream_t st) {
+    const auto& g = m_->geo();
+    atx::product(down.type, down.w, hidden_, false, g.n_ff, g.n_embd, n, mlp_, g.n_embd, false, q8_, st, down.activations);
+    finish_layer(l, n, st);
 }
 
 void PromptPath::prefix_output(const StqDenseMat& o, int l, int n, cudaStream_t st) {
@@ -509,11 +554,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (g.native) {
             if (atx::supported(w.q.type) && atx::supported(w.attn_gate.type) &&
                 atx::supported(w.k.type) && atx::supported(w.v.type)) {
-                const auto x = atx::rotate_input(tmp_, false, E, rows, q8_, st, w.q.activations);
-                mul_rot(x, w.q, qg_, QG);
-                mul_rot(x, w.attn_gate, qg_ + qd, QG);
-                mul_rot(x, w.k, qg_ + 2 * qd, QG);
-                mul_rot(x, w.v, qg_ + 2 * qd + kd, QG);
+                atx_qgkv(l, rows, st);
             } else {
                 mul(w.q, tmp_, qg_, QG);
                 mul(w.attn_gate, tmp_, qg_ + qd, QG);
@@ -558,7 +599,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (g.native) {
             bk::rms_norm_rows(x_, w.ffn_norm, tmp_, rows, E, g.rms_eps, st);
             if (atx::supported(w.gate.type) && atx::supported(w.up.type)) {
-                const auto x = atx::rotate_input(tmp_, false, E, rows, q8_, st, w.gate.activations);
+                const auto type = m.flags().prefill_int8 ? atx::Activations::Int8 : w.gate.activations;
+                const auto x = atx::rotate_input(tmp_, false, E, rows, q8_, st, type);
                 mul_rot(x, w.gate, gate_, F);
                 mul_rot(x, w.up, up_, F);
             } else {

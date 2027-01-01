@@ -137,10 +137,13 @@ struct Options {
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
     bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
     bool kv_k8v5 = false;               ///< rotated Q8_0 K + rotated Q5_1 V blocks (kernels::KvInt8::k8v5)
-    /// The attention cache is quantized (int8, NVFP4 or K8V5) instead of fp16.
-    bool kv_quantized() const { return kv_int8 || kv_k8v5; }
-    /// The cache format the size helpers take: 0 fp16, 1 int8, 2 NVFP4, 3 K8V5.
-    int kv_format() const { return kv_k8v5 ? 3 : kv_fp4 ? 2 : kv_int8 ? 1 : 0; }
+    enum class Rotated { Off, Full, Sparse, KVarN4 };
+    Rotated rotated = Rotated::Off;
+    bool hybrid() const { return rotated == Rotated::KVarN4; }
+    bool turned_values() const { return kv_k8v5 || rotated != Rotated::Off; }
+    bool kv_quantized() const { return kv_int8 || turned_values(); }
+    /// The cache format the size helpers take: 0 fp16, 1 int8, 2 NVFP4, 3 K8V5, 4 rotated, 5 KVarN4.
+    int kv_format() const { return hybrid() ? 5 : rotated != Rotated::Off ? 4 : kv_k8v5 ? 3 : kv_fp4 ? 2 : kv_int8 ? 1 : 0; }
     /// K/V streaming: each attention layer keeps its first kv_resident cells on the card and the rest in page-locked RAM,
     /// read over the bus by every decode window and staged to the card for each prompt chunk (0, or at least max_context:
     /// all on the card)

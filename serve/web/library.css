@@ -8,6 +8,8 @@ main.library { display:block; flex:none; width:min(1120px, 94%); margin:32px aut
 .library .intro { justify-content:space-between; margin-bottom:24px }
 .library .grid { display:grid; grid-template-columns:minmax(0, 2fr) minmax(0, 3fr); gap:20px }
 .library form .grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px }
+.library form .wide { grid-column:1 / -1 }
+@media(max-width:480px) { .library form .grid { grid-template-columns:minmax(0,1fr) } }
 .library form { display:grid; gap:14px }
 .library label { display:grid; gap:5px; color:var(--fg-2); min-width:0 }
 .library input,.library select,.library textarea { width:100%; min-width:0; background:var(--bg); color:var(--fg); font:inherit; padding:10px; border:1px solid var(--raised); border-radius:6px; resize:vertical }

@@ -272,6 +272,107 @@ void sources() {
     }
 }
 
+void paid_rounds() {
+    using Pace = DraftPolicy::Pace;
+    using Arm = Pace::Arm;
+    DraftPolicy p(16, .03, true, 0, DraftPolicy::Cost::Streamed);
+    for (uint64_t prefix : {0ull, 50ull, 100ull}) {
+        Pace placement;
+        const uint64_t dma = prefix ? 100 : 0;
+        for (int i = 0; i < 3; ++i) placement.observe(Arm::Neural, 3, 15, 12, dma, prefix);
+        const bool probe = placement.choose(p, {}, true, 16) == Arm::Plain;
+        check(probe == (dma <= prefix), "long context or a resident target needs an actual single-row price");
+        if (probe) {
+            placement.observe(Arm::Plain, 1, 3, 2, dma, prefix);
+            check(placement.choose(p, {}, true, 16) == Arm::Plain, "accepting two drafts can still lose to a resident target");
+        }
+    }
+    Pace slow;
+    const auto next = [&] { return slow.choose(p, {}, true, 16); };
+    for (int i = 0; i < 3; ++i) slow.observe(Arm::Neural, 4, 60, 10, 200, 0);
+    check(next() == Arm::Plain, "even 3 accepted drafts can lose: sample the same placement without a launch");
+    slow.observe(Arm::Plain, 1, 0, 0, 200, 0);
+    slow.observe(Arm::Plain, 1, std::numeric_limits<double>::infinity(), 1, 200, 0);
+    slow.observe(Arm::Plain, 0, 200, 100, 200, 0);
+    slow.observe(Arm::Plain, 1, 10, 9, 200, 0);
+    SuffixDrafter::Evidence e;
+    e.match = 32; e.support = e.sources = 2; e.count = 15;
+    check(next() == Arm::Plain && slow.choose(p, e, true, 16) == Arm::Lookup, "a losing block rests, not the suffix index");
+    slow.observe(Arm::Lookup, 9, 10, 9, 200, 0);
+    check(next() == Arm::Neural && slow.choose(p, {}, false, 16) == Arm::Plain && slow.choose(p, e, true, 1) == Arm::Plain,
+          "a long copy repays the pause, but cannot enable an absent drafter or overflow the reply");
+    check(slow.choose(p, e, true, 16) == Arm::Lookup, "a supported complete span can replace a new block");
+    e.cooled = true;
+    check(slow.choose(p, e, true, 16) == Arm::Neural, "a cooled repeat cannot suppress a probe");
+    for (int i = 0; i < 3; ++i) slow.observe(Arm::Neural, 1, 6, 5, 200, 0);
+    check(next() == Arm::Neural, "zero accepted drafts at a lower measured price do not cause a blind shutdown");
+    Pace burst;
+    for (int n : {5, 13}) burst.observe(Arm::Neural, n, 79, 70, 864, 0);
+    burst.observe(Arm::Lookup, 5, 71, 70, 864, 0);
+    burst.observe(Arm::Neural, 3, 79, 70, 864, 0);
+    check(burst.choose(p, {}, true, 16) == Arm::Neural, "no forced plain passes during a profitable run");
+    for (int i = 0; i < 3; ++i) burst.observe(Arm::Neural, 1, 79, 70, 864, 0);
+    check(burst.choose(p, {}, true, 16) == Arm::Plain, "three losses actually request a baseline");
+    burst.observe(Arm::Plain, 1, 70, 69, 864, 0);
+    burst.observe(Arm::Plain, 1, 70, 69, 864, 0);
+    check(burst.choose(p, {}, true, 16) == Arm::Neural, "a transient rejection burst does not bury the next profitable span");
+    Pace persistent;
+    for (int i = 0; i < 3; ++i) persistent.observe(Arm::Neural, 1, 19, 9, 80, 0);
+    persistent.observe(Arm::Plain, 1, 10, 9, 80, 0);
+    persistent.observe(Arm::Plain, 1, 10, 9, 80, 0);
+    for (int i = 0; i < 3; ++i) persistent.observe(Arm::Neural, 1, 19, 9, 80, 0);
+    for (int i = 0; i < 4; ++i) {
+        check(persistent.choose(p, {}, true, 16) == Arm::Plain, "a second sustained loss extends the cooldown");
+        persistent.observe(Arm::Plain, 1, 10, 9, 80, 0);
+    }
+    check(persistent.choose(p, {}, true, 16) == Arm::Neural, "cost-based backoff always permits a new trial");
+    for (const int bytes : {20, 60}) {
+        Pace equal;
+        for (int n : {1, 1, 4}) equal.observe(Arm::Neural, n, 20, 10, bytes, 0);
+        equal.observe(Arm::Plain, 1, 10, 9, 18, 0);
+        check(equal.choose(p, {}, true, 8) == (bytes == 20 ? Arm::Neural : Arm::Plain),
+              "sum time / sum emitted, not a mean of ratios; compare actual DMA per emitted ID at a tie");
+    }
+}
+
+void prefix_votes() {
+    using Tail = SuffixDrafter::Tail;
+    int32_t out[8]{}, pending[8]{};
+    const int32_t key[] = {10, 20, 30};
+    SuffixDrafter s;
+    for (int i = 0; i < 5; ++i) {
+        s.append(key, 3);
+        s.append(40);
+        s.append(i < 3 ? 50 : 51);
+        s.append(i < 2 ? 60 : 61);
+        s.append(100 + i);
+    }
+    // 61 has a majority in column three, but only one vote after 40,50.
+    auto a = s.evidence_after(key, 3, 7, pending, Tail::Consensus);
+    s.append(key, 3);
+    auto b = s.evidence_after(nullptr, 0, 7, out, Tail::Consensus);
+    check(a.key == b.key && a.sources == 5 && b.agree == 1 && a.count == 2 && b.count == 2 &&
+          out[0] == 40 && out[1] == 50 && std::equal(out, out + 2, pending),
+          "an outvoted recent suffix cannot donate its tail, even before the anchor is indexed");
+    s.reset();
+    for (int id : {44, 45, 44, 45}) { s.append(key, 3); s.append(id); }
+    check(s.evidence_after(key, 3, 7, out, Tail::Consensus).count == 7 && out[0] == 44 && out[4] == 45,
+          "a longer suffix disambiguates alternating replies");
+    s.reset();
+    int separator = 100;
+    for (int id : {44, 45, 44, 45}) { s.append(key, 3); s.append(id); s.append(separator++); }
+    check(!s.evidence_after(key, 3, 7, out, Tail::Consensus).count, "equally long alternating replies have no majority");
+    s.reset();
+    for (int i = 0; i < 32; ++i) s.append(1);
+    const auto overlap = s.evidence_after(nullptr, 0, 3, out, Tail::Consensus);
+    check(overlap.count == 3 && overlap.indexed == 1 && overlap.second == 1 && out[2] == 1,
+          "overlapping copies obey the reply limit without claiming extra indexed rows");
+    s.reset();
+    for (int i = 0; i < 4; ++i) s.append(key, 3);
+    check(s.evidence_after(nullptr, 0, 8, out, Tail::Consensus).count == 8 && out[3] == 10 && out[7] == 20,
+          "a period longer than one repeats in order through a partial final period");
+}
+
 void virtual_eviction() {
     // A repeated suffix can fill both WAYS lists inside a single prediction window. Querying
     // before the write must see exactly the same sources and disagreement as the committed tail.
@@ -366,6 +467,8 @@ int run_draft_policy_test() {
     linearization();
     prices();
     sources();
+    paid_rounds();
+    prefix_votes();
     virtual_eviction();
     hybrid();
     {

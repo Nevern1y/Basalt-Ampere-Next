@@ -85,6 +85,38 @@ def _check_cancel(eng, trace, prompt):
             raise AssertionError(f'cancelled BT discarded the client prefix: reused={reused}')
 
 
+def _check_branch(eng):
+    # With two cache entries, one must remain available for the turn itself.
+    base = [1000 + (i * 7919) % 100000 for i in range(2440)]
+    edited = base.copy()
+    edited[-13] += 1
+
+    def ask(ids):
+        eng.send('GEN 4 seed=0 temperature=0 ' + ','.join(map(str, ids)))
+        picks = []
+        while True:
+            fields = eng.read('DONE').split()
+            if fields[0] == 'T':
+                picks.append(int(fields[1]))
+            if fields[0] == 'DONE':
+                if not picks or int(fields[1]) != len(picks) or fields[5] not in ('length', 'stop'):
+                    raise AssertionError(fields)
+                return picks, int(fields[8])
+
+    original, _ = ask(base)
+    changed, reuse = ask(edited)
+    repeat, turn = ask(edited)
+    back, retained = ask(base)
+    if not (0 < reuse < len(edited) - 13 and retained == reuse and turn == len(edited) - 1):
+        raise AssertionError(f'wrong branch checkpoints: {reuse}, {turn}, {retained}')
+    if original != back or changed != repeat:
+        raise AssertionError('an edit or return changed the prompt result')
+    ask([954, 7963, 323, 11698, 373])
+    cold, fresh = ask(edited)
+    if fresh or cold != changed:
+        raise AssertionError('branch result differs from reading the edited text from scratch')
+
+
 def main(engine):
     pack = os.environ.get('BASALT_MUSEGLIMMER_PACK')
     if not pack:
@@ -130,8 +162,33 @@ def main(engine):
                 if previous is None or len(previous) < len(tokens):
                     previous = tokens
             _check_cancel(eng, trace, prompt)
+            if any(line.startswith('G ') for line in trace.read_text().splitlines()):
+                raise AssertionError('reproducible requests must not train a timing policy')
+            atx = 'atx_activations' in eng.info
         finally:
             eng.stop()
+        if atx:
+            # The active slot must survive a target-only probe without replaying mask rows
+            # as context. Compare against the fixed run, not against a second adaptive one.
+            log2 = Path(folder) / 'adaptive.log'
+            eng = Engine([*base, '--serve', '--max-running', '1', '--max-context', '4096', '--spec', '16',
+                          '--suffix-draft', '0', '--vram-reserve-mib', '1152', '--ram-reserve-mib', '4096',
+                          '--kv', 'int8', '--prompt-cache', '2', '--draft-log', str(log2)], log)
+            try:
+                for limit in (33, 1, 2, 17):
+                    eng.send(f'BGEN 0 {limit} {prompt}')
+                    tokens, offered, _, _ = _read_reply(eng, limit)
+                    if tokens != previous[:limit] or (limit <= 2 and offered):
+                        raise AssertionError(f'adaptive slot diverged at limit {limit}')
+                _check_cancel(eng, log2, prompt)
+                rows = [line.split() for line in log2.read_text().splitlines() if line.startswith('G ')]
+                if not rows or any(r[1] == 'copy' or not 1 <= int(r[3]) <= int(r[2]) <= 16 for r in rows):
+                    raise AssertionError('invalid paid windows or disabled history proposed IDs')
+                if not any(r[1] == 'draft' and int(r[2]) > 1 for r in rows):
+                    raise AssertionError('no neural proposals checked')
+                _check_branch(eng)
+            finally:
+                eng.stop()
     return 0
 
 

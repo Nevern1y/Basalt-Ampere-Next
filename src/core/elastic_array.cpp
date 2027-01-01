@@ -3,6 +3,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/phase_budget.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
@@ -85,7 +86,8 @@ uint64_t ElasticArray::growth(uint64_t bytes) const {
     return target > backed_ ? target - backed_ : 0;
 }
 
-bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream) {
+bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream, uint64_t* reserve_shortfall) {
+    if (reserve_shortfall) *reserve_shortfall = 0;
     out_of_memory_ = false;
     if (unusable_) {
         err = "the array's backing is uncertain";
@@ -107,8 +109,10 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
             err = "cannot read the free device memory: " + why;
             return false;
         }
-        if (keep_free > free_b || n > free_b - keep_free) {
-            err = "the VRAM reserve of " + std::to_string(keep_free >> 20) + " MiB stays free";
+        if (const uint64_t need = PhaseBudget{free_b, keep_free}.shortfall(n)) {
+            if (reserve_shortfall) *reserve_shortfall = need;
+            err = "the VRAM reserve of " + std::to_string(keep_free >> 20) + " MiB stays free (" +
+                  std::to_string(1 + ((need - 1) >> 20)) + " MiB short)";
             return false;
         }
     }

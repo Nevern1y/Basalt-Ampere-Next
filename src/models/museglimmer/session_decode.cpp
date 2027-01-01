@@ -18,14 +18,18 @@ model::Result Session::decode(const model::DecodeRequest& r, bool prepared) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    std::string err;
     if (!prepared) {
+        if (journal_.active() && !journal_.prepare(r.pos, std::min(r.n_tokens, m_.verify_rows()), stream_, err))
+            return {model::Status::Error, "museglimmer: " + err};
         if (model::Result t; tree_window(r, t)) return t;
     }
-    std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     const int cap = m_.verify_rows();
     for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
         const int n = std::min(cap, r.n_tokens - t0);
+        if (t0 && journal_.active() && !journal_.prepare(r.pos + t0, n, stream_, err))
+            return {model::Status::Error, "museglimmer: " + err};
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
@@ -162,7 +166,13 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     return true;
 }
 
-bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {
+bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
+    if (journal_.active()) {
+        for (int i = 0; i < v.n; ++i) {
+            auto& cache = static_cast<Session*>(v.ss[i])->journal_;
+            if (!cache.prepare(v.reqs[i].pos, v.reqs[i].n_tokens, v.stream, err)) return false;
+        }
+    }
     key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
     if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
         int32_t* h = ds_->cpos_h;
@@ -232,7 +242,12 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 std::string Session::info_words() const {
     const auto mode = m_.flags().atx_int8 ? "int8" : "fp16";
     return std::string("swa_kv=") + kv_name(layer_kv(m_.kv_type(), true)) +
-           " attention=full" + (g_.atx ? std::string(" atx_activations=") + mode : "") +
+           (m_.kv_type() == KvType::Hybrid4LSA ? " attention=adaptive-lsa kv_resident=" + std::to_string(m_.flags().kv_resident) +
+                " lsa_first_full=1 host_kv_bytes=" + std::to_string(journal_.config().tier().host_bytes()) :
+                sparse_kv(m_.kv_type()) ? " attention=bounded-lsa" : " attention=full") +
+           (journal_.active() ? " kv_sink=128 kv_tail=" + std::to_string(journal_.config().tail()) + " kv_recent=fp16 kv_group=128" : "") +
+           (g_.atx ? std::string(" atx_activations=") + mode : "") +
+           (g_.atx_only ? std::string(" dense_prefill=") + (m_.flags().prefill_int8 ? "int8" : mode) : "") +
            (scaled_i8(m_.kv_type()) ? " kv_group=" + std::to_string(i8_group(m_.kv_type())) : "") +
            " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
            " host_weight_bytes=" + std::to_string(m_.host_weight_bytes()) +

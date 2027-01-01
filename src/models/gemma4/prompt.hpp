@@ -21,6 +21,18 @@ namespace basalt::models::gemma4 {
 
 class Gemma4Model;
 struct Geometry;
+struct LayerWeights;
+
+// Row-local products use a bounded activation workspace. A routed layer
+// still owns an entire chunk for the separate expert path.
+struct PromptMlp {
+    static constexpr int tile = 512;
+    float *gate, *up;
+    void* act;
+    float* scales;  // NVFP4 only
+    void run(const LayerWeights& w, const float* x, int rows, int width, int hidden, int64_t padded,
+             float eps, bool nvfp4, int capacity, float* out, cudaStream_t stream) const;
+};
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
@@ -67,8 +79,8 @@ private:
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr, *xn_ = nullptr;   // [C][E]
-    float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr, *att_ = nullptr;
-    float *g_ = nullptr, *u_ = nullptr;                                       // [C][n_ff_pad]
+    float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr;
+    float *g_ = nullptr, *u_ = nullptr;  // [MLP tile][n_ff_pad], over the dead attention planes for dense layers
     void* act_ = nullptr;                                                     // FP8 activations
     void* a4m_ = nullptr;                                                     // an NVFP4 MLP's FP4 activations
     float* gsm_ = nullptr;                                                    // and their token scales [C]

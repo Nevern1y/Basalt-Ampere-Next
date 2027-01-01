@@ -406,7 +406,7 @@ int main(int argc, char** argv) {
     }
     if (loaded.geo().atx_only) {
         auto& paired = dynamic_cast<model::PromptTailSession&>(s);
-        for (int count : {1, 14, 15, 16, 17, 254, 255, 256, 257}) {
+        for (int count : {1, 14, 15, 16, 17, 33, 63, 64, 65, 127, 128, 129, 254, 255, 256, 257}) {
             text.resize((size_t) count + 1);
             for (int i = 0; i <= count; ++i) text[i] = 1000 + i * 71;
             read(0, count);
@@ -416,14 +416,23 @@ int main(int argc, char** argv) {
             model::PrefillRequest pre;
             pre.tokens = text.data(); pre.n_tokens = pre.total_tokens = count;
             bool prepared = false;
-            check(paired.prefill_tail(pre, text.back(), prepared).ok() && prepared == (count < 16 || count == 257),
-                  "ATX tail must stay within a BF16 decode window");
+            const bool share = count > mg::kRows && count <= mg::prompt_chunk(loaded.geo()) && streamer.active() && !streamer.all_cached();
+            const auto passes = streamer.stats().passes;
+            check(paired.prefill_tail(pre, text.back(), prepared).ok() && prepared == (count < mg::kRows || count == 257 || share),
+                  "ATX tail uses the arithmetic of its own row class");
             check(prefix == save_state(count), "ATX prepared tail changed a checkpoint");
             model::DecodeRequest row;
             row.tokens = &text.back(); row.pos = count; row.n_tokens = 1; row.next_token = &got; row.logits = cut.data();
+            if (share) {
+                int32_t wrong = text.back() + 1;
+                auto changed = row;
+                changed.tokens = &wrong;
+                check(paired.decode_tail(changed).status == model::Status::Refused, "a different ATX anchor cannot consume a prepared row");
+            }
             const auto result = prepared ? paired.decode_tail(row) : s.decode_window(row);
             check(result.ok() && normal == got && !std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)),
                   "ATX last token: all logits agree with unfused execution");
+            if (share) check(streamer.stats().passes == passes + 1, "a streamed FP32 prefix and BF16 anchor use one weight pass");
             check(paired.decode_tail(row).status == model::Status::Refused, "ATX prepared row is consumed exactly once");
         }
     }

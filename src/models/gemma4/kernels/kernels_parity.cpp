@@ -7,6 +7,11 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/prefill/fp8_gemm.hpp"
+#include "models/gemma4/model.hpp"
+#include "models/gemma4/prompt.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -213,6 +218,45 @@ std::vector<float> run_case(const Case& cs, std::mt19937& rng, bool check, std::
                     (void*) scr, (void*) dpos})
         cudaFree(p);
     return got;
+}
+
+void mlp_tiles(bool nvfp4) {
+    namespace fp8 = basalt::prefill::fp8;
+    namespace fp4 = basalt::prefill::fp4_dense;
+    constexpr int E = 256, F = 512, rows = 2048;
+    std::mt19937 rng(419);
+    auto* x = dev(randv(rows * E, rng));
+    auto* norm = dev(std::vector<float>(E, 1.f));
+    auto* scale = dev(std::vector<float>{.015625f});
+    auto* y = dev(std::vector<float>(rows * E));
+    LayerWeights layer;
+    layer.ffn_norm = norm;
+    const size_t bytes = nvfp4 ? basalt::kernels::nvfp4p::bytes(F, E) : F * E;
+    std::vector<uint8_t> weights(3 * bytes);
+    for (auto& b : weights) b = (uint8_t) (rng() % 64 + (rng() & 128));
+    if (nvfp4) for (int i = 0; i < 3; ++i)
+        std::fill_n(weights.data() + i * bytes + F * E / 2, F * E / 16, uint8_t(0x38));
+    auto* w = dev(weights);
+    layer.gate = {w, scale, F, E}; layer.up = {w + bytes, scale, F, E}; layer.down = {w + bytes * 2, scale, E, F};
+    const auto run = [&](int n, int cap) {
+        auto* scratch = dev(std::vector<float>(2 * cap * F));
+        auto* act = dev(std::vector<uint8_t>(nvfp4 ? fp4::act_bytes(cap, F) : fp8::act_bytes(cap, F)));
+        auto* gs = dev(std::vector<float>(cap));
+        cudaMemset(y, 0xff, n * E * 4);
+        PromptMlp{scratch, scratch + cap * F, act, gs}.run(layer, x, n, E, F - 7, F, 1e-6f, nvfp4, cap, y, nullptr);
+        const auto data = host(y, n * E);
+        cudaFree(scratch); cudaFree(act); cudaFree(gs);
+        return data;
+    };
+    for (const int n : {511, 512, 513, 1024, 2048}) {
+        const auto whole = run(n, n), tiled = run(n, PromptMlp::tile);
+        const bool finite = std::all_of(whole.begin(), whole.end(), [](float a) { return std::isfinite(a); });
+        const bool live = std::any_of(whole.begin(), whole.end(), [](float a) { return a != 0; });
+        const bool same = std::memcmp(whole.data(), tiled.data(), whole.size() * sizeof(float)) == 0;
+        std::printf("%d rows: ", n);
+        expect(finite && live && same, nvfp4 ? "NVFP4 tiled GELU vs full chunk" : "FP8 tiled GELU vs full chunk", same ? 0 : 1);
+    }
+    cudaFree(x); cudaFree(norm); cudaFree(scale); cudaFree(y); cudaFree(w);
 }
 
 void glue_checks(std::mt19937& rng) {
@@ -1006,6 +1050,8 @@ int main() {
     prompt_case("prompt attention, full layer (32x512, 4 kv), 200 rows", {32, 4, 512, 64, 0, true}, 900, 200, KvType::F16, rng);
     prompt_case("prompt attention, window layer (32x256, 16 kv, window 64), 150 rows", {32, 16, 256, 128, 64, false}, 333, 150,
                 KvType::F16, rng);
+    mlp_tiles(false);
+    mlp_tiles(true);
     glue_checks(rng);
     fused_checks(rng);
     experts_mxfp8_checks(rng);

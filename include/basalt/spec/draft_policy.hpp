@@ -123,6 +123,23 @@ public:
         bool lookup = false;
         int t = 1;                      // window size (1 + drafts)
     };
+
+    // Request-local prices. Never compare different placements, or divide a shared
+    // batch time among its clients. The plain arm retains the drafter's KV maintenance.
+    class Pace {
+    public:
+        enum class Arm { Plain, Lookup, Neural };
+        // target_ms is the part of wall_ms spent verifying and committing, not an extra cost.
+        void observe(Arm arm, int emitted, double wall_ms, double target_ms, uint64_t h2d, uint64_t prefix_bytes);
+        Arm choose(const DraftPolicy& policy, const SuffixDrafter::Evidence& copy, bool neural, int width) const;
+    private:
+        struct CostSum {
+            double ms = 0, bytes = 0, ids = 0;
+            int rounds = 0;
+        } plain_, history_, block_;
+        double verify_ms_ = 0;
+        int pause_ = 0, plain_age_ = 0, losses_ = 0;
+    };
     /// Calibrate only alternatives at visited parents, using the sampler's compact path and its last bonus pick.
     void observe_tree(const DraftProposal& tree, int t, const int32_t* picks, int accepted, bool terminal);
     double expected(const DraftProposal& proposal, int rows, int64_t max_new) const;

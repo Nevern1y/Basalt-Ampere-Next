@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/core/dense_weight_streamer.hpp"
+#include "basalt/models/museglimmer/atx.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
@@ -40,6 +41,12 @@ public:
     void finish_layer(int l, int rows, cudaStream_t st);
     void prefix_query(const StqDenseMat& q, int layer, Prefix p, const SegKv& kv, cudaStream_t st);
     void prefix_output(const StqDenseMat& o, int layer, int n, cudaStream_t st);
+    // A streamed ATX pass shares the weight, never the prompt and decode activations.
+    void atx_qgkv(int layer, int rows, cudaStream_t st, const atx::Rotated* tail = nullptr, float* tail_out = nullptr);
+    void prefix_attention(int layer, Prefix p, const SegKv& kv, cudaStream_t st);
+    void prefix_output(const Mat& o, int layer, int n, cudaStream_t st);
+    void prefix_gate_up(const Mat& gate, const Mat& up, int layer, int n, cudaStream_t st);
+    void prefix_down(const Mat& down, int layer, int n, cudaStream_t st);
     void streamed_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, int layer, int n,
                       cudaStream_t st, core::ScopedStreamWeight& gg, core::ScopedStreamWeight& gu);
     bool init(const MuseGlimmerModel& m, std::string& err, bool later = false);

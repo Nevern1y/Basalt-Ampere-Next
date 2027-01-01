@@ -176,6 +176,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    report_lsa();
     split_sync();
     graphs_.clear();
     split_graphs_.clear();
@@ -201,6 +202,9 @@ bool Session::init(std::string& err) {
     pooled_.resize((size_t) m_.cut().cards());
     uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter(), m_.verify_rows()), err);
     if (!fixed) return false;
+    if (hybrid_kv(m_.kv_type()) && !journal_.open(journal_config(g_, m_.kv_type(), m_.context(), (int) m_.flags().kv_resident),
+                                                 &pooled_[0], nullptr, err))
+        return false;
     for (int card = 0; card < m_.cut().cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
         core::PooledKv& pooled = pooled_[(size_t) card];
@@ -212,6 +216,7 @@ bool Session::init(std::string& err) {
             if (!full.empty() && (full_cs = pooled.add_cells(full, m_.context(), full_at, err)) == 0) return false;
             if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
+        global_stride_ += journal_.active() ? journal_.config().body_row() : (uint64_t) full_cs;
         size_t full_next = 0, ring_next = 0;
         for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
             SegKv& c = caches_[(size_t) l];
@@ -220,6 +225,10 @@ bool Session::init(std::string& err) {
                 c.k = ring_at[ring_next++];
                 c.v = ring_at[ring_next++];
                 c.cs = c.vcs = ring_cs;
+            } else if (journal_.active()) {
+                const int index = int(full_next++);
+                c = {journal_.keys(index), journal_.values(index), m_.context(), (int64_t) journal_.config().warm_row(),
+                     (int64_t) journal_.config().warm_row(), journal_.view(index), journal_.tiers().view(index)};
             } else {
                 c.cap = m_.context();
                 c.k = full_at[full_next++];

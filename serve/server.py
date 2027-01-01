@@ -292,8 +292,16 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 "devices": plan.get("devices"),
             }
             requested_kv = cfg["requested"]["kv"]
-            if cfg.get("arch") == "museglimmer" and requested_kv is not None and plan.get("kv") != requested_kv:
+            if cfg.get("arch") in ("museglimmer", "qwen35") and requested_kv is not None and plan.get("kv") != requested_kv:
                 raise ModelError(f"{a.model}: native plan did not confirm --kv {requested_kv}")
+            prefill = flag_value(raw_words, "--dense-prefill")
+            if prefill is not None:
+                if plan.get("dense_prefill") != prefill:
+                    raise ModelError(f"{a.model}: native plan did not confirm --dense-prefill {prefill}")
+                cfg["requested"]["dense_prefill"] = cfg["launch_plan"]["dense_prefill"] = prefill
+            if requested_kv in ("fp16-lsa", "rotated-lsa", "rotated") or (requested_kv or "").startswith("hybrid-kvarn"):
+                cfg["launch_plan"]["attention"] = ("adaptive-lsa" if requested_kv == "hybrid-kvarn4-lsa" else
+                                                   "bounded-lsa" if requested_kv.endswith("-lsa") else "full")
             requested_atx = flag_value(raw_words, "--atx-activations")
             if requested_atx is not None and plan.get("atx_activations") != requested_atx:
                 raise ModelError(f"{a.model}: native plan did not confirm --atx-activations {requested_atx}")

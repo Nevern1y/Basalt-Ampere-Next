@@ -106,8 +106,8 @@ python launch.py --model Compact.basalt --max-running 1 --vision off --spec 0 --
 The native text path keeps the Q8_0 embedding and the AIT2/3/4_U2_512, AI65NL, AIF25_V3 and AIF35_V3
 slabs as stored. Basalt applies the signed H256 transform to the input, uses FP16 operands with FP32 accumulation
 by default, and preserves the learned per-channel Q/K gains. The [source formats](https://github.com/JakeATX/llamAmpere/tree/v0.9.4/ggml)
-are not standard llama.cpp quantizers. Basalt keeps full attention on global layers and sliding windows on local
-layers. It does not load the LSA map. The author's LSA memory and speed figures do not apply.
+are not standard llama.cpp quantizers. Basalt defaults to full attention on global layers and sliding windows on local
+layers. The optional bounded sparse profiles score the keys directly, without the author's LSA map or speed claims.
 
 ### Optional ATX DFlash 2 companion
 

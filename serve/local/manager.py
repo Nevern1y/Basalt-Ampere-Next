@@ -295,6 +295,10 @@ class Manager:
                     raise Problem('load_failed', 'Native engine did not load the planned context')
                 actual = result.get('actual')
                 expected = self.selected.facts
+                for field in ('dense_prefill', 'attention'):
+                    if field in expected and (not isinstance(actual, dict) or actual.get(field) != expected[field]
+                                              or actual.get('kv') != expected['kv']):
+                        raise Problem('load_failed', f'Native engine did not preserve the planned {field} or KV setting')
                 if 'atx_activations' in expected:
                     if not isinstance(actual, dict):
                         raise Problem('load_failed', 'Native engine did not report the active ATX settings')

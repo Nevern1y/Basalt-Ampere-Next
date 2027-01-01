@@ -168,6 +168,76 @@ double DraftPolicy::copy_rate(const SuffixDrafter::Evidence& e) const {
     return (e.accepted + kPriorN * kPriorQ[bucket(e.match)]) / (e.accepted + e.rejected + kPriorN);
 }
 
+void DraftPolicy::Pace::observe(Arm arm, int emitted, double wall_ms, double target_ms, uint64_t h2d, uint64_t prefix_bytes) {
+    if (emitted < 1 || !(target_ms > 0 && target_ms <= wall_ms) || !std::isfinite(wall_ms)) return;
+    if (arm == Arm::Neural) verify_ms_ += target_ms;
+    auto& sum = arm == Arm::Neural ? block_ : arm == Arm::Lookup ? history_ : plain_;
+    // Short blocks for neural trials, slowly refresh the alternatives as the context grows.
+    if (arm != Arm::Neural && sum.rounds >= kProbes) {
+        constexpr double retain = 1.0 - 1.0 / kProbes;
+        sum.ms *= retain;
+        sum.bytes *= retain;
+        sum.ids *= retain;
+        --sum.rounds;
+    }
+    sum.ms += wall_ms;
+    sum.bytes += (double) h2d;
+    sum.ids += emitted;
+    ++sum.rounds;
+    if (pause_) pause_ = std::max(0, pause_ - emitted);
+    if (arm == Arm::Plain) plain_age_ = 0;
+    else if (plain_.rounds && ++plain_age_ >= kStale) plain_ = {};
+    if (block_.rounds < kProbes) return;
+    const double price = block_.ms / block_.ids;
+    // A streamed verify already paid for one pass. Use its measured duration only
+    // to decide whether a plain trial is warranted. Never pause on an estimate.
+    constexpr double noise = 0.03;
+    if (!plain_.rounds) {
+        // Once the KV working set rivals the remaining transfers, a multi-row
+        // verify is no proxy for one plain row. Measure that row on this placement.
+        // Never convert bytes to milliseconds or add overlapped DMA to wall time.
+        if (h2d <= prefix_bytes || price >= (1 - noise) * verify_ms_ / block_.rounds) return;
+        // A profitable group needs no plain trial. Retire it even if a copy
+        // split the group; its gains must not mask a later rejection streak.
+        block_ = {};
+        verify_ms_ = 0;
+        losses_ = 0;
+        return;
+    }
+    const double relative = price / (plain_.ms / plain_.ids);
+    // A failed trial itself counts as a plain step. Long pauses need repeated
+    // losses: a transient rejection run often ends with a very predictable span.
+    if (relative > 1 + noise || (relative >= 1 - noise && block_.bytes / block_.ids >= plain_.bytes / plain_.ids)) {
+        losses_ = std::min(losses_ + 1, 4);
+        const int delay = (int) std::ceil(std::min(2.0, relative) * (1 << (losses_ - 1)));
+        pause_ = std::max(1, delay - (arm == Arm::Plain));
+    } else losses_ = 0;
+    block_ = {};
+    verify_ms_ = 0;
+}
+
+DraftPolicy::Pace::Arm DraftPolicy::Pace::choose(const DraftPolicy& policy, const SuffixDrafter::Evidence& e,
+                                               bool neural, int width) const {
+    if (width < 2) return Arm::Plain;
+    const bool trial = block_.rounds >= kProbes && !plain_.rounds;
+    const bool run = neural && !pause_ && !trial;
+    if (!e.cooled && e.count > 0) {
+        // Compare an actual, bounded copy against the normal block, not the number of
+        // rows in its buffer. Never buy a neural launch just to override it with a copy.
+        if (!neural) return Arm::Lookup;
+        const bool strong = e.match >= SuffixDrafter::LONG_ORDER || e.accepted > e.rejected;
+        if (strong) {
+            if (!run) return Arm::Lookup;
+            const double ids = copy_tokens(policy.copy_rate(e), std::min(e.count, width - 1));
+            const auto& alt = history_.rounds ? history_ : plain_;
+            double expected = block_.rounds ? block_.ids / block_.rounds : 1.0 + 0.7 * (width - 1);
+            if (alt.rounds && block_.rounds) expected *= (alt.ms / alt.rounds) / (block_.ms / block_.rounds);
+            if (ids > expected * (1.0 + policy.margin_)) return Arm::Lookup;
+        }
+    }
+    return run ? Arm::Neural : Arm::Plain;
+}
+
 bool DraftPolicy::skip_lookup(const SuffixDrafter::Evidence& e, int window, int path, bool grammar) const {
     const int t = std::clamp(window, 1, max_t_);
     path = std::clamp(path, 1, t);

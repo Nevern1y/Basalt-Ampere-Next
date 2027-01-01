@@ -9,6 +9,8 @@
 // is online, in fp32, base 2. (The prompt attention is attn_prompt.cu.)
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
+#include "basalt/kernels/rotated_kv.cuh"
+#include "basalt/kernels/hybrid_kv.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -35,6 +37,8 @@ struct MmaArgs {
     KvType kv_type = KvType::F16;
     float* out = nullptr;
     const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
+    const uint32_t* mask = nullptr;
+    int mask_words = 0;
 };
 
 void check(const char* what) {
@@ -64,13 +68,14 @@ struct Cfg {
 template <int RG, int KF, int kKeys>
 struct RawLayout {
     using C = Cfg<RG, kKeys>;
-    static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16 && KF != (int) KvType::N4;
+    static constexpr bool kAdaptive = rotated_kv((KvType) KF) || sparse_kv((KvType) KF);
+    static constexpr bool kFrag = RG == 1 && !kAdaptive && KF != (int) KvType::F16 && KF != (int) KvType::N4;
     static constexpr int kRow = kFrag ? C::kRowF : HD;   // a raw row's bytes
     static constexpr int kCodes = kFrag ? C::kRawCodesF : C::kRawCodes;
     static constexpr int kGroup = i8_group((KvType) KF);
     static constexpr int kStage = kCodes + (scaled_i8((KvType) KF) ? 2 * kKeys * (HD / kGroup) * 2 : 0);
     static constexpr int kOff = kFrag ? 0 : 2 * C::kTile;   // the raw stages' offset
-    static constexpr size_t kBytes = kOff + (KF == (int) KvType::F16 ? 0 : 2 * kStage);
+    static constexpr size_t kBytes = kAdaptive ? C::kTile : kOff + (KF == (int) KvType::F16 ? 0 : 2 * kStage);
 };
 
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
@@ -367,7 +372,9 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
     };
 
-    if constexpr (kDirect) {
+    if constexpr (R::kAdaptive) {
+        static_assert(RG == 1);
+    } else if constexpr (kDirect) {
         stage_tiles(t0, 0);
     } else if constexpr (R::kFrag) {
         stage_raw(t0, 0);
@@ -389,36 +396,123 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const float2 hv = __half22float2(hi);
             ql[ks][r] = rok[e] ? pack_h2(v.x - hv.x, v.y - hv.y) : 0u;
         }
-    if constexpr (!kDirect && !R::kFrag) {
+    if constexpr (!R::kAdaptive && !kDirect && !R::kFrag) {
         // The second group is committed even when there is only one tile.
         cp_wait<1>();
         __syncthreads();
         convert(0, 0);
     }
-    for (int tile = t0; tile <= t1; ++tile) {
-        const int buf = (int) ((tile - t0) & 1);
-        cp_wait<0>();
-        __syncthreads();   // the tile is in (fp16: its rows; else converted, and the next one's raw rows); every warp is
-                           // done with the last tile
-        if constexpr (kDirect) {
-            if (tile < t1) stage_tiles(tile + 1, buf ^ 1);
-        } else if constexpr (R::kFrag) {
-            if (tile < t1) stage_raw(tile + 1, buf ^ 1);
-        } else if (tile < t1) {
-            if (tile + 1 < t1) stage_raw(tile + 2, buf);
-            convert(buf ^ 1, buf ^ 1);
+    if constexpr (R::kAdaptive) {
+        // One warp owns all G query heads, including in a tree or heterogeneous batch.
+        // Materialize only the current tile, and only its keys until a value is needed.
+        auto* kt = reinterpret_cast<__half*>(sm);
+        auto* vt = kt + kKeys * C::kLd;
+        const int64_t cb = kv_cell_bytes((KvType) KF, sh.n_kv, HD);
+        constexpr bool compact = KF == (int) KvType::Hybrid3Qjl;
+        const int boundary = hybrid_kv((KvType) KF) ? cache.journal.shape(HD).boundary(a.pos[r]) : 0;
+        const auto expand = [&](int tile, bool value, __half* dst, bool residual = false) {
+            const auto* base = static_cast<const uint8_t*>(value ? cache.v : cache.k);
+            const int64_t stride = value ? cache.vcs : cache.cs;
+            for (int i = lane; i < kKeys * (HD / 8); i += 32) {
+                const int row = i / (HD / 8), d = (i % (HD / 8)) * 8, key = tile * kKeys + row;
+                uint4 v = make_uint4(0, 0, 0, 0);
+                if (key >= kmin && key <= kmax) {
+                    if constexpr (hybrid_kv((KvType) KF)) {
+                        const int cell = (int) cell_of(key);
+                        if (residual) v = bk::hybrid::Record<HD, true>::load(cache.journal, h, cell, d, false, true);
+                        else v = bk::hybrid::read128<compact>(cache.journal, base, stride, h, key, cell, d, boundary, value);
+                    } else {
+                        const auto* cell = base + cell_of(key) * (stride ? stride : cb);
+                        if constexpr (rotated_kv((KvType) KF)) {
+                            const auto* b = reinterpret_cast<const bk::rotated::Block*>(cell + h * HD);
+                            v = bk::rotated::load8(b[d / 32], d / 8 % 4);
+                        } else v = *reinterpret_cast<const uint4*>(cell + 2 * (h * HD + d));
+                    }
+                }
+                *reinterpret_cast<uint4*>(dst + row * C::kLd + d) = v;
+            }
+            __syncwarp();
+        };
+        for (int tile = t0; tile <= t1; ++tile) {
+            if constexpr (KF == (int) KvType::Hybrid4) {
+                const int page = tile * kKeys / bk::hybrid::G - 1;
+                if (a.mask && boundary > (cache.journal.resident + 1) * bk::hybrid::G &&
+                    page >= 0 && tile * kKeys < boundary && !(a.mask[r * a.mask_words + page / 32] & (1u << (page & 31)))) continue;
+            }
+            expand(tile, false, kt);
+            float score[kKeys / 8][4] = {};
+            qk(kt, score);
+            if constexpr (compact) {
+                if (tile * kKeys >= bk::hybrid::G && tile * kKeys < boundary) {
+                    expand(tile, false, vt, true);
+                    const auto node = tree_cell(tt, a.pos[r]);
+#pragma unroll
+                    for (int ks = 0; ks < KS; ++ks) {
+                        unsigned z[4];
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int d = ks * 16 + 2 * t + (j >> 1) * 8;
+                            const float* v = bk::hybrid::projected(cache.journal, node, sh.n_head, rhead[j & 1]) + d;
+                            z[j] = pack_h2(v[0], v[1]);
+                        }
+                        unsigned b0, b1, b2, b3;
+                        ldsm_x4(b0, b1, b2, b3, vt + (lane & 7) * C::kLd + (lane >> 4) * 8 * C::kLd + ks * 16 + ((lane >> 3) & 1) * 8);
+                        mma16816(score[0], z, b0, b1);
+                        mma16816(score[1], z, b2, b3);
+                    }
+                    __syncwarp();
+                }
+            }
+            if (sparse_kv(a.kv_type) && !hybrid_kv(a.kv_type)) {
+                bool need = false;
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    float mx = -INFINITY;
+#pragma unroll
+                    for (int n = 0; n < kKeys / 8; ++n) mx = fmaxf(mx, fmaxf(score[n][2 * e], score[n][2 * e + 1]));
+                    const bool skip = bk::rotated::negligible(tile * kKeys, kKeys, (int64_t) a.pos[r] + 1, quad_max(mx) * kLog2e, m[e]);
+                    need |= rok[e] && !skip;
+                    if (skip) {
+#pragma unroll
+                        for (int n = 0; n < kKeys / 8; ++n) score[n][2 * e] = score[n][2 * e + 1] = -INFINITY;
+                    }
+                }
+                if (!__any_sync(0xffffffffu, need)) {
+                    // Voting is not a memory fence. The next tile overwrites K
+                    // even when there was no V load to synchronize the warp.
+                    __syncwarp();
+                    continue;
+                }
+            }
+            expand(tile, true, vt);
+            soft_pv(tile, score, vt);
+            __syncwarp();
         }
-        cp_commit();
-        if (!wact || tile < wt0 || tile > wt1) continue;   // another row's tile
-        float s[kKeys / 8][4] = {};
-        if constexpr (R::kFrag) {
-            const __half* Rt = reinterpret_cast<const __half*>(sm + buf * R::kStage);
-            qk(Rt, s);
-            soft_pv(tile, s, Rt);
-        } else {
-            const __half* Kt = reinterpret_cast<const __half*>(sm + buf * C::kTile);
-            qk(Kt, s);
-            soft_pv(tile, s, Kt + kKeys * C::kLd);
+    } else {
+        for (int tile = t0; tile <= t1; ++tile) {
+            const int buf = (int) ((tile - t0) & 1);
+            cp_wait<0>();
+            __syncthreads();   // tile ready, no remaining readers of the previous stage
+            if constexpr (kDirect) {
+                if (tile < t1) stage_tiles(tile + 1, buf ^ 1);
+            } else if constexpr (R::kFrag) {
+                if (tile < t1) stage_raw(tile + 1, buf ^ 1);
+            } else if (tile < t1) {
+                if (tile + 1 < t1) stage_raw(tile + 2, buf);
+                convert(buf ^ 1, buf ^ 1);
+            }
+            cp_commit();
+            if (!wact || tile < wt0 || tile > wt1) continue;   // another row's tile
+            float s[kKeys / 8][4] = {};
+            if constexpr (R::kFrag) {
+                const __half* Rt = reinterpret_cast<const __half*>(sm + buf * R::kStage);
+                qk(Rt, s);
+                soft_pv(tile, s, Rt);
+            } else {
+                const __half* Kt = reinterpret_cast<const __half*>(sm + buf * C::kTile);
+                qk(Kt, s);
+                soft_pv(tile, s, Kt + kKeys * C::kLd);
+            }
         }
     }
 #pragma unroll
@@ -466,8 +560,25 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     MmaArgs a;
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
+    // A captured graph is keyed by this upper bound, not the launch's current position.
+    // A mixed batch or a boundary-crossing graph uses per-row journal dispatch instead.
+    if (hybrid_kv(a.kv_type) && d.max_keys <= d.kv.c[0].journal.shape(HD).native_rows()) a.kv_type = KvType::F16;
+    if (const auto* tier = d.kv.c[0].tier; tier && d.kv.c[0].journal.shape(HD).groups(d.max_keys - 1) > tier->resident) {
+        core::select_pages(*tier, d.q, d.pos, d.sh.n_head, rows, st);
+        a.mask = tier->masks;
+        a.mask_words = (tier->pages + 31) / 32;
+    }
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
+    if (rotated_kv(a.kv_type) || sparse_kv(a.kv_type)) {
+        const dim3 grid((unsigned) chunk_bound(keys), (unsigned) (rows * d.sh.n_kv));
+        if (d.kv_type == KvType::Hybrid3Qjl) launch_kf<1, (int) KvType::Hybrid3Qjl>(a, rows, grid, st);
+        else if (hybrid_kv(d.kv_type)) launch_kf<1, (int) KvType::Hybrid4>(a, rows, grid, st);
+        else if (rotated_kv(d.kv_type)) launch_kf<1, (int) KvType::Rotated>(a, rows, grid, st);
+        else launch_kf<1, (int) KvType::F16LSA>(a, rows, grid, st);
+        check("attn_chunks");
+        return;
+    }
     const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
     if (rg > 1) launch<kDecRows>(a, rows, grid, st);

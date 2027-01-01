@@ -40,8 +40,13 @@ constexpr int kTypeNvfp4Planes = 45;
 
 constexpr uint64_t kDefaultReserveMiB = 640;
 
-// --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
 KvType kv_type_of(const std::string& kv) {
+    if (kv == "hybrid-kvarn4") return KvType::Hybrid4;
+    if (kv == "hybrid-kvarn4-lsa") return KvType::Hybrid4LSA;
+    if (kv == "hybrid-kvarn3-qjl") return KvType::Hybrid3Qjl;
+    if (kv == "rotated") return KvType::Rotated;
+    if (kv == "rotated-lsa") return KvType::RotatedLSA;
+    if (kv == "fp16-lsa") return KvType::F16LSA;
     return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
 }
 
@@ -57,6 +62,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
     ring.clear();
     ring_cap = ring_cells(g);
     for (int l = l0; l < (l1 < 0 ? g.n_layers : l1); ++l) {
+        if (hybrid_kv(kv) && !g.swa[(size_t) l]) continue;
         std::vector<uint64_t>& to = g.swa[(size_t) l] ? ring : full;
         to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
         to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
@@ -521,13 +527,23 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cudaGetDevice(&device_);
     load_dev_ = device_;
     kv_ = kv_type_of(req.kv);
+    if (!req.kv.empty() && req.kv != kv_name(kv_)) return {model::Status::Refused, "museglimmer: unsupported KV format " + req.kv};
     const Geometry& g = pack_.geo;
     if (req.atx_int8 && !g.atx) return {model::Status::Refused, "museglimmer: INT8 activations require an ATX target"};
+    if (req.prefill_int8 && (!g.atx_only || req.atx_int8))
+        return {model::Status::Refused, "museglimmer: --dense-prefill int8 needs all-ATX layers with A16 decode"};
     // Preserve existing I8 sessions. With quantized ATX inputs, two 128-wide heads can
     // store eight scales in the same 272-byte cell and avoid sharing an outlier across 64 channels.
     if (req.atx_int8 && kv_ == KvType::I8) kv_ = KvType::I8G32;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     const bool split = req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1;
+    first_global_ = int(std::find(g.swa.begin(), g.swa.end(), false) - g.swa.begin());
+    if (hybrid_kv(kv_) && (split || first_global_ == g.n_layers))
+        return {model::Status::Refused, "museglimmer: hybrid KV needs global attention on one GPU"};
+    if (kv_ == KvType::Hybrid4LSA && !req.auto_sessions && req.sessions > 1)
+        return {model::Status::Refused, "museglimmer: tiered KV needs one running slot"};
+    if (req.kv_resident && (kv_ != KvType::Hybrid4LSA || req.kv_resident < 4096 || req.kv_resident % 128 || req.kv_resident > want))
+        return {model::Status::Refused, "museglimmer: --kv-resident needs hybrid-kvarn4-lsa and 4096..context in groups of 128"};
     if (req.draft && req.spec > museglimmer::verify_rows(pack_, 1, req.spec, split))
         return {model::Status::Refused, "museglimmer: --spec above " + std::to_string(kRows) +
                                        " requires a single-card PAIR1 or NVFP4 target (up to " + std::to_string(kTreeNodes) + " rows)"};
@@ -544,6 +560,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!split_open(req.gpus, err)) return {model::Status::Error, err};
     }
     desc_.arch = "museglimmer";
+    desc_.dense_input = req.prefill_int8 ? "int8-gate-up" : req.atx_int8 ? "atx-int8" : g.atx_only ? "fp16" :
+                        pack_.has_stq && stq_prompt_q8_enabled() ? "stq-int8" : pack_.mx8 ? "mxfp8" :
+                        pack_.has_stq ? "stq-fp16" : g.native ? "native" : "nvfp4";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
     desc_.n_vocab = g.n_vocab;
@@ -722,6 +741,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (!core::measure_dense_room(working_set, ob.vram_free, err)) return fail(err);
             if (ob.vram_free < gpu.spendable) placement = fit();
         }
+        // Desktop allocations compete even with a tiny KV. Size their protection independently
+        // of context, after fixing the slots and KV tier. Do not rerun tier selection on a soft goal.
+        const auto protect = [&](Placement& p) -> uint64_t {
+            if (!gran || !p.weights.fits || p.weights.ring_slots < ob.min_ring_slots || !platform::gpu_memory_pages()) return 0;
+            const auto archive = p.resident ? journal_config(g, kv_, want, p.resident).tier().host_bytes() : 0;
+            return p.weights.make_revocable(descs, ob.host_budget - archive, asked);
+        };
+        uint64_t revocable = protect(placement);
         if (placement.weights.fits && pack_fixed) {
             try {
                 fixed_arena_ = std::make_unique<core::DeviceArena>(fixed_aligned, device_);
@@ -730,6 +757,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 (void) cudaGetLastError();
                 ob.vram_required += (fixed_separate - core::cuda_malloc_bytes(fixed_aligned));
                 placement = fit();
+                revocable = protect(placement);
             }
         }
         if (placement.weights.fits && placement.weights.arena_bytes > 0) {
@@ -744,9 +772,24 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 (void) cudaGetLastError();
                 for (auto& d : descs) d.packed = false;
                 placement = fit();
+                revocable = protect(placement);
             }
         }
+        if (revocable)
+            basalt::log::info("basalt museglimmer", "elastic placement: %llu MiB less permanent VRAM after DMA staging (target %llu MiB)",
+                              (unsigned long long) (revocable >> 20), (unsigned long long) (asked >> 20));
         flags_.sessions = placement.slots;
+        flags_.kv_resident = placement.resident;
+        desc_.sealed_resident = placement.resident;
+        if (hybrid_kv(kv_)) {
+            const auto cfg = journal_config(g, kv_, want, placement.resident);
+            const auto tier = cfg.tier();
+            desc_.native_kv_rows = cfg.native_rows();
+            desc_.host_kv_bytes = tier.host_bytes();
+            basalt::log::info("basalt museglimmer", "hybrid KV: sink=128 fp16 tail=%d fp16 group=128, device=%llu MiB pinned=%llu MiB, %d/%d body pages resident",
+                              cfg.tail(), (unsigned long long) ((cfg.warm_bytes() + cfg.body_bytes() + tier.workspace() + cfg.projection_bytes()) >> 20),
+                              (unsigned long long) (tier.host_bytes() >> 20), tier.resident, tier.pages);
+        }
         verify_rows_ = placement.rows;
         scratch = placement.scratch;
         pool_floor_ = placement.pool;
@@ -934,6 +977,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (need > free_b)
         return fail("insufficient VRAM after placement: scratch, KV and reserve need " + std::to_string(need >> 20) +
                     " MiB, " + std::to_string(free_b >> 20) + " MiB available");
+    // A streamed graph requires every DMA weight at a stable device address. Even
+    // with all KV parked, only the idle prompt arena and uncommitted room can hold
+    // them. Don't charge every active slot for a graph we will never capture.
+    if (streamer_.active() && g.atx_only) {
+        const uint64_t prompt = PromptPath::bytes(g, draft, pack_.has_stq, stage_cells, pack_.mx8);
+        streamed_graphs_ = !streamer_.profiling() && streamer_.host_bytes() <= free_b - spare - scratch + prompt;
+        if (!streamed_graphs_) pool_floor_ -= kSessionGraphs;
+    }
     ctx_ = want;
     if (pack_.has_stq && stq_prompt_q8_enabled())
         basalt::log::info("basalt museglimmer", "STQ prefill: experimental INT8 (BASALT_STQ_PROMPT_Q8=1); decode unchanged");
@@ -1005,7 +1056,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest&, std::vector<st
     // what one conversation of the whole context maps on card c, its window graphs counted
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     const auto one_conv = [&](int c) {
-        return pool_bytes(geo(), kv_, ctx_, has_drafter(), verify_rows(), gran, cut_.begin(c), cut_.end(c)) + graph_bytes();
+        return pool_bytes(geo(), kv_, ctx_, has_drafter(), verify_rows(), gran, cut_.begin(c), cut_.end(c), (int) flags_.kv_resident) + graph_bytes();
     };
     for (int i = 0; i < slots; ++i) {
         // a slot costs only its own small buffers idle: slots past the first are made while every card's pool keeps one
@@ -1102,6 +1153,11 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest&, std::vector<st
         }
         kv_pool(c).pool.set_budget(budget);
         all += budget;
+    }
+    if (hybrid_kv(kv_)) {
+        basalt::log::info("basalt museglimmer", "KV pool: %.2f GiB for logits, graphs, rings and journal; context %lld per slot",
+                          (double) all / (double) kGiB, (long long) ctx_);
+        return {};
     }
     int64_t positions = INT64_MAX;   // the card that fills first
     for (int c = 0; c < cards; ++c)

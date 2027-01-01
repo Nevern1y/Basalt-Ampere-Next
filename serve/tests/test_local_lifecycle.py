@@ -202,7 +202,9 @@ class NativeLoad(unittest.TestCase):
     def test_worker_cannot_drop_a_planned_atx_mode_or_drafter(self):
         from unittest.mock import Mock
         expected = dict(context=4096, slots=1, vision=False, spec=8, drafter='dflash2', kv='nvfp4', atx_activations='int8')
-        for missing in ('atx_activations', 'kv', 'spec', 'drafter'):
+        for missing in ('atx_activations', 'kv', 'spec', 'drafter', 'dense_prefill', 'attention'):
+            if missing in ('dense_prefill', 'attention'):
+                expected = dict(expected, kv='rotated-lsa', dense_prefill='int8', atx_activations='fp16', attention='bounded-lsa')
             with self.subTest(missing=missing):
                 item = Mock(backend='basalt', facts=dict(expected, devices=[]))
                 item.refresh.return_value = item

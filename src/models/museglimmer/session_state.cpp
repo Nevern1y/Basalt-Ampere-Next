@@ -7,7 +7,7 @@
 namespace basalt::models::museglimmer {
 
 size_t Session::running_bytes_at(int64_t pos) const {
-    size_t n = 0;
+    size_t n = journal_.active() ? journal_.config().checkpoint(pos) : 0;
     for (int c = 0; c < m_.cut().cards(); ++c)   // a card's rings in one range
         for (int l = m_.cut().begin(c); l < m_.cut().end(c); ++l)
             if (g_.swa[(size_t) l]) {
@@ -29,6 +29,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     st.regions.clear();
     st.peer_regions.clear();
     st.further.clear();
+    if (journal_.active()) journal_.checkpoint(pos, st);
     for (int card = 0; card < m_.cut().cards(); ++card) {
         // a later card's rings: the first one's in peer_regions, the rest's in further
         std::vector<core::DeviceRegion> regions;
@@ -80,6 +81,7 @@ bool Session::rewind_reply(int64_t prefix) {
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    if (journal_.active()) journal_.truncate(pos);
     tail_pos_ = -1;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     // The positional prefix is still this session's on a rewind. Keep its surviving DFlash
@@ -95,6 +97,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
+    if (journal_.active()) return journal_.parked_bytes(positions);
     size_t n = 0;
     for (int l = 0; l < g_.n_layers; ++l)
         if (!g_.swa[(size_t) l]) n += 2 * (size_t) positions * cell_bytes();
@@ -105,9 +108,12 @@ size_t Session::cells_bytes(int64_t positions) const {
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
-    cudaStreamSynchronize(stream_);
-    if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || !split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     kv.clear();
+    if (journal_.active()) {
+        if (!journal_.save(kv.emplace_back(), positions)) return {model::Status::Error, "museglimmer: cannot park hybrid KV"};
+        return {};
+    }
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
         const LayerShape s = g_.shape(l);
@@ -137,6 +143,14 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
+    if (journal_.active()) {
+        if (model::Result b = kv_back(positions); !b.ok()) return b;
+        if (kv.size() != 1 || cudaStreamSynchronize(stream_) != cudaSuccess || !journal_.restore(kv.front(), positions))
+            return {model::Status::Error, "museglimmer: invalid hybrid KV snapshot"};
+        tail_pos_ = -1;
+        draft_reset(positions);
+        return {};
+    }
     // Reject an incompatible last layer before touching even the first live cell.
     const size_t run = (size_t) positions * cell_bytes();
     const size_t global = (size_t) std::count(g_.swa.begin(), g_.swa.end(), false);
@@ -174,36 +188,51 @@ model::Result Session::kv_back(int64_t positions) {
     const auto t = trace ? core::window_trace::Clock::now() : core::window_trace::Clock::time_point{};
     auto& sm = m_.streamer();
     const uint64_t reserve = !m_.cut().split() && (sm.active() || g_.atx_only) ? m_.card_spare() : 0;
-    if (positions > pooled_[0].backed() && (reserve || sm.loan_bytes())) {
-        const uint64_t growth = pooled_[0].growth(positions);
-        if (growth && sm.loan_bytes() && sm.reclaim_if_needed(m_.projection_room(growth), reserve + growth) != cudaSuccess)
-            return {model::Status::Error, "museglimmer: cannot return projection memory to KV"};
-        // The attach-time quota can outlive the desktop budget. Even returning the last
-        // loan need not cover a new mapping. Refuse before changing any range or graph.
-        if (growth && reserve && platform::gpu_memory_pages()) {
-            const core::PhaseBudget room{core::gpu_placement_budget().spendable, reserve};
-            if (const auto missing = room.shortfall(growth))
-                return {model::Status::Refused, "museglimmer: insufficient VRAM for KV growth (" +
-                        std::to_string(1 + ((missing - 1) >> 20)) + " MiB short beside the " +
-                        std::to_string(reserve >> 20) + " MiB reserve)"};
-        }
-    }
     for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
-        bool refused = false;
-        std::string err;
         const core::OnDevice on(m_.device_of(c));
-        if (!pooled_[(size_t) c].back(positions, m_.kv_pool(c), m_.clear_stream(c), refused, err, reserve))
-            return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
+        auto& pool = pooled_[(size_t) c];
+        const uint64_t growth = reserve || sm.loan_bytes() ? pool.growth(positions) : 0;
+        const uint64_t budget = growth && sm.loan_bytes() ? m_.projection_room(growth) : 0;
+        const auto measure = [reserve] { return core::PhaseBudget{core::gpu_placement_budget().spendable, reserve}; };
+        uint64_t late = 0;
+        for (;;) {
+            if (growth) {
+                uint64_t missing = 0;
+                const auto rc = platform::gpu_memory_pages() || late ? sm.reclaim_for_growth(budget, growth, measure, missing, late)
+                                                                     : sm.reclaim_if_needed(budget, 0);
+                if (rc != cudaSuccess) return {model::Status::Error, "museglimmer: cannot return projection memory to KV"};
+                if (missing)
+                    return {model::Status::Refused, "museglimmer: insufficient VRAM for KV growth (" +
+                            std::to_string(1 + ((missing - 1) >> 20)) + " MiB short beside the " +
+                            std::to_string(reserve >> 20) + " MiB reserve)"};
+            }
+            bool refused = false;
+            std::string err;
+            if (pool.back(positions, m_.kv_pool(c), m_.clear_stream(c), refused, err, reserve, &late)) break;
+            // Only a clean reserve refusal can be resolved by returning more projections.
+            if (!late || !sm.loan_bytes())
+                return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
+        }
     }
     if (trace && sm.active()) trace->w.dense.kv_us += core::window_trace::us(t, core::window_trace::Clock::now());
     return {};
 }
 
+void Session::report_lsa() const {
+    core::LsaCounters counts{};
+    if (journal_.tiers().host() && pooled_[0].backed() && journal_.tiers().stats(counts) && counts.probes)
+        basalt::log::info("basalt dense", "LSA: %llu/%llu page visits; %llu queries, %llu entropy and %llu mass fallbacks; %llu cache hits, %llu fills, %llu mapped, %llu stride reuses",
+                          counts.selected, counts.considered, counts.probes, counts.diffuse, counts.expanded,
+                          counts.hits, counts.transfers, counts.mapped, counts.reused);
+}
+
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {
+    if (journal_.active() && positions < pooled_[0].backed()) journal_.truncate(positions);
     if (positions <= tail_pos_) tail_pos_ = -1;
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
+        report_lsa();
         split_sync();
         graphs_.clear();
         direct_.clear();

@@ -2,6 +2,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kv_cells.cuh"
+#include "basalt/kernels/rotated_kv.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #define GGML_COMMON_DECL_CUDA
@@ -709,7 +710,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     // transform is orthonormal: every dot product is the same); K8V5 turns K, V and every query alike. The whole block
     // takes this branch or none of it.
     if constexpr (HDW == 256) {
-        if (q8.fp4 || q8.k8v5) y = kv4_hadamard256(y, xs, d);
+        if (q8.fp4 || q8.k8v5 || q8.rotated) y = kv4_hadamard256(y, xs, d);
     }
     if (is_q) {
         stf(q_out + (t * n_head + head) * HDW + d, y);
@@ -726,6 +727,22 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         return;
     }
     if (fa) q8 = far_kv.q8;
+    if constexpr (HDW == 256) {
+        if (q8.rotated) {
+            const float vr = kv4_hadamard256(vv, xs, d);
+            if (q8.journal.tile) {
+                const int slot = q8.journal.shape(HDW).slot(cell);
+                kv_head(reinterpret_cast<__half*>(q8.k), q8.cs, slot, n_kv, head, HDW)[d] = __float2half_rn(y);
+                kv_head(reinterpret_cast<__half*>(q8.v), q8.cs, slot, n_kv, head, HDW)[d] = __float2half_rn(vr);
+                return;
+            }
+            auto* kb = kv_head(reinterpret_cast<rotated::Block*>(q8.k), q8.cs, cell, n_kv, head, HDW / 32);
+            auto* vb = kv_head(reinterpret_cast<rotated::Block*>(q8.v), q8.cs, cell, n_kv, head, HDW / 32);
+            rotated::store(kb + d / 32, y, d & 31);
+            rotated::store(vb + d / 32, vr, d & 31);
+            return;
+        }
+    }
     if (q8.k8v5) {
         // K8V5: K's Q8_0 block and V's Q5_1 block of this 32-value group; the warp is the group (d / 32), the lane the
         // element. V was turned by the same transform as K and the query above, so the output is rotated back later.
@@ -1629,8 +1646,11 @@ __global__ void compact_tree_kv_kernel(KvCompactPlan plan, int64_t pos0, TreePat
     for (int k = 1; k < path.len; ++k) {
         const int src = path.idx[k];
         if (src != k) {
-            uint8_t* dst_p = base + (size_t) (pos0 + k) * st;
-            const uint8_t* src_p = base + (size_t) (pos0 + src) * st;
+            const auto slot = [&](int r) {
+                return plan.journal_tile ? (int64_t) core::HybridKvConfig{HD, 1, 1, plan.journal_tile}.slot(pos0 + r) : pos0 + r;
+            };
+            uint8_t* dst_p = base + (size_t) slot(k) * st;
+            const uint8_t* src_p = base + (size_t) slot(src) * st;
             if (aligned4) {
                 uint32_t* d4 = reinterpret_cast<uint32_t*>(dst_p);
                 const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src_p);

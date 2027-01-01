@@ -237,8 +237,12 @@ def _cold_profile(state, facts):
 def _check_precision(args, pack, adapter):
     # Reject options the selected backend cannot implement before probing any hardware.
     muse = pack['arch'] == 'museglimmer'
-    if args.kv is not None and (not muse or args.kv not in adapter['kv']):
-        raise Problem('unsupported_feature', '--kv requires a native Muse Glimmer adapter supporting the requested format')
+    qwen = pack['arch'] == 'qwen35' and not pack.get('experts') and args.kv in ('fp16', 'rotated', 'rotated-lsa', 'hybrid-kvarn4')
+    if args.kv is not None and (not (muse or qwen) or args.kv not in adapter['kv']):
+        raise Problem('unsupported_feature', '--kv requires a native Muse Glimmer or dense Qwen adapter supporting this profile')
+    prefill = getattr(args, 'dense_prefill', None)
+    if prefill and (not muse or prefill not in pack.get('dense_prefill', ()) or args.atx_activations == 'int8'):
+        raise Problem('unsupported_feature', '--dense-prefill requires an all-ATX target with A16 decoding')
     if args.atx_activations is not None and (not muse or args.atx_activations not in pack.get('atx_activations', ())):
         raise Problem('unsupported_feature', '--atx-activations requires a Muse Glimmer ATX pack and a compatible engine')
 
@@ -309,6 +313,8 @@ def _plan(path, args):
     if (result['slots'] != (args.max_running or 1) or answer.get('vision', result['vision']) != result['vision']
             or (answer.get('kv') or 'adapter') != result['kv']):
         raise Problem('unsupported_feature', 'Native adapter changed the slot, vision or KV settings')
+    if answer.get('dense_prefill') != result.get('dense_prefill'):
+        raise Problem('unsupported_feature', 'Native adapter did not confirm the planned --dense-prefill mode')
     if answer.get('atx_activations') != result.get('atx_activations'):
         raise Problem('unsupported_feature', 'Native adapter did not confirm the planned --atx-activations mode')
     if 'atx_activations' in result and (answer.get('drafter') or '') != result['drafter']:
@@ -338,6 +344,13 @@ def _plan(path, args):
         raise Problem('insufficient_ram', f"Need {result['host_mib']} MiB RAM; {available} available. Try --scenario low-ram or a shorter context",
                       details=requirements)
     warnings = list(answer.get('notes') or [])
+    if result['kv'] in ('rotated', 'rotated-lsa', 'fp16-lsa') or result['kv'].startswith('hybrid-kvarn'):
+        warnings.append(f"Experimental {result['kv']} may change logits and tokens. Use fp16 for the original KV arithmetic.")
+    if getattr(args, 'dense_draft', None) == 'auto' and result.get('drafter') == 'lookup':
+        warnings.append('History only: loading DFlash 2 would reduce context or increase memory pressure.' if pack['dflash2']
+                        else 'History only: this pack contains no DFlash 2 drafter.')
+    if result.get('dense_prefill') == 'int8':
+        warnings.append('INT8 gate/up on prompt tiles may change replies. Decode stays A16.')
     if result.get('atx_activations') == 'int8':
         warnings.append('ATX INT8 activations may produce different tokens from FP16.')
     if answer.get('lossy'):

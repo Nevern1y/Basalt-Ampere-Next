@@ -60,6 +60,10 @@ struct DenseOffloadPlan {
     // Only participating adapters borrow separately revocable regions. Zero keeps a single allocation.
     uint64_t loan_region_bytes = 0;
     uint64_t arena_bytes = 0;    ///< Capacity before allocator rounding, included once in vram_weights_bytes.
+
+    /// Give more projections pinned homes on an already streamed plan. Return the reduction in
+    /// permanent device charge, net of the enlarged ring. `host_budget` includes existing homes.
+    uint64_t make_revocable(const std::vector<DenseTensorDesc>& descs, uint64_t host_budget, uint64_t target);
 };
 
 /// Pure CPU helper combining RAM, OS pin/non-local, and optional user limits without underflow.
@@ -144,6 +148,29 @@ public:
     /// reserve without any KV growth. Headroom applies only when acquiring a new loan.
     cudaError_t borrow(uint64_t budget, uint64_t reserve, uint64_t headroom, cudaStream_t stream);
     cudaError_t reclaim_if_needed(uint64_t budget, uint64_t reserve);
+    /// Mandatory mappings must fit both the shared quota and the current working set.
+    /// A released allocation need not yield its charged bytes to the next DXGI query.
+    /// On success, missing is the *measured* deficit after all possible returns.
+    /// A later per-map check may see less room than the preflight. Honour that deficit
+    /// even if the next snapshot bounces back, so each new attempt retires a region.
+    template <class Measure>
+    cudaError_t reclaim_for_growth(uint64_t budget, uint64_t growth, Measure measure, uint64_t& missing,
+                                   uint64_t map_shortfall = 0) {
+        if (map_shortfall) {
+            const uint64_t keep = loan_charge_ > map_shortfall ? loan_charge_ - map_shortfall : 0;
+            if (keep < budget) budget = keep;
+        }
+        for (;;) {
+            const auto room = measure();
+            missing = room.shortfall(growth);
+            if (!loan_charge_ || (!missing && loan_charge_ <= budget)) return cudaSuccess;
+            // Each successful trim removes at least one whole allocation. Never spin
+            // waiting for a driver counter, or count an expected refund as available.
+            const uint64_t keep = room.keep(loan_charge_, growth);
+            if (const auto rc = trim(keep < budget ? keep : budget); rc != cudaSuccess) return rc;
+            ++stats_.pressure_returns;
+        }
+    }
     cudaError_t reclaim();
     uint64_t loan_bytes() const noexcept { return loan_charge_; }
     /// Lend the idle prefix of a workspace. Resize at a phase boundary before overwriting its tail.

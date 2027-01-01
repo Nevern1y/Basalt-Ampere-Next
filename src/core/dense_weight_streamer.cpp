@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -85,7 +86,100 @@ bool by_spill_order(const DenseTensorDesc* a, const DenseTensorDesc* b) noexcept
     return a->id < b->id;
 }
 
+// Only the last, partially spilled equivalence class can be rearranged for free.
+// Equal payload alone is insufficient: a different allocator charge/arena changes
+// feasibility. Space transfers by intervening work (resident projections included).
+void space_transfers(const std::vector<DenseTensorDesc>& descs, const std::vector<const DenseTensorDesc*>& order,
+                     std::span<uint32_t> ids) {
+    if (ids.empty() || ids.size() == order.size()) return;
+    const size_t count = ids.size();
+    const auto& last = *order[count - 1];
+    const auto same = [&](const DenseTensorDesc* d) {
+        return d->priority == last.priority && d->bytes == last.bytes && d->packed == last.packed &&
+               effective_vram_bytes(*d) == effective_vram_bytes(last);
+    };
+    size_t lo = count - 1, hi = count;
+    while (lo && same(order[lo - 1])) --lo;
+    while (hi < order.size() && same(order[hi])) ++hi;
+    if (hi == count || hi - lo < 2) return;
+    std::vector<uint64_t> centers;
+    centers.reserve(hi - lo);
+    uint64_t work = 0;
+    for (const auto& d : descs) {
+        if (&d == order[lo + centers.size()]) {
+            centers.push_back(sat_add(work, d.bytes / 2));
+            if (centers.size() == hi - lo) break;
+        }
+        if (!d.allow_mapped && d.id >= order[lo]->id) work = sat_add(work, d.bytes);
+    }
+    if (centers.size() != hi - lo || centers.back() == UINT64_MAX) return;
+    const size_t selected = count - lo;
+    const double span = double(centers.back()) + double(last.bytes) * .5;
+    size_t j = 0;
+    for (size_t i = 0; i < selected; ++i, ++j) {
+        const double target = (double(i) + .5) * span / double(selected);
+        const size_t limit = centers.size() - (selected - i);
+        while (j < limit && double(centers[j]) + double(centers[j + 1]) < 2 * target) ++j;
+        ids[lo + i] = order[lo + j]->id;
+    }
+}
+
 }  // namespace
+
+uint64_t DenseOffloadPlan::make_revocable(const std::vector<DenseTensorDesc>& descs, uint64_t host_budget, uint64_t target) {
+    // A one-reader ring need not support two concurrent holds. Never introduce a new
+    // execution mode, change concurrency, or trade mandatory host space for a loan.
+    if (!fits || !target || !loan_region_bytes || ring_slots < 2) return 0;
+    const uint64_t used = host_mapped_bytes + host_streamed_bytes;
+    if (used >= host_budget) return 0;
+    uint64_t left = host_budget - used;
+    std::vector<const DenseTensorDesc*> candidates;
+    auto sid = streamed_ids.begin();
+    for (const auto& d : descs) {
+        if (sid != streamed_ids.end() && *sid == d.id) {
+            ++sid;
+        } else if (!d.must_resident && !d.allow_mapped && d.bytes && d.bytes <= left) {
+            candidates.push_back(&d);
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), by_spill_order);
+    // A larger projection can initially cost more in staging than it frees. Evaluate
+    // complete prefixes, retaining the best feasible one even if the target is too high.
+    const uint64_t before = vram_weights_bytes + ring_vram_bytes;
+    ResidentCost resident{vram_weights_bytes - cuda_malloc_bytes(arena_bytes), arena_bytes};
+    uint64_t slot = ring_slot_bytes, saved = 0;
+    size_t count = 0, best = 0;
+    bool skipped = false;
+    for (const auto* d : candidates) {
+        if (d->bytes > left) {
+            skipped = true;
+            continue;
+        }
+        left -= d->bytes;
+        candidates[count++] = d;
+        slot = std::max(slot, align256(d->bytes));
+        const uint64_t ring = ring_charge(slot, ring_slots);
+        const uint64_t weights = resident.spill(*d);
+        const uint64_t charge = sat_add(weights, ring);
+        if (charge >= before - saved) continue;
+        saved = before - charge;
+        best = count;
+        vram_weights_bytes = weights;
+        arena_bytes = resident.arena;
+        ring_vram_bytes = ring;
+        ring_slot_bytes = loan_region_bytes = slot;
+        host_streamed_bytes = host_budget - left - host_mapped_bytes;
+        if (saved >= target) break;
+    }
+    if (best) {
+        const auto mandatory = streamed_ids.size();
+        streamed_ids.reserve(mandatory + best);
+        for (size_t i = 0; i < best; ++i) streamed_ids.push_back(candidates[i]->id);
+        if (!skipped) space_transfers(descs, candidates, std::span<uint32_t>(streamed_ids).subspan(mandatory));
+        std::sort(streamed_ids.begin(), streamed_ids.end());
+    }
+    return saved;
+}
 
 uint64_t compute_dense_host_budget(uint64_t ram_budget, bool ram_known, uint64_t pin_budget, bool pin_known,
                                    uint64_t user_limit) noexcept {
@@ -222,6 +316,7 @@ DenseOffloadPlan plan_dense_offload(const std::vector<DenseTensorDesc>& descs, c
         --rs.slots;
         rs.vram_bytes = ring_charge(rs.slot_bytes, rs.slots);
     }
+    if (!host_blocked) space_transfers(descs, stream_cands, plan.streamed_ids);
     std::sort(plan.streamed_ids.begin(), plan.streamed_ids.end());
     plan.vram_weights_bytes = remaining_vram;
     plan.ring_slots = rs.slots;

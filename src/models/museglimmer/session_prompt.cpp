@@ -21,9 +21,11 @@ model::Result Session::prefill_tail(const model::PrefillRequest& r, int32_t toke
     // the same window. Longer FP32 prompt tiles must not acquire decode rounding.
     const auto last = (r.pos + r.n_tokens - 1) % prompt_chunk(g_);
     const bool short_atx = g_.atx_only && last < kRows && std::min<int64_t>(r.n_tokens, last + 1) < m_.verify_rows();
+    const auto& sm = m_.streamer();
+    const bool streamed_atx = g_.atx_only && last >= kRows && sm.active() && !sm.all_cached();
     const bool eligible = alone() && !m_.cut().split() && !r.beside && !r.others && !r.more && !r.yield &&
                           r.n_tokens > 0 && r.pos + r.n_tokens < m_.context() &&
-                          (short_atx || (m_.streamer().active() && m_.mixed_prompt()));
+                          (short_atx || streamed_atx || (sm.active() && m_.mixed_prompt()));
     return prefill(r, eligible ? &token : nullptr, prepared);
 }
 
@@ -50,6 +52,9 @@ model::Result Session::prefill(const model::PrefillRequest& r, const int32_t* ta
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, prompt_chunk(g_) - at % prompt_chunk(g_));
+        const bool side_decode = r.beside && (at + n - 1) % prompt_chunk(g_) < kRows;
+        if (journal_.active() && !journal_.prepare(at, n + (tail && t0 + n == r.n_tokens), side_decode ? stream_ : ps, err))
+            return {model::Status::Error, "museglimmer: " + err};
         if ((at + n - 1) % prompt_chunk(g_) >= kRows) {   // the prompt path
             try {
                 if (tail && t0 + n == r.n_tokens) {
@@ -99,6 +104,14 @@ model::Result Session::prefill(const model::PrefillRequest& r, const int32_t* ta
             ++windows;
         }
         t0 += n;
+        if (!m_.cut().split() && r.dense_checkpoint(t0, prompt_chunk(g_))) {
+            // The complete chunk, taps and history have landed. Only this boundary
+            // is safe to export while a larger prompt is in progress.
+            stale_ = false;
+            const bool saved = r.checkpoint(r.pos + t0);
+            stale_ = true;
+            if (!saved) return {model::Status::Error, "museglimmer: saving the prompt prefix failed"};
+        }
         if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
@@ -188,6 +201,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, prompt_chunk(g_) - at % prompt_chunk(g_));
+        if (journal_.active() && !journal_.prepare(at, n, stream_, err)) return {model::Status::Error, "museglimmer: " + err};
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);

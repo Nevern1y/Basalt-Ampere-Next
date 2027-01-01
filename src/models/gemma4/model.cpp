@@ -281,6 +281,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
     const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
     mlp_nvfp4_ = down0 && down0->type == kTypeNvfp4Planes;
+    if (!g.moe()) desc_.dense_input = mlp_nvfp4_ ? "fp8+nvfp4-mlp" : "fp8";
     if (!(output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err))) return fail(err);
     {   // the router input's unweighted norm
         std::vector<float> one((size_t) E, 1.f);

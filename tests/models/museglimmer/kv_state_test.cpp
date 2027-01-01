@@ -8,8 +8,10 @@
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/phase_budget.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/prompt.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -76,14 +78,17 @@ int32_t token_at(int64_t i) { return 1000 + (int32_t) ((i * 7919) % 100000); }
 
 void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = false) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
-    constexpr int kContext = 8192, kPrompt = 6600;   // wraps the native ring twice and the larger checkpoint ring once
+    const bool hybrid = std::string(kv).starts_with("hybrid-");
+    const bool tiered = std::string(kv) == "hybrid-kvarn4-lsa";
+    const int kContext = tiered ? 16384 : 8192, kPrompt = tiered ? 12410 : 6600;
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = kContext;
     req.sessions = 1;
     req.vram_reserve_given = true;
-    req.vram_reserve_mib = 1024;
+    req.vram_reserve_mib = 1280;
     req.kv = kv;
+    req.kv_resident = tiered ? 4096 : 0;
     req.atx_int8 = atx_int8;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
@@ -95,6 +100,26 @@ void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = 
     if (loaded.streamer().active()) {
         const auto before = greedy(s, 954, 0, 1);
         const auto free = loaded.kv_pool().pool.free();
+        // Replay the observed desktop growth against real cached projections, without
+        // allocating a competing CUDA context or dipping into the desktop reserve.
+        auto& dma = loaded.streamer();
+        const auto initial = dma.loan_bytes();
+        if (loaded.geo().atx_only && !loaded.graph_bytes()) {
+            const auto scratch = models::museglimmer::PromptPath::bytes(loaded.geo(), drafter, loaded.pack().has_stq,
+                models::museglimmer::prompt_stage_cells(loaded.geo(), loaded.kv_type(), kContext), loaded.pack().mx8);
+            check(!dma.all_cached() && dma.host_bytes() > free + scratch,
+                  "a streamed slot without a graph charge cannot fit all DMA weights");
+        }
+        if (hybrid && initial) {
+            const uint64_t change = std::min<uint64_t>(initial, 715ull << 20);
+            const auto room = [&] { return core::PhaseBudget{initial - dma.loan_bytes(), change}; };
+            uint64_t missing = 0;
+            const auto epoch = dma.generation();
+            check(dma.reclaim_for_growth(free, 0, room, missing) == cudaSuccess && !missing &&
+                  dma.loan_bytes() <= initial - change && dma.generation() != epoch, "reclaim on a short conversation");
+            std::printf("desktop charge %llu MiB, loan %llu -> %llu MiB\n", (unsigned long long) (change >> 20),
+                        (unsigned long long) (initial >> 20), (unsigned long long) (dma.loan_bytes() >> 20));
+        }
         need(s.kv_back(kContext), "grow through the borrowed pages");
         check(loaded.streamer().loan_bytes() <= loaded.kv_pool().pool.free(), "mandatory KV has priority over the loan");
         check(greedy(s, 954, 0, 1) == before, "KV growth does not change the previous pick");
@@ -113,8 +138,62 @@ void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = 
     p.tokens = prompt.data();
     p.n_tokens = kPrompt - 1;
     p.total_tokens = kPrompt - 1;
+    std::vector<std::pair<int64_t, std::vector<uint8_t>>> cuts;
+    if (loaded.geo().atx_only) {
+        p.spare_checkpoints = 2;
+        p.checkpoint = [&](int64_t pos) {
+            cuts.emplace_back(pos, save(s, pos));
+            return true;
+        };
+    }
     need(s.prefill_chunk(p), "prefill");
     const std::vector<int32_t> lead = greedy(s, prompt.back(), kPrompt - 1, 8);
+    if (loaded.geo().atx_only) {
+        p.checkpoint = {};
+        const int grid = models::museglimmer::prompt_chunk(loaded.geo());
+        check(cuts.size() == 2 && cuts[0].first <= kPrompt / 2 && cuts[1].first < p.n_tokens &&
+              cuts[1].first > cuts[0].first && cuts[0].first % grid == 0 && cuts[1].first % grid == 0,
+              "two spare snapshots bracket the document and never capture the tail" + at_kv);
+        for (const auto& [pos, state] : cuts) {
+            check(restore(s, state, pos), "restore inside the prompt" + at_kv);
+            auto rest = p;
+            rest.pos = pos;
+            rest.tokens += pos;
+            rest.n_tokens = rest.total_tokens = p.n_tokens - (int) pos;
+            need(s.prefill_chunk(rest), "continue at the saved absolute grid");
+            check(greedy(s, prompt.back(), kPrompt - 1, 8) == lead, "branch replay after ring wrap" + at_kv);
+        }
+    }
+    if (loaded.geo().atx_only && loaded.streamer().active()) {
+        // Re-enter the last grid just before SWA wraps. Use the ordinary prefix
+        // and tail as oracle, including the checkpoint held before the anchor.
+        auto& mixed = dynamic_cast<model::PromptTailSession&>(s);
+        std::vector<float> reference((size_t) started.model->desc().n_vocab), actual(reference.size());
+        const int grid = models::museglimmer::prompt_chunk(loaded.geo());
+        const int start = (int) models::museglimmer::ring_cells(loaded.geo()) - grid;
+        model::PrefillRequest pre;
+        pre.tokens = prompt.data(); pre.n_tokens = pre.total_tokens = start;
+        need(s.prefill_chunk(pre), "back the first ATX ring");
+        pre.pos = start;
+        pre.tokens += start;
+        for (int n : {grid - 1, grid}) {
+            pre.n_tokens = pre.total_tokens = n;
+            need(s.prefill_chunk(pre), "read separate ATX prefix");
+            const auto before = save(s, start + n);
+            model::DecodeRequest row;
+            row.tokens = pre.tokens + n; row.pos = start + n; row.n_tokens = 1; row.logits = reference.data();
+            need(s.decode_window(row), "decode separate ATX tail");
+            bool ready = false;
+            const bool needs_dma = !loaded.streamer().all_cached();
+            need(mixed.prefill_tail(pre, *row.tokens, ready), "read ATX prefix at wrap");
+            check(ready == needs_dma && save(s, start + n) == before, "the wrapped checkpoint excludes the anchor" + at_kv);
+            row.logits = actual.data();
+            need(ready ? mixed.decode_tail(row) : s.decode_window(row), "decode ATX row at wrap");
+            check(!std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(float)), "all logits at ATX wrap" + at_kv);
+        }
+        need(s.prefill_chunk(p), "refill ATX after wrap");
+        check(greedy(s, prompt.back(), kPrompt - 1, 8) == lead, "ATX fork preserved the original replay" + at_kv);
+    }
     if (loaded.mixed_prompt()) {
         auto& mixed = dynamic_cast<model::PromptTailSession&>(s);
         // Read one grid once, branch across both sides of the boundary and compare every logit,
@@ -162,7 +241,7 @@ void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = 
         check(!s.running_state(at - lag - 1, true, delayed).ok(), "a snapshot one row beyond the retained window is refused");
     }
     const std::vector<uint8_t> state = save(s, at);
-    check(state.size() == s.running_bytes(), "the saved state of the wrapped rings is running_bytes() long" + at_kv);
+    check(state.size() == s.running_bytes_at(at) && state.size() <= s.running_bytes(), "the snapshot fits the preflight bound" + at_kv);
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
     check(save(s, at) == state, "saved again it has the same bytes" + at_kv);
@@ -180,9 +259,13 @@ void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = 
     std::vector<core::ConversationKv> cells;
     need(s.save_cells(cells, at), "save_cells");
     const std::string name = kv;
-    const size_t cell = name == "nvfp4" ? 144 : name == "int8" ? 272 : 512;
-    check(cells.size() == 13 && cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
-          "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
+    const size_t cell = name == "nvfp4" ? 144 : name == "int8" ? 272 : name.starts_with("rotated") ? 256 : 512;
+    if (hybrid) {
+        check(cells.size() == 1 && cells.front().k.size() + cells.front().v.size() == s.cells_bytes(at), "parked hybrid budget");
+        const auto flip = [&] { return cells.front().k.visit(17, 1, [](uint8_t* b, size_t, size_t) { *b ^= 1; return true; }); };
+        check(flip() && !s.restore_cells(cells, at).ok() && flip(), "payload damage rejected before modifying the live session");
+    } else check(cells.size() == 13 && cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
+                 "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
     const int format = cells.back().format;
     // G32 and G64 both use 272 bytes. Reject an incompatible snapshot even though the length matches.
     cells.back().format = atx_int8 ? 4 : format + 1;
@@ -244,11 +327,17 @@ int main(int argc, char** argv) {
     if (models::museglimmer::make_adapter()->finish_flags(o)) return 1;
     const bool drafter = o.spec >= 2;
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
-    for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter);
+    bool selected = false;
+    for (const char* kv : {"int8", "fp16", "nvfp4", "rotated-lsa", "hybrid-kvarn4", "hybrid-kvarn4-lsa", "hybrid-kvarn3-qjl"}) {
+        if (argc > 2 && std::string_view(argv[2]) != kv) continue;
+        selected = true;
+        run(pack, kv, drafter);
+    }
+    if (!selected) return 2;
     models::museglimmer::Pack source;
     std::string error;
     if (!models::museglimmer::open_pack(pack, source, error)) return 1;
-    if (source.geo.atx) run(pack, "int8", drafter, true);
+    if (source.geo.atx && argc < 3) run(pack, "int8", drafter, true);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

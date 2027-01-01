@@ -239,6 +239,27 @@ void test_ring_vram_cap_floor() {
     check(p.ring_vram_bytes == 300 * kMiB, "ring_vram_bytes matches 3 * 100 MiB");
 }
 
+void test_dma_spacing() {
+    std::vector<DenseTensorDesc> d;
+    for (uint32_t i = 0; i < 16; ++i) {
+        d.push_back(make_desc(i * 2, 4 * kMiB, 1));
+        d.push_back(make_desc(i * 2 + 1, 12 * kMiB, 3, false, true));
+    }
+    DenseOffloadBudget b;
+    b.vram_free = 248 * kMiB;
+    b.min_ring_slots = b.max_ring_slots = 2;
+    b.host_budget = 16 * kMiB;
+    const auto p = plan_dense_offload(d, b);
+    check(p.fits && p.host_streamed_bytes == b.host_budget && p.vram_weights_bytes + p.ring_vram_bytes == b.vram_free,
+          "spacing cannot overrun the exact host or device budget");
+    check(p.streamed_ids.size() == 4 && p.streamed_ids.front() < 8 && p.streamed_ids.back() >= 24,
+          "four transfers must not cluster at the start of sixteen layers");
+    for (size_t i = 1; i < p.streamed_ids.size(); ++i)
+        check(!(p.streamed_ids[i] % 2) && p.streamed_ids[i] >= p.streamed_ids[i - 1] + 6, "resident work between uploads");
+    --b.host_budget;
+    check(!plan_dense_offload(d, b).fits, "spreading equal transfers cannot make a missing host byte available");
+}
+
 void test_staging_charge() {
     // Six independently rounded weights. Four 3 MiB slots fit in a single 12 MiB allocation.
     std::vector<DenseTensorDesc> descs;
@@ -308,6 +329,49 @@ void test_packed_cost() {
     check(!plan_dense_offload(d, b).fits, "arena overflow must refuse before allocation");
 }
 
+void test_revocable_placement() {
+    // A small streamed attention ring and larger MLP projections, plus mandatory
+    // device data and a mapped table. The host cap already excludes the KV archive.
+    std::vector<DenseTensorDesc> d{make_desc(0, 16 * kMiB, 0, true), make_desc(1, 32 * kMiB, 3, false, true)};
+    for (uint32_t i = 2; i < 6; ++i) d.push_back(make_desc(i, 4 * kMiB, 1));
+    for (uint32_t i = 6; i < 14; ++i) d.push_back(make_desc(i, 32 * kMiB, 3));
+    for (auto& t : d) t.packed = true;
+    DenseOffloadBudget b;
+    b.vram_free = 296 * kMiB;
+    b.host_budget = 320 * kMiB;
+    b.max_ring_slots = 2;
+    auto plan = plan_dense_offload(d, b);
+    plan.loan_region_bytes = plan.ring_slot_bytes;
+    check(plan.fits && plan.ring_vram_bytes == 8 * kMiB && plan.host_mapped_bytes == 16 * kMiB &&
+          plan.host_streamed_bytes == 16 * kMiB, "mandatory homes at exact device limit");
+    const auto original = plan.streamed_ids;
+    auto single = plan;
+    single.ring_slots = 1;
+    check(!single.make_revocable(d, b.host_budget, kMiB) && single.streamed_ids == original,
+          "a one-reader ring cannot back additional simultaneous leases");
+    check(!plan.make_revocable(d, 96 * kMiB - 1, 128 * kMiB) && plan.streamed_ids == original &&
+          plan.arena_bytes == 288 * kMiB && plan.ring_vram_bytes == 8 * kMiB && plan.host_streamed_bytes == 16 * kMiB,
+          "one extra matrix costs more staging than it releases; keep mandatory placement intact");
+    auto limited = plan;
+    check(limited.make_revocable(d, 96 * kMiB, 128 * kMiB) == 8 * kMiB && limited.host_streamed_bytes == 80 * kMiB &&
+          limited.ring_vram_bytes == 64 * kMiB && limited.loan_region_bytes == 32 * kMiB && limited.arena_bytes == 224 * kMiB,
+          "two extra matrices fit exactly: accept partial protection net of the larger ring");
+    auto spaced = plan;
+    check(spaced.make_revocable(d, b.host_budget, 64 * kMiB) == 72 * kMiB && spaced.streamed_ids.size() == 8 &&
+          spaced.streamed_ids.back() >= 12 && std::includes(spaced.streamed_ids.begin(), spaced.streamed_ids.end(),
+                                                          original.begin(), original.end()),
+          "additional transfers span the layers without reassigning the mandatory DMA weights");
+    const auto saved = plan.make_revocable(d, b.host_budget, 128 * kMiB);
+    check(saved >= 128 * kMiB && saved < 160 * kMiB && plan.ring_slots == 2 && plan.mapped_ids == std::vector<uint32_t>{0} &&
+          !contains(plan.streamed_ids, 1) && strictly_sorted(plan.streamed_ids) && plan.arena_bytes == plan.vram_weights_bytes &&
+          saved + plan.vram_weights_bytes + plan.ring_vram_bytes == b.vram_free,
+          "a short cache does not cap protection; preserve the head, table and DMA concurrency");
+    b.vram_free = 320 * kMiB;
+    auto direct = plan_dense_offload(d, b);
+    check(direct.fits && !direct.make_revocable(d, b.host_budget, UINT64_MAX) && direct.streamed_ids.empty() &&
+          !direct.ring_slots, "fully resident models never start streaming to prepare for pressure");
+}
+
 void test_host_budget_math() {
     check(compute_dense_host_budget(20 * kGiB, true, 12 * kGiB, true, 0) == 12 * kGiB,
           "Windows pin_budget < ram_budget selects pin_budget");
@@ -341,6 +405,8 @@ int main() {
     test_host_budget_math();
     test_packed_cost();
     test_staging_charge();
+    test_dma_spacing();
+    test_revocable_placement();
     test_exact_small_budget();
     std::printf("dense_weight_plan_test: %s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;

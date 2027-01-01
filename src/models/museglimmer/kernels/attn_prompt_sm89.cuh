@@ -6,6 +6,7 @@ template <int KF, int kKeys>
 struct CfgAda {
     static constexpr bool kDirect = KF == (int) KvType::F16;
     static constexpr bool kInt8 = scaled_i8((KvType) KF);
+    static constexpr bool kAdaptive = rotated_kv((KvType) KF) || sparse_kv((KvType) KF);
     static constexpr int kWarps = kConsumers + 1;  // no dedicated producer on Ampere
     static constexpr int kThreads = kWarps * 32;
     static constexpr int kStage = 2 * kKeys * HD * 2;   // bytes: a tile's keys then its values (fp16, swizzled)
@@ -58,10 +59,13 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
     // tile `tile` into the stage: keys then values, every thread a share
-    const auto load = [&](int tile, int buf) {
-        constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
+    constexpr bool compact = KF == (int) KvType::Hybrid3Qjl;
+    const int boundary = hybrid_kv((KvType) KF) ? cache.journal.shape(HD).boundary(a.pos0) : 0;
+    const auto load = [&](int tile, int buf, int plane = -1) {
+        constexpr int per_row = HD / 8, stride = kKeys * per_row;
         const int c0 = cell0(tile);
-        for (int x = tid; x < n; x += C::kThreads) {
+        const int begin = plane == 1 ? stride : 0, end = plane == 0 || plane == 2 ? stride : 2 * stride;
+        for (int x = begin + tid; x < end; x += C::kThreads) {
             const int row = x / per_row, c = x - row * per_row;
             const int part = row >= kKeys, rr = row - part * kKeys;
             const int64_t cell = (int64_t) c0 + rr;
@@ -76,9 +80,19 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
                 continue;
             }
             uint4 out = make_uint4(0u, 0u, 0u, 0u);
-            if (cell < cells) {
+            if constexpr (hybrid_kv((KvType) KF)) {
+                if (cell < cells) {
+                    if (plane == 2) out = bk::hybrid::Record<HD, true>::load(cache.journal, h, (int) cell, c * 8, false, true);
+                    else out = bk::hybrid::read128<compact>(cache.journal, base, cs, h, (int) cell, (int) cell, c * 8, boundary, part != 0);
+                }
+            } else if (cell < cells) {
                 const uint8_t* crow = base + cell * cs;
-                if constexpr (KF == (int) KvType::N4) {
+                if constexpr (rotated_kv((KvType) KF)) {
+                    const auto* groups = reinterpret_cast<const bk::rotated::Block*>(crow + h * HD);
+                    out = bk::rotated::load8(groups[c / 4], c % 4);
+                } else if constexpr (KF == (int) KvType::F16LSA) {
+                    out = *reinterpret_cast<const uint4*>(crow + 2 * (h * HD + c * 8));
+                } else if constexpr (KF == (int) KvType::N4) {
                     const uint8_t* codes = crow + (int64_t) h * C::kRowB;
                     const uint8_t* scales = crow + scale_at;
                     out = kv4_decode8(*reinterpret_cast<const uint32_t*>(codes + 4 * c), scales[h * (HD / kKvGroup4) + c / 2]);
@@ -151,10 +165,11 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
             if (tile < t1) prefetch_i8(tile + 1);
         } else {
             __syncthreads();
-            load(tile, 0);
+            load(tile, 0, C::kAdaptive && a.sparse ? 0 : -1);
             __syncthreads();
         }
-        if (!computes) continue;
+        // Inactive warps still participate in the conditional value load.
+        if (!C::kAdaptive && !computes) continue;
         const __half* Kt = tile_kv + 2 * buf * kKeys * HD;
         const __half* Vt = Kt + kKeys * HD;
         float s[NK][4] = {};
@@ -168,6 +183,53 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
                 mma(s[2 * kb], qf[ks], b0, b1);
                 mma(s[2 * kb + 1], qf[ks], b2, b3);
             }
+        if constexpr (compact) {
+            if (tile * kKeys >= bk::hybrid::G && tile * kKeys < boundary) {
+                __syncthreads();
+                load(tile, 0, 2);
+                __syncthreads();
+#pragma unroll
+                for (int ks = 0; ks < KS; ++ks) {
+                    unsigned z[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int e = j & 1, d = ks * 16 + 2 * t + (j >> 1) * 8;
+                        const float* v = bk::hybrid::projected(cache.journal, a.pos0 + rrow[e], sh.n_head, rhead[e]) + d;
+                        z[j] = computes ? h2(v[0], v[1]) : 0u;
+                    }
+#pragma unroll
+                    for (int kb = 0; kb < kKeys / 16; ++kb) {
+                        unsigned b0, b1, b2, b3;
+                        ldsm4(b0, b1, b2, b3,
+                              Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
+                        mma(s[2 * kb], z, b0, b1);
+                        mma(s[2 * kb + 1], z, b2, b3);
+                    }
+                }
+            }
+        }
+        if constexpr (C::kAdaptive) {
+            if (a.sparse) {
+                bool need = false;
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    float mx = -INFINITY;
+#pragma unroll
+                    for (int n = 0; n < NK; ++n) mx = fmaxf(mx, fmaxf(s[n][2 * e], s[n][2 * e + 1]));
+                    const bool drop = bk::rotated::negligible(tile * kKeys, kKeys, (int64_t) rhi[e] + 1, qmax(mx) * kLog2e, m[e]);
+                    need |= rok[e] && !drop;
+                    if (drop) {
+#pragma unroll
+                        for (int n = 0; n < NK; ++n) s[n][2 * e] = s[n][2 * e + 1] = -INFINITY;
+                    }
+                }
+                if (!__syncthreads_or(need)) continue;
+                load(tile, 0, 1);
+                __syncthreads();
+                if (!__any_sync(0xffffffffu, need)) continue;
+            }
+            if (!computes) continue;
+        }
         float p[2][NK][2];
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
@@ -192,6 +254,13 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
                     p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - mn);
                     sum += p[e][nt][c];
                 }
+            if constexpr (KF == (int) KvType::Hybrid4) {
+                if (a.observations && tile >= 4 && tile * kKeys < boundary) {
+                    const float mass = qsum(sum);
+                    if (t == 0 && rok[e] && rrow[e] == rows - 1)
+                        a.observations[rhead[e] * a.observation_stride + tile - 4] = log2f(mass) + mn;
+                }
+            }
             l[e] = l[e] * corr + sum;
             m[e] = mn;
 #pragma unroll
@@ -219,10 +288,21 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
         const float L = qsum(l[e]);
         if (!rok[e]) continue;
         const float inv = 1.f / L;
+        if constexpr (KF == (int) KvType::Hybrid4) {
+            if (a.observations && t == 0 && rrow[e] == rows - 1) {
+                float* p = a.observations + rhead[e] * a.observation_stride;
+                for (int k = 0; k < boundary / kKeys - 4; ++k) p[k] = exp2f(p[k] - m[e]) * inv;
+            }
+        }
         float* out = a.out + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + 2 * t;
         const float* gt = a.gate + (size_t) rrow[e] * a.ld_gate + (size_t) rhead[e] * HD + 2 * t;
 #pragma unroll
         for (int dt = 0; dt < NT; ++dt) {
+            if constexpr (rotated_kv((KvType) KF)) {
+                // Gating does not commute with rotation. Invert the whole head first.
+                *reinterpret_cast<float2*>(out + dt * 8) = make_float2(o[dt][2 * e] * inv, o[dt][2 * e + 1] * inv);
+                continue;
+            }
             const float2 gv = *reinterpret_cast<const float2*>(gt + dt * 8);
             *reinterpret_cast<float2*>(out + dt * 8) =
                 make_float2(o[dt][2 * e] * inv * (1.0f / (1.0f + expf(-gv.x))),

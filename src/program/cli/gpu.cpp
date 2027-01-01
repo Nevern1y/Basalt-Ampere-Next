@@ -27,6 +27,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         json += ",\"version\":" + bp::json_quote(BASALT_VERSION) + ",\"build_archs\":" + bp::json_quote(basalt::build_archs()) +
                 ",\"quant\":" + bp::json_quote(o.model_quant) + ",\"kv\":" + bp::json_quote(o.kv) +
                 (o.atx_activations.empty() ? "" : ",\"atx_activations\":" + bp::json_quote(o.atx_activations)) +
+                (o.dense_prefill.empty() ? "" : ",\"dense_prefill\":" + bp::json_quote(o.dense_prefill)) +
                 ",\"slots\":" + std::to_string(o.batch > 0 ? o.batch : 1) + ",\"vision\":" + (o.vision ? "true" : "false") +
                 ",\"drafter\":" + bp::json_quote(o.plan_drafter) +
                 (ok ? ",\"ok\":true,\"code\":\"\"}" : ",\"ok\":false,\"code\":\"unsupported_gpu\"}");

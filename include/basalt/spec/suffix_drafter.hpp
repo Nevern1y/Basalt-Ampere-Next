@@ -63,7 +63,9 @@ public:
     Evidence evidence(int max_k, int32_t* out) const { return evidence_after(nullptr, 0, max_k, out); }
     /// A pending accepted tail will enter both WAYS lists. An unverified tree branch may only
     /// query committed sources, not evict one or count itself as corroboration.
-    enum class Tail { Pending, Branch };
+    // Consensus is a pending tail with a strict majority for each successive prefix.
+    // Unlike Branch it may include the just-accepted tokens, including overlapping copies.
+    enum class Tail { Pending, Branch, Consensus };
     Evidence evidence_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, Tail tail = Tail::Pending) const;
     void observe(const Evidence& e, int offered, int accepted, bool terminal);
     bool ends_with(int32_t id) const { return !hist_.empty() && hist_.back() == id; }

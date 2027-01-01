@@ -34,11 +34,15 @@ constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
 inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : kChunk; }
+inline core::HybridKvConfig journal_config(const Geometry& g, KvType kv, int64_t context, int resident = 0) {
+    return {g.hd, g.n_kv, (int) std::count(g.swa.begin(), g.swa.end(), false), prompt_chunk(g),
+            kv == KvType::Hybrid3Qjl ? 3 : 4, context, g.n_head, resident};
+}
 
 // Only formats requiring a full conversion pass reserve expanded prompt planes. The INT8
 // tile path can still use dead activation buffers opportunistically for a short tail.
 inline int64_t prompt_stage_cells(const Geometry& g, KvType kv, int64_t context) {
-    return kv == KvType::F16 || (g.atx_only && scaled_i8(kv)) ? 0 : context;
+    return kv == KvType::F16 || rotated_kv(kv) || sparse_kv(kv) || (g.atx_only && scaled_i8(kv)) ? 0 : context;
 }
 
 /// Tree width is independent of the neural block's depth. Attention still works in kRows groups.
@@ -135,7 +139,11 @@ public:
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
-    KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
+    KvType layer_kv_type(int l) const {
+        const auto kind = layer_kv(kv_, pack_.geo.swa[(size_t) l]);
+        if (l != first_global_ || !sparse_kv(kind)) return kind;
+        return kind == KvType::Hybrid4LSA ? KvType::Hybrid4 : kind == KvType::RotatedLSA ? KvType::Rotated : KvType::F16;
+    }
     int device() const { return device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
@@ -156,7 +164,7 @@ public:
     uint64_t host_selector_bytes() const { return host_selector_bytes_; }
     int verify_rows() const { return verify_rows_; }
     bool beside() const { return sessions() > 1 && !streamer_.active() && !cut_.split(); }
-    uint64_t graph_bytes() const { return streamer_.active() && !geo().atx_only ? 0 : kSessionGraphs; }
+    uint64_t graph_bytes() const { return streamer_.active() && !streamed_graphs_ ? 0 : kSessionGraphs; }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
@@ -237,6 +245,8 @@ private:
     uint64_t host_selector_bytes_ = 0;
     int verify_rows_ = kRows;
     bool mixed_prompt_ = false;
+    bool streamed_graphs_ = false;
+    int first_global_ = -1;
     std::vector<void*> pinned_;
     std::vector<VisionCopy> mapped_copies_, vision_copies_;
     uint8_t* shared_region_ = nullptr;   // prompt scratch followed by projection copies, reused for pictures
@@ -283,11 +293,13 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
 
 /// The device bytes the KV pool must back across a layer range, before any window graphs.
-uint64_t pool_bytes(const Geometry& g, KvType kv, int64_t context, bool drafter, int rows, uint64_t gran, int l0, int l1);
+uint64_t pool_bytes(const Geometry& g, KvType kv, int64_t context, bool drafter, int rows, uint64_t gran, int l0, int l1,
+                    int resident = 0);
 
 struct Placement {
     core::DenseOffloadPlan weights;
     int slots = 1, rows = kRows;
+    int resident = 0;
     uint64_t pool = 0, scratch = 0;
 };
 Placement plan_placement(const Pack& pack, const model::LoadRequest& req, int64_t context, KvType kv, uint64_t gran,

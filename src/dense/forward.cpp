@@ -269,11 +269,11 @@ void text_positions(std::vector<int32_t>& p3, int T, int64_t pos, int64_t delta)
 
 // the gated attention output's product: gate, ready and add into the residual rows (on the window gemm the attention
 // merge left the gated bf16 rows in m.ws.xq)
-void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s, bool k8v5 = false) {
+void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s, bool turned = false) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const void* yq;
-    if (on_wg(L.o.type) && !k8v5) {   // K8V5's merge cannot gate (the rows are rotated): the gate runs below
+    if (on_wg(L.o.type) && !turned) {   // a rotated cache needs the gate after inversion
         yq = b.xq;
     } else {
         kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
@@ -331,14 +331,14 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, 256, true, 0, b.pos0, q8, far_kv);
-    // K8V5 stores V rotated: the merge cannot gate, so the output is rotated back here and the gate runs in the epilogue.
+    // Invert a rotated V before the elementwise gate, never after it.
     // The MTP drafter's own cache is fp16 and takes no part in this.
-    const bool k5 = q8.k8v5;
-    const bool gated = on_wg(L.o.type) && !k5;
+    const bool turned = q8.turned_values();
+    const bool gated = on_wg(L.o.type) && !turned;
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
                              gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask);
-    if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
-    win_attn_out(m, L, T, s, k5);
+    if (turned) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
+    win_attn_out(m, L, T, s, turned);
 }
 
 void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s, const int32_t* tree_parent = nullptr) {
@@ -570,13 +570,13 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
         if (q8.k) {   // BF16 queries and output rows
             const kernels::KvInt8 r8 = prompt_cells(m, q8, pos + T, s);
             kernels::gqa_prompt_attn_bf16(bf(b.qo), g.n_head, g.n_kv, pos, T, bf(b.ao), s, r8, b.attn_split, split, read);
-            if (q8.k8v5) kernels::kv8_rotate_rows(bf(b.ao), (int64_t) T * g.n_head, s);
+            if (q8.turned_values()) kernels::kv8_rotate_rows(bf(b.ao), (int64_t) T * g.n_head, s);
             if (f8) kernels::attn_gate_e4m3(bf(b.ao), bf(b.qfull), T, g.n_head, e4, e4s, s);
             else kernels::attn_gate_bf16(bf(b.ao), bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
         } else {      // an fp16 cache's prompt kernel reads FP32 queries (the gate's BF16 rows reuse their buffer)
             kernels::to_f32(bf(b.qo), b.ag, (int64_t) T * AQ, s);
             kernels::gqa_prompt_attn(b.ag, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read);
-            if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
+            if (q8.turned_values()) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
             if (f8) kernels::attn_gate_e4m3(b.ao, bf(b.qfull), T, g.n_head, e4, e4s, s);
             else kernels::attn_gate_bf16(b.ao, bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
         }
@@ -604,7 +604,7 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
                              pos, s, 256, true, 0, nullptr, q8, far_kv);
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
                              kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
-    if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
+    if (q8.turned_values()) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
     chunk_residual(m, L.o, b.ag, AQ, T, s);
 }
@@ -886,6 +886,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
     if (streamer_ptr(m) != nullptr) {
+        if (!m.cache_prompt_space(s, err)) return false;
         window_body(m, st, T, pos, tree);
         return cuda_ok("dense window", err);
     }
@@ -980,15 +981,15 @@ void batch_attn(Model& m, const Layer& L, int ai, int rows, int total_tiles, cud
     const int kv_stride = mtp ? 1 : m.n_attn;
     kernels::attn_qk_prepare_segs_dev(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, rows, g.n_head, g.n_kv,
                                       b.qo, meta, kv, kv_stride, s);
-    const bool k5 = !mtp && m.o.kv_k8v5;   // the MTP drafter's own cache is fp16
+    const bool turned = !mtp && m.o.turned_values();   // the MTP drafter's own cache is fp16
     const bool i8 = !mtp && m.o.kv_quantized();
     const bool f4 = i8 && m.o.kv_fp4;
-    const bool gated = on_wg(L.o.type) && !k5;
+    const bool gated = on_wg(L.o.type) && !turned;
     kernels::gqa_decode_attn_segs_dev(b.qo, g.n_head, g.n_kv, rows, total_tiles, meta, kv, kv_stride, i8, f4, b.attn,
                                       m.o.max_context, gated ? nullptr : b.ao, s, gated ? b.qfull : nullptr,
                                       gated ? (uint16_t*) b.xq : nullptr);
-    if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
-    win_attn_out(m, L, rows, s, k5);
+    if (turned) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
+    win_attn_out(m, L, rows, s, turned);
 }
 
 void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int rows, int max_n, cudaStream_t s) {
@@ -1305,6 +1306,12 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
                    const int32_t* pos3, std::string& err, bool paced) {
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
+    // Both text and image chunks write the same transient planes. Streamed
+    // windows finish their picks before another request can reuse that storage.
+    if (auto* sm = streamer_ptr(m); sm && sm->drop_cache() != cudaSuccess) {
+        err = m.o.arch + ": the prompt workspace still has projection readers";
+        return false;
+    }
     chunk_start(m, st, tokens, rows, T, pos3);
     const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;
     if (!paced) {

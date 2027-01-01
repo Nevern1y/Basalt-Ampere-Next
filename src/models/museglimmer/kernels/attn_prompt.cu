@@ -12,6 +12,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "kv_fp4.cuh"
+#include "basalt/kernels/rotated_kv.cuh"
+#include "basalt/kernels/hybrid_kv.cuh"
+#include "stq_pair_common.cuh"
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -185,6 +188,9 @@ struct PromptArgs {
     // chunk's end down, the rest `small` positions each from row `split` down (shape(), so the last wave is not a few
     // full blocks on a card otherwise idle)
     int big, small, split;
+    bool sparse = false;
+    float* observations = nullptr;
+    int observation_stride = 0;
 };
 
 constexpr int kConsumers = 7;   // a block's computing warps; one more stages (fp16) or fetches and converts (int8, E4M3, NVFP4)
@@ -550,9 +556,17 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
 }
-#else
-#include "attn_prompt_sm89.cuh"
 #endif  // !defined(BASALT_ARCH_BELOW_SM90)
+// The adaptive paths need a conditional V fetch, not a pre-issued TMA transfer.
+#include "attn_prompt_sm89.cuh"
+
+__global__ void unrotate_gate(AttnPrompt a) {
+    __shared__ float buffer[HD];
+    const int d = threadIdx.x, h = blockIdx.x % a.sh.n_head, r = blockIdx.x / a.sh.n_head;
+    auto& out = a.out[(size_t) blockIdx.x * HD + d];
+    const float g = a.gate[(size_t) r * a.ld_gate + h * HD + d];
+    out = stq_detail::fwht128(out, buffer, d) * (1.f / (1.f + expf(-g)));
+}
 
 template <int KF, int kKeys, int kStages>
 bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaStream_t st) {
@@ -595,6 +609,24 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
     PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, {}, {}, {}, {}, 0, 0, 0};
     const cudaStream_t st = (cudaStream_t) stream;
+    const auto* tier = p.kv.tier;
+    const int sealed = tier ? p.kv.journal.shape(HD).groups(p.pos0) : 0;
+    if (tier && sealed > tier->resident) {
+        // One copy per *layer*, not per attention CTA. The journal has already
+        // committed these pages; this staging area is dead at the next layer.
+        const size_t width = (size_t) tier->heads * bk::hybrid::Record<HD, false>::bytes;
+        auto& j = a.kv.journal;
+        const auto e = cudaMemcpy2DAsync(tier->stage, width, j.archive, (size_t) j.page_heads * bk::hybrid::Record<HD, false>::bytes,
+                                         width, sealed - tier->resident, cudaMemcpyDefault, st);
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        j.archive = tier->stage;
+        j.archive_heads = tier->heads;
+        j.slots = nullptr;
+        if (tier->layer) {
+            a.observations = tier->scores;
+            a.observation_stride = tier->pages * 4;
+        }
+    }
     const auto run = [&]<KvType type>() {
         constexpr int fmt = (int) type;
         constexpr int keys = type == KvType::F16 || type == KvType::F8 ? 48 : 32;
@@ -609,7 +641,26 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         launch_ada<fmt, keys>(a, rows, G, st);
 #endif
     };
-    switch (p.kv_type) {
+    // The caller cuts prompt chunks on the journal grid. Until the first seal
+    // use exactly FP16's 48-key softmax order, not the 32-key packed order.
+    const bool native = hybrid_kv(p.kv_type) && p.pos0 < p.kv.journal.shape(HD).native_rows();
+    switch (native ? KvType::F16 : p.kv_type) {
+    case KvType::F16LSA:
+        a.sparse = true;
+        launch_ada<(int) KvType::F16LSA, 48>(a, rows, G, st);
+        break;
+    case KvType::Rotated:
+    case KvType::RotatedLSA:
+    case KvType::Hybrid4:
+    case KvType::Hybrid4LSA:
+    case KvType::Hybrid3Qjl:
+        a.sparse = sparse_kv(p.kv_type) && !hybrid_kv(p.kv_type);
+        if (p.kv_type == KvType::Hybrid3Qjl) launch_ada<(int) KvType::Hybrid3Qjl, 32>(a, rows, G, st);
+        else if (hybrid_kv(p.kv_type)) launch_ada<(int) KvType::Hybrid4, 32>(a, rows, G, st);
+        else launch_ada<(int) KvType::Rotated, 32>(a, rows, G, st);
+        unrotate_gate<<<rows * p.sh.n_head, HD, 0, st>>>(p);
+        if (a.observations) core::protect_pages(*tier, sealed, p.sh.n_head, st);
+        break;
     case KvType::F16: run.template operator()<KvType::F16>(); break;
     case KvType::I8: run.template operator()<KvType::I8>(); break;
     case KvType::I8G32: run.template operator()<KvType::I8G32>(); break;

@@ -1,6 +1,7 @@
 // core::ElasticArray: growing by steps keeps every byte already backed at its address, zeroes the new bytes, and `growth`
 // names exactly what a grow maps; a trim followed by a grow zeroes again. Needs a CUDA device; skips (77) without one.
 #include "basalt/core/elastic_array.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
@@ -77,7 +78,36 @@ int main() {
     bool zero = !again.empty();
     for (uint8_t b : again) zero = zero && b == 0;
     check(zero, "bytes backed again after a trim are zero");
-    check(!a.ensure(a.capacity() + 1, 0, err), "an ensure past the range is refused");
+    uint64_t shortfall = 0;
+    check(!a.ensure(step * 7, UINT64_MAX, err, nullptr, &shortfall) && shortfall && a.usable() &&
+          !a.out_of_memory() && a.backed() == 6 * step, "reserve miss is distinct from a map error");
+    check(!a.ensure(a.capacity() + 1, 0, err, nullptr, &shortfall) && !shortfall, "range error clears reserve pressure");
+    {
+        basalt::core::PooledKv kv;
+        basalt::core::SharedKvPool shared;
+        bool refused = false;
+        auto* p = static_cast<uint8_t*>(kv.add(gran, 3, err));
+        kv.set_unmapped(gran);
+        shared.pool.set_budget(4 * gran);
+        check(p && kv.back(1, shared, nullptr, refused, err) && shared.pool.taken() == 2 * gran, "first mapped page plus graph charge");
+        const uint8_t sentinel = 0x93;
+        check(cudaMemcpy(p, &sentinel, 1, cudaMemcpyHostToDevice) == cudaSuccess, "write committed prefix");
+        check(!kv.back(2, shared, nullptr, refused, err, UINT64_MAX, &shortfall) && refused && shortfall &&
+              kv.usable() && !kv.out_of_memory() && kv.backed() == 1 && shared.pool.taken() == 2 * gran,
+              "a late reserve refusal refunds the grow but not the live prefix or graph charge");
+        shared.pool.set_budget(3 * gran - 1);
+        check(!kv.back(2, shared, nullptr, refused, err, UINT64_MAX, &shortfall) && refused && !shortfall &&
+              shared.pool.taken() == 2 * gran, "pool quota denial never authorizes evicting weights");
+        shared.pool.set_budget(3 * gran);
+        check(kv.back(2, shared, nullptr, refused, err, 0, &shortfall) && !refused && !shortfall && shared.pool.free() == 0,
+              "the same grow can commit exactly once after a reserve refusal");
+        uint8_t first = 0, next = 1;
+        check(cudaMemcpy(&first, p, 1, cudaMemcpyDeviceToHost) == cudaSuccess && first == sentinel &&
+              cudaMemcpy(&next, p + gran, 1, cudaMemcpyDeviceToHost) == cudaSuccess && next == 0,
+              "the retained prefix survives and only the new extent is cleared");
+        kv.trim(0, shared);
+        check(shared.pool.taken() == 0, "parking refunds graph and KV pages after a failed attempt");
+    }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;

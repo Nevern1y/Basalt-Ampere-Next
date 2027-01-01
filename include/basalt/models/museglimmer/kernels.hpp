@@ -8,6 +8,7 @@
 // null (the call then synchronises).
 #pragma once
 
+#include "basalt/core/hybrid_kv.hpp"
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/kernels/window_segs.hpp"
 
@@ -52,7 +53,22 @@ inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((posi
 /// Meta publishes the KV cache: E2M1 codes, an E4M3 scale per 16 channels (the group's largest |value| / 6 rounded to
 /// E4M3), no tensor scale; used by the global layers only (layer_kv), the window layers' rings stay fp16.
 /// I8G32 uses the remaining scale padding in the two-head ATX cache, without changing the cell size.
-enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, I8G32 = 4 };
+/// Rotated: normalized head-wise Hadamard, rotated::Block, one byte per channel including metadata.
+/// Hybrid: a bounded FP16 journal, rotated starting at the first seal, and independent packed K/V pages.
+enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, I8G32 = 4, Rotated = 5, RotatedLSA = 6, F16LSA = 7,
+                          Hybrid4 = 8, Hybrid4LSA = 9, Hybrid3Qjl = 10 };
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool hybrid_kv(KvType t) { return t == KvType::Hybrid4 || t == KvType::Hybrid4LSA || t == KvType::Hybrid3Qjl; }
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool rotated_kv(KvType t) { return t == KvType::Rotated || t == KvType::RotatedLSA || hybrid_kv(t); }
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool sparse_kv(KvType t) { return t == KvType::RotatedLSA || t == KvType::F16LSA || t == KvType::Hybrid4LSA; }
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
@@ -63,16 +79,22 @@ __host__ __device__
 constexpr int i8_group(KvType t) { return t == KvType::I8G32 ? 32 : 64; }
 /// --kv's word for the format.
 constexpr const char* kv_name(KvType t) {
+    if (t == KvType::Hybrid4) return "hybrid-kvarn4";
+    if (t == KvType::Hybrid4LSA) return "hybrid-kvarn4-lsa";
+    if (t == KvType::Hybrid3Qjl) return "hybrid-kvarn3-qjl";
+    if (t == KvType::F16LSA) return "fp16-lsa";
+    if (rotated_kv(t)) return sparse_kv(t) ? "rotated-lsa" : "rotated";
     return t == KvType::F8 ? "fp8" : scaled_i8(t) ? "int8" : t == KvType::N4 ? "nvfp4" : "fp16";
 }
-/// The format a layer's cells take under --kv `t`: N4 is a hybrid (the sliding-window layers keep fp16), the others apply to
-/// every layer.
-constexpr KvType layer_kv(KvType t, bool window) { return t == KvType::N4 && window ? KvType::F16 : t; }
+/// Never approximate or prune sliding-window rings in a hybrid profile.
+constexpr KvType layer_kv(KvType t, bool window) {
+    return window && (t == KvType::N4 || rotated_kv(t) || sparse_kv(t)) ? KvType::F16 : t;
+}
 /// Bytes of one code (I8, F8) or value (F16).
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
-constexpr int kv_elem_bytes(KvType t) { return t == KvType::F16 ? 2 : 1; }
+constexpr int kv_elem_bytes(KvType t) { return t == KvType::F16 || t == KvType::F16LSA || hybrid_kv(t) ? 2 : 1; }
 constexpr int kKvGroup4 = 16;  ///< N4: channels an E4M3 scale
 /// Bytes of a cell (one position's keys, or values, of n_kv heads of hd): the codes [n_kv][hd], then for I8 the scales
 /// [n_kv][hd / i8_group(t)] (fp16), padded to 16 bytes. N4: the packed codes [n_kv][hd / 2] (channel 2i in byte i's low
@@ -95,6 +117,8 @@ struct SegKv {
     /// Bytes from one cell to the next in `k` and in `v`: a conversation's caches in one range, a position's cells side by
     /// side (core::PooledKv::add_cells). 0: consecutive complete cells, including inline scales and padding.
     int64_t cs = 0, vcs = 0;
+    core::HybridKvView journal{};
+    const core::TieredKvView* tier = nullptr;  ///< Host descriptor; only passed by value to kernels.
 };
 /// Head `h`'s first element (of `eb` bytes) in cell `cell` of a cache of n_kv heads of `hd` elements, cells `cs` bytes apart
 /// (0: end to end).
