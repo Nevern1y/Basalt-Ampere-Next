@@ -118,7 +118,7 @@ its own experts and, priced against its link, a share of the RAM ones, through t
 models use (`prefill::PeerShare`); its rows join the main card's before the weighted sum.
 
 An sm_89 (Ada) card is accepted as the peer of a `-DPEER_ADA=ON` build ([an older peer
-card](../configuration/gpus.md#an-older-peer-card)); the tier's kernels this path uses are among those it compiles for
+card](../configuration/gpus.md#ampere-and-ada-cards)); the tier's kernels this path uses are among those it compiles for
 sm_89. The drafter's tier stays on the main card whatever the cards: a draft is one row, and its block would compete
 with 45 model layers for the peer's slots.
 
