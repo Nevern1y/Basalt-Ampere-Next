@@ -37,7 +37,7 @@
 
 ## Why Basalt Ampere Next?
 
-Basalt Ampere Next is an independent fork built on [Basalt 0.12.0](https://github.com/jesdga95/basalt), [Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) (`v0.12.0-ampere.4`), and [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.12.0-ada.4`). The goal is practical local chat and coding on everyday NVIDIA Ampere (`sm_86`, `sm_80`) and Ada (`sm_89`) cards, especially 10 GB to 24 GB desktops running Windows or Linux x64.
+Basalt Ampere Next is an independent fork built on [Basalt 0.12.0](https://github.com/jesdga95/basalt), [Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) (`v0.12.0-ampere.4`), and [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.12.0-ada.4`). The goal is practical local chat and coding on everyday NVIDIA Ampere (`sm_86`, `sm_80`) and Ada (`sm_89`) cards, especially 8 GB to 24 GB desktops running Windows or Linux x64.
 
 What this fork adds on top of the upstream Ampere engine:
 
