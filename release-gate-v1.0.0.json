@@ -232,17 +232,35 @@
     "portable_zips": {
       "windows_x64": {
         "archive": "Basalt-Ampere-Next-v1.0.0-windows-x64.zip",
+        "cuda_arch": "sm_86",
         "bytes": 480971855,
         "members": 1755,
         "sha256": "71cfe512d31629b1a74ca6d81aaf994c47c195c6a1774e7278ffe836f9e2a17c",
         "standalone_unicode_smoke": "PASS (1754 files verified, system CPython 3.12, basalt --version v1.0.0 (66d9d57e68), HTTP 200 on /v1/models, /library, /)"
       },
+      "windows_x64_sm89": {
+        "archive": "Basalt-Ampere-Next-v1.0.0-windows-x64-sm89.zip",
+        "cuda_arch": "sm_89",
+        "bytes": 480179931,
+        "members": 1755,
+        "sha256": "2f552f14f41ad9687fb4eeed6261eccde971e59b548c759d9a3a7c42bc09f427",
+        "standalone_unicode_smoke": "PASS (1754 files verified, system CPython 3.12, basalt --version v1.0.0 (66d9d57e68), HTTP 200 on /v1/models, /library, /; compile-gated, untested on physical Ada GPU)"
+      },
       "linux_x64": {
         "archive": "Basalt-Ampere-Next-v1.0.0-linux-x64.zip",
+        "cuda_arch": "sm_86",
         "bytes": 533404809,
         "members": 1737,
         "sha256": "503289a9cd17db690382ae1c22c3c9dcf89356b47467d61a0af90f8b176d3245",
         "standalone_unicode_smoke": "PASS (1736 files verified, system CPython 3.12.3 in WSL2, basalt --version v1.0.0, HTTP 200 on /v1/models, /library, /)"
+      },
+      "linux_x64_sm80": {
+        "archive": "Basalt-Ampere-Next-v1.0.0-linux-x64-sm80.zip",
+        "cuda_arch": "sm_80",
+        "bytes": 534136868,
+        "members": 1737,
+        "sha256": "82f793b1f4ac9eac6e17e7e78fcdbca49a1230966aff460e41cb8241fe92eb79",
+        "standalone_unicode_smoke": "PASS (1736 files verified, system CPython 3.12.3 in WSL2, basalt --version v1.0.0, HTTP 200 on /v1/models, /library, /; compile-gated, untested on physical A100/A30 GPU)"
       }
     }
   },
