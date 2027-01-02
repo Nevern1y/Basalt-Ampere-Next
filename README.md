@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Nevern1y/Basalt-Ampere-Next/releases"><img src="https://img.shields.io/github/v/release/Nevern1y/Basalt-Ampere-Next?include_prereleases&style=flat&color=84cc16&label=release" alt="Latest release"></a>
+  <a href="https://github.com/Nevern1y/Basalt-Ampere-Next/releases/latest"><img src="https://img.shields.io/github/v/release/Nevern1y/Basalt-Ampere-Next?style=flat&color=84cc16&label=release" alt="Latest release"></a>
   <a href="https://github.com/Nevern1y/Basalt-Ampere-Next/releases"><img src="https://img.shields.io/github/downloads/Nevern1y/Basalt-Ampere-Next/total?style=flat&color=2dd4bf&label=downloads" alt="Total downloads"></a>
   <a href="https://github.com/Nevern1y/Basalt-Ampere-Next/stargazers"><img src="https://img.shields.io/github/stars/Nevern1y/Basalt-Ampere-Next?style=flat&color=38bdf8" alt="GitHub stars"></a>
   <img src="https://img.shields.io/badge/CUDA%2013-sm__80%20%7C%20sm__86%20%7C%20sm__89-76b900?style=flat" alt="CUDA 13 sm_80 sm_86 sm_89">
@@ -25,11 +25,11 @@
 
 <p align="center">
   <a href="https://github.com/Nevern1y/Basalt-Ampere-Next/releases/latest">
-    <img src="https://img.shields.io/badge/Windows%20x64-Portable%20ZIP-84cc16?style=for-the-badge&logo=windows&logoColor=0f172a" alt="Download Windows x64 ZIP">
+    <img src="https://img.shields.io/badge/Windows%20x64-Portable%20ZIP-84cc16?style=for-the-badge" alt="Download Windows x64 ZIP">
   </a>
   &nbsp;
   <a href="https://github.com/Nevern1y/Basalt-Ampere-Next/releases/latest">
-    <img src="https://img.shields.io/badge/Linux%20x64-Portable%20ZIP-2dd4bf?style=for-the-badge&logo=linux&logoColor=0f172a" alt="Download Linux x64 ZIP">
+    <img src="https://img.shields.io/badge/Linux%20x64-Portable%20ZIP-2dd4bf?style=for-the-badge" alt="Download Linux x64 ZIP">
   </a>
 </p>
 

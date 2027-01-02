@@ -9,9 +9,10 @@
   },
   "branch": "release/v1.0.0-stable",
   "code_commit": "66d9d57e68495e05f2ca20434ca2fa6ff90fa28b",
-  "status": "READY_FOR_USER_APPROVAL",
+  "status": "PUBLISHED",
   "verdict": "GO_WITH_DOCUMENTED_CAVEATS",
-  "publish": false,
+  "publish": true,
+  "release_url": "https://github.com/Nevern1y/Basalt-Ampere-Next/releases/tag/v1.0.0",
   "phase_commits": [
     "8a3589c6cb",
     "0f99238964",
@@ -231,16 +232,16 @@
     "portable_zips": {
       "windows_x64": {
         "archive": "Basalt-Ampere-Next-v1.0.0-windows-x64.zip",
-        "bytes": 480973798,
+        "bytes": 480971855,
         "members": 1755,
-        "sha256": "5bfe39151875f6e10e08617687b0783779b1378d52645cee1b5bebbad470d644",
+        "sha256": "71cfe512d31629b1a74ca6d81aaf994c47c195c6a1774e7278ffe836f9e2a17c",
         "standalone_unicode_smoke": "PASS (1754 files verified, system CPython 3.12, basalt --version v1.0.0 (66d9d57e68), HTTP 200 on /v1/models, /library, /)"
       },
       "linux_x64": {
         "archive": "Basalt-Ampere-Next-v1.0.0-linux-x64.zip",
-        "bytes": 533406752,
+        "bytes": 533404809,
         "members": 1737,
-        "sha256": "a71105a1f2b0996ac84c5726f9c4cb4eb0669ba2e91eb24cfbe4c0501809dacc",
+        "sha256": "503289a9cd17db690382ae1c22c3c9dcf89356b47467d61a0af90f8b176d3245",
         "standalone_unicode_smoke": "PASS (1736 files verified, system CPython 3.12.3 in WSL2, basalt --version v1.0.0, HTTP 200 on /v1/models, /library, /)"
       }
     }
