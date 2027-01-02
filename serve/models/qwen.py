@@ -7,6 +7,18 @@ from serve.models import Dialect
 from serve.util.text import IM_END
 
 
+class _Renderer(frontend.ChatTemplate):
+    def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        # The Qwen Jinja template serializes OpenAI tool objects; the frontend supplies bare functions.
+        if tools:
+            tools = [
+                tool if tool.get("type") == "function" and isinstance(tool.get("function"), dict)
+                else {"type": "function", "function": tool}
+                for tool in tools
+            ]
+        return super().render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+
+
 class Qwen(Dialect):
     name = "qwen"
     stop_texts = (IM_END, "<|endoftext|>")
@@ -22,7 +34,21 @@ class Qwen(Dialect):
             "supports_system_role": True, "supports_preserve_reasoning": True}
 
     def template(self, source):
-        return frontend.ChatTemplate(source)
+        self._native_high = "'high'" in source or '"high"' in source
+        self._native_medium = "'medium'" in source or '"medium"' in source
+        return _Renderer(source)
+
+    def effort_level(self, level):
+        """Map frontend effort names to the loaded template's effort vocabulary."""
+        if isinstance(level, int):
+            raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
+        if getattr(self, "_native_high", False):
+            if level == "max":
+                return "xhigh"
+            if level == "medium" and not getattr(self, "_native_medium", False):
+                return "high"
+            return level
+        return super().effort_level(level)
 
     def parser(self, thinking, tools, stream_tools=True):
         return frontend.OutputParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
@@ -36,4 +62,4 @@ class Qwen(Dialect):
         return "".join(f"<{t:.1f} seconds><|vision_start|>{self.video_pad * rows}<|vision_end|>" for t in times)
 
     def forced_opening(self, name):
-        return frontend.CALL_START + (f"\n<function={name}>\n" if name else "\n<function=")
+        return frontend.CALL_START + (f"\n<function={name}>\n" if name else "\n")

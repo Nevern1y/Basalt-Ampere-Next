@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Basalt-Ampere Discussions (Q&A & Showcase)
+    url: https://github.com/dunkman/Basalt-Ampere/discussions
+    about: Ask questions, share tuning tips, or show off multi-GPU setups
+  - name: Basalt-Ada (Ada sm_89)
+    url: https://github.com/KurrynDev13/Basalt-Ada/issues
+    about: For issues specific to the Ada Lovelace (RTX 40-series, sm_89) fork
+  - name: Upstream Basalt (Blackwell sm_120)
+    url: https://github.com/jesdga95/basalt/issues
+    about: For general Basalt questions or issues not specific to the Ampere (sm_86 / sm_80) port

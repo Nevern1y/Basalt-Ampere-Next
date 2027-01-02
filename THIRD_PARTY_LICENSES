@@ -1,3 +1,111 @@
+================================================================================
+Basalt Ampere Next 1.0.0 — upstream sources and adaptations
+================================================================================
+
+The following repositories carry the MIT notice reproduced in LICENSE
+(Copyright (c) 2026 Jesús Gulfo). Paths under https://github.com/:
+
+  jesdga95/basalt — Basalt v0.12.0; elastic allocation, peer lend, penalties,
+    AVX2 rows and STQ DFlash (be5ea8e4c, 43f6c0bf3, eb1a58bca, 12f4a378e, 9a0108db3).
+  jesdga95/basalt — additional MIT fixes: #5923 ad4bc147 (@larryllr), #5998
+    ee1303d2 (@zyf0717), #5935 95e850fa and #6007 2884f387 (@DanielTillett).
+  KurrynDev13/Basalt-Ada — Ada.4, server fixes #384–386 and #388; prompt-only
+    work from #374 (@fxpw). Thanks to @anttttti for serving investigations.
+  dunkman/Basalt-Ampere — ampere-sm86 136dfc7c4d1bf119218e6eadf76c8fe7ec6d4b72,
+    measured split rounds #260 and Mistral scan fitting #271.
+  ArminWylin/Basaltere — bounded host registration, AVX2 staging and DMTP
+    (99b241d39, f4021df35, 2e1aa945a).
+  FahadAlAlawi/Basalt-RTX40 — Ampere evict-first policy and test (190362486).
+  ilfarpro/basalt-ada — peer staging and advance (363894980, d828e3029).
+  pirosap/Basalt-Ampere-Split — Atem function-call recovery (cf3214560).
+  Nevern1y/Basalt-Ampere-Next — Dense KV, streaming, ATX, local runners,
+    @deni2312: I8_F32 read-once multi-column projection (#11), @Sergey-LIC:
+    opt-in STQ Q8 prompt kernels (#8/#9). @Sugoi-TI supplied dual-card field
+    reports and compiler observations for #10, not a parity certification.
+
+These are adaptations, not endorsements. No checkpoint, third-party inference
+runtime or downloaded weight is included. The Apache-2.0 notices and terms for
+the separately identified components below remain applicable.
+
+nethangabrielb/qwen4-ad107-forge (https://github.com/nethangabrielb/qwen4-ad107-forge)
+Adapted the WDDM spin-window submission safeguards in patches/0002.
+
+MIT License
+
+Copyright (c) 2026 Qwen4 AD107 Forge Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Basalt-Ada (https://github.com/Yash456k/Basalt-Ada)
+Dense Muse Glimmer EXL3 kernels, DFlash-2 proposals, embedding staging,
+checkpoint conversion and tests adapted from 781e9c2d5125a22e314fb5ac995a108e14a5bcc8.
+================================================================================
+
+MIT License
+
+Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+Ember Engine (https://github.com/Kryzern/ember-engine)
+Ideas adapted for EXL3 and DFlash-2 from revision e3cf75e7b6a3bf1eef8e5bba9d07553e837ca3ce.
+================================================================================
+
+MIT License
+
+Copyright (c) 2026 Kryzern
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 Basalt includes or is derived from the following projects.
 
 ================================================================================
@@ -54,15 +162,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-Adamant (https://github.com/nixcat-dev/adamant)
+basalt-qwen4-lora (https://github.com/ReGo2552/basalt-qwen4-lora), by ReGo2552
+A fork of Basalt under its MIT license, without a notice of its own. Adapted from it: the checks and expert layout
+of the PEFT reader (src/adapter/read_peft.cpp), the reduction and expert walk of the adapter kernels
+(src/kernels/cuda/adapter.cuh)
 ================================================================================
 
-src/models/qwen4exp/kernels/hc_fused_ada.cu and tests/models/qwen4exp/kernels/hc_fused_ada_parity.cpp derive from its
-hc_fused.cu and hc_fused_parity.cpp.
-
 MIT License
-
-Copyright (c) 2026 Jesús Gulfo
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -145,7 +251,7 @@ SOFTWARE.
 
 ================================================================================
 ExLlamaV3 (https://github.com/turboderp-org/exllamav3), commit bd1f519172406a9560bd5c90e61000691bb69a07: the EXL3 weight format (trellis layout, mul1
-codebook, tile order) read by tools/convert/exl3.py, src/kernels/cpu/exl3_*.cpp and src/kernels/cuda/exl3_kernels.cu
+codebook, tile order) read by tools/convert/exl3.py, src/kernels/cpu/exl3_*.cpp and src/kernels/cuda/exl3_*.cu with their exl3_*.cuh parts
 ================================================================================
 
 MIT License
@@ -171,7 +277,39 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-stb_image (https://github.com/nothings/stb), v2.30, in src/vision/stb_image.h
+sushi (https://github.com/beamivalice/sushi), commit 1334bb2d5f65d4ee8344d8259c5d97b402fb4a01: the STQ PAIR1 weight
+format, PAIR1_ROWS / w15Pairs / w16Pairs hash-codebook constants, pair-major tile permutation (tensorCorePerm /
+tileMajorInverse) from src/exl3/expert_exl3.zig, and parity fixture checksums (exl3_pair1_tiles.safetensors) used by
+src/kernels/cuda/exl3_*.cu with their exl3_*.cuh parts, src/kernels/cpu/stq_pair_*.cpp, tools/convert/stq*.py, and
+tests/kernels/stq_pair1_parity.cpp
+================================================================================
+
+MIT License
+
+Copyright (c) 2026 Theinruj Toranavikrai
+Copyright (c) 2026 David Dalcu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+stb_image (https://github.com/nothings/stb), v2.34, in src/vision/stb_image.h
+Includes the upstream progressive JPEG fix (nothings/stb@f6021840fdbf09260046eb4b67b53cc7c644869a).
 Dual-licensed by its author (MIT or public domain); used here under the MIT licence.
 ================================================================================
 
@@ -202,7 +340,7 @@ Infernix (https://github.com/Wallawalla47/Infernix), Apache License 2.0
 By Ian Ranson and the Infernix contributors.
 ================================================================================
 
-The grouped NVFP4 expert GEMM in src/prefill/moe_fp4.cu adapts code from Infernix.
+The grouped NVFP4 expert GEMM in src/prefill/moe_fp4_gemm.cuh adapts code from Infernix.
 The dense W4A4 product in src/prefill/fp4_dense.cu adapts Infernix's TMA NVFP4 GEMM (src/ops/linear/nvfp4/nvfp4_a4_tma.cuh,
 nvfp4_schedule.cuh; src/ops/common/mbarrier.cuh, mma.cuh): the mbarrier full/empty tensor-load pipeline, the producer warpgroup
 beside eight consumer warps, the 128 x 256 x 128 block-scaled MMA tile and the tiled activation-scale layout.
@@ -215,10 +353,10 @@ block-scaled mma used as the full-rate e4m3 product, and the segmented outputs.
 The int8 prompt-attention kernel adapts ideas and code from Infernix (src/ops/qsa/qsa_prompt.cu): the
 per-warp 16-cell tiles with one merge, the k-step query ordering, and the exact int8 widening to FP16.
 The chunked gated delta rule in src/kernels/cuda/gdn_prompt.cu adapts the Infernix chunked formulation.
-The GDN a/b projection with fused gating in src/kernels/cuda/dense_ops.cu (gdn_gating_proj) adapts Infernix's
+The GDN a/b projection with fused gating in src/kernels/cuda/dense_ops_rows.cuh (gdn_gating_proj) adapts Infernix's
 bf16_gdn_gating_proj_gemm_mma (src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_gemm_mma.cuh, bf16_gdn_gating_proj_kernels.cu):
 the a and b rows of one head held together so the gates apply in the epilogue, BF16 mma with a split K reduced before the gates.
-The int8-cache prompt attention in src/kernels/cuda/gqa_attn.cu adapts Infernix's fast int8 prompt kernel
+The int8-cache prompt attention in src/kernels/cuda/gqa_prompt_i8.cuh adapts Infernix's fast int8 prompt kernel
 (src/ops/softmax_attention/dense/causal_cache/int8/fast_tiled_mma.cuh, fast_tiled_plan.h, ../fast_prompt_common.cuh):
 warps owning 16 query rows of one head for the whole sweep, raw int8 K/V tiles with V decoded in registers, the FP16
 partial guard, longest-first issue, and the block-shape and key-split plan with its merge.
@@ -452,6 +590,103 @@ window, the non-causal draft block, top-k candidates and the candidate-path sele
 proposed tokens), the gated attention and the GDN output gate. Licensed under the Apache License, Version 2.0,
 reproduced above.
 
+The batch rounds' draft cost model (DraftCost in src/program/serve/batch_plan.hpp) adapts ninfer's speculative cost
+model (src/models/common/speculative/cost_model.cpp, controller.cpp): a round's cost from its rows and the experts they
+route to, fitted non-negative on relative error, and draft rows kept while they raise the expected tokens a ms.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
+The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A8 TMA GEMM
+(src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Qwen4 decode windows' dense projections and verify head (src/models/qwen4exp/kernels/dense_w8a8.cu) run on that same
+GEMM, following ninfer's row-scaled A8 projection and FP8 head (fp8_a8_tma_mma.cuh, rowwise_routes.cuh): per-token activation
+scales, per-row weight scales, the scales applied once to the accumulator. Licensed under the Apache License, Version 2.0,
+reproduced above.
+
+The shared FP8 W8A8 GEMM (include/basalt/kernels/fp8_gemm.hpp, include/basalt/kernels/fp8_tma/fp8_gemm.cuh,
+src/kernels/cuda/fp8_gemm.cu) and its device helpers (include/basalt/kernels/fp8_tma/common.cuh) are ported from ninfer's
+src/ops/linear/kernels/fp8/ (fp8_schedule.cuh, fp8_a8_mma_common.cuh, fp8_a8_tma_mma.cuh, fp8_a8_mma.cuh, fp8_a8.cu)
+and src/common/ (memory.cuh, mma.cuh, pipeline.cuh, reduce.cuh, math.cuh, convert.cuh, core/pdl.cuh). The Qwen4
+2048-wide hyper-connection read (src/models/qwen4exp/kernels/hc_fp8_mix.cu and its hc_fp8_mix_*.cuh parts) is ported from ninfer's FP8 gated-residual mix
+(src/ops/gated_residual/mix/fp8/rtx5090/: fused_prefill.cuh, small.cuh, small_mix.cuh, tma_up.cuh, folded_up.cuh,
+shapes/fused_h2048.cu; mix/fp8/kernel/output.cuh), and the converter's hc_fp8 rounding (fp8_row_quantize in
+tools/convert/checkpoint.py) from tools/convert/quantization/fp8_row.py (commit 85ccbb83). Licensed under the Apache
+License, Version 2.0, reproduced above.
+
+The Qwen4 MTP draft rule (DraftRule and DraftRuleAdapt in include/basalt/core/draft_cum.hpp) ports ninfer's
+speculative controller (src/models/common/speculative/controller.cpp, commit 85ccbb83): the survival estimate by
+draft depth under a Beta(2.4, 1) prior with its decays, the log-odds blend of that survival with a draft's own
+probability, and the window chosen by expected tokens per measured millisecond. The Q4 proposal head of the Qwen4
+draft layer (src/models/qwen4exp/decode/mtp/head.cpp) follows ninfer's optimized proposal head. Licensed under the
+Apache License, Version 2.0, reproduced above.
+
+The Qwen4 prompt path's block-union QSA attention (src/models/qwen4exp/kernels/qsa_prompt_union.cu and its qsa_prompt_union_*.cuh parts) is adapted from
+ninfer's src/ops/softmax_attention/qsa/sparse_gqa/rtx5090/block_union.cu with its split-D fallback (sparse_gqa/rtx5090/split_d.cuh) and
+its staging and softmax helpers (sparse_gqa/tile.cuh, cache.cuh, compact.cuh), and its BF16 indexer block scorer (block_scores_bf16_kernel in
+src/models/qwen4exp/kernels/qsa_select.cu and its qsa_select_*.cuh parts) from ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh, and its partitioned radix top-k
+(src/models/qwen4exp/kernels/qsa_topk_part.cu) from ninfer's src/ops/softmax_attention/qsa/indexer/select.cuh,
+indexer/rtx5090/radix.cuh and src/ops/softmax_attention/kernels/topk_512.cuh. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The TMA expert kernels in src/prefill/moe_fp4_tma.cuh (namespace tma) adapt ninfer's NVFP4 h2048_i512_e256_k8 expert
+kernel (src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh, h2048_tma.cu): the producer warp and mbarrier
+full/empty stages with the weights by TMA, the persistent task walk, the gate/up and down tile shapes and the down
+product's staged per-warp stores. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Qwen4 DFlash 2 drafter's head candidates (src/kernels/cuda/head_topk.cu) port ninfer's fused linear top-k
+(src/ops/linear/topk/fp8/kernel/mma.cuh, merge.cu): 64-row producer blocks scoring tiles of columns on BF16 tensor cores
+and keeping each column's best 16 as score/id keys, merged in rounds of 32, here over the int8 head rows. Its Q8
+projections (src/kernels/cuda/q8_mma.cu) port ninfer's Q8G32 x BF16 GEMM (src/ops/linear/kernels/q8/q8_a16_mma.cuh,
+q8_schedule.cuh) with its RTX 5090 tile tables, and the converter rounds the drafter as ninfer's Qwen4 recipe does
+(tools/convert/official_recipes.py). Licensed under the Apache License, Version 2.0, reproduced above.
+
+The GDN prompt recurrence in src/kernels/cuda/gdn_prompt.cu (gdn_chunk_kernel, pick_stripe) adapts ninfer's
+src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh (the producer warp and mbarrier
+ring, the warp-local state with movmatrix transposes) and recurrence/rtx5090/plan.cpp (the stripe-width cost model),
+and its per key head prepare follows recurrence/rtx5090/chunk_prepare.cuh. Licensed under the Apache License,
+Version 2.0, reproduced above.
+
+The pipelined decode-window expert kernels in src/kernels/cuda/expert_tma.cuh follow ninfer's NVFP4 TMA expert kernel
+(src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh): persistent blocks walking the call's tiles, a producer
+warp filling K-256 stages on mbarrier full/empty pairs and running ahead into the next tile while the consumer warps
+finish the last. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A8 TMA GEMM
+(src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Qwen4 prompt path's hyper-connection passes (hc_read_kernel and gr_up_mix_q_kernel in
+src/models/qwen4exp/prefill/kernels_body_hc.inc) follow ninfer's fused prefill mix (src/ops/gated_residual/mix/fp8/rtx5090/
+fused_prefill.cuh, shapes/fused_h2048.cu): the BF16 four-stream residual, one block per token that combines, norms,
+takes the four injection dots and encodes the down product's 8-bit rows, and the up product with the stream mix in its
+epilogue. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The batch rounds' draft cost model (DraftCost in src/program/serve/batch_plan.hpp) adapts ninfer's speculative cost
+model (src/models/common/speculative/cost_model.cpp, controller.cpp): a round's cost from its rows and the experts they
+route to, fitted non-negative on relative error, and draft rows kept while they raise the expected tokens a ms.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Qwen4 verify and batch QSA attention over INT8 pools (verify_attn in
+src/models/qwen4exp/kernels/qsa_dec_attn_body_verify.inc) is adapted from ninfer's sparse_gqa compact kernel
+(src/ops/softmax_attention/qsa/sparse_gqa/compact.cuh, cache.cuh, kernel.cuh): the query heads as the MMA's
+columns, K . Q^T and V^T . P in fp16, the probabilities' fragment exchange, the INT8-to-fp16 expansion, and a
+whole-prefix packet of one sequence's queries sharing the staged tile. Licensed under the Apache License, Version 2.0,
+reproduced above.
+
+================================================================================
+LPTune (https://github.com/LatentPort/latentport), Apache License 2.0
+By LatentPort and the LPTune contributors.
+================================================================================
+
+The recurrent-state edit for Qwen4-35B-A3B and Qwen3.8-27B adapts LPTune's
+Basalt integration: the edit kernels (src/models/qwen4exp/kernels/lptune.cu,
+src/models/qwen35/lptune_dense.cu), the adapter load and apply in the serve
+engine and the dense session (src/models/qwen4exp/serve/lptune.cpp,
+src/dense/session.cpp, src/dense/session_decode.cpp), the flag handling
+(src/models/qwen35/adapter.cpp, src/models/qwen4exp/flags.cpp) and the
+prefill-only cache rules (src/program/serve/). Licensed under the Apache
+License, Version 2.0, reproduced above.
+
 ================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.
@@ -477,6 +712,22 @@ tools/convert/dspark_ernie55_attach.py) and chat/tool dialect (serve/models/erni
 ERNIE-5.5-Flash-Preview reference architecture, prompt encoding/decoding protocol (encoding_ernie.py,
 decoding_ernie.py) and vLLM-ERNIE reference kernels as the reference design, not its code. Licensed under
 the Apache License, Version 2.0, reproduced above.
+
+================================================================================
+Mistral 5 Nano Preview (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview,
+https://github.com/mistral/Mistral5-NemoChonk-Preview), Apache License 2.0
+Copyright 2026 Mistral AI.
+================================================================================
+
+The Mistral 5 Nano runtime (src/models/mistral5/), converter (tools/convert/checkpoint_mistral5.py), float reference
+(tools/mistral5_reference.py) and chat/tool dialect (serve/models/mistral5.py) follow Mistral's reference
+implementation (the wide residual's streams, the DeltaProduct mixer, the sparse attention and its indexer, the latent
+experts, the MTP block, the Pixtral encoder and its preprocessing, the v15 chat format) as the reference design, not
+its code. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Mistral 5 Nano weights are not under that license: they carry the Mistral 5 Ecosystem Open-Weight License (a modified
+MIT; LICENSE.md in the checkpoint), which requires the notice to be kept and a commercial license from Mistral for
+Model-as-a-Service businesses and for organizations above 1 billion US dollars of revenue. Basalt's own license is unaffected.
 
 ================================================================================
 DeepSeek-V4.1 chat encoding (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), in
@@ -511,17 +762,109 @@ By the Qwen team.
 ================================================================================
 
 The chat encoder in serve/models/qwen4_encoding.py is vendored from the model repository's encoding_qwen4.py (the
-tokenizer-dependent parts pruned). Licensed under the Apache License, Version 2.0, reproduced above.
+tokenizer-dependent parts pruned). This repository adds the optional Qwen Sharp terse block to it (see Qwen Sharp Chat
+Templates below). Licensed under the Apache License, Version 2.0, reproduced above.
+
+================================================================================
+Qwen Sharp Chat Templates (https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates), Apache License 2.0
+================================================================================
+
+The optional terse block text in serve/models/qwen4_encoding.py (TERSE_LEAD, TERSE_LEAD_OFF and TERSE_INSTRUCTIONS) is
+verbatim from the Qwen Sharp v22.5.0 qwen4/chat_template.jinja. Qwen Sharp Chat Templates builds on
+froggeric/Qwen-Fixed-Chat-Templates (https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates), Apache License 2.0.
+Licensed under the Apache License, Version 2.0, reproduced above.
 
 ================================================================================
 FFmpeg (https://ffmpeg.org), declarations in include/basalt/vision/ffmpeg_abi.hpp
 ================================================================================
 
-Basalt neither ships nor links FFmpeg. When video input is used, it loads the
-FFmpeg shared libraries installed on the machine at run time. The declarations
+Basalt does not link FFmpeg. The release archives do not include it; the
+container installs the Ubuntu FFmpeg runtime packages. When video input is used,
+Basalt loads the shared libraries at run time. The declarations
 in include/basalt/vision/ffmpeg_abi.hpp (function signatures, constants and
 structure field offsets) are derived from FFmpeg's public headers, releases 6.0
 to 8.0. FFmpeg is Copyright (c) the FFmpeg developers and is licensed under the
 GNU Lesser General Public License version 2.1 or later
 (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html); some optional parts
 of an FFmpeg build are under the GPL.
+
+================================================================================
+marked (https://github.com/markedjs/marked)
+================================================================================
+
+serve/web/marked.js is marked v18.4.1's lib/marked.umd.js as published on npm, without its source map
+line. The web console's chat renders model text with it.
+
+# License information
+
+## Contribution License Agreement
+
+If you contribute code to this project, you are implicitly allowing your code
+to be distributed under the MIT license. You are also implicitly verifying that
+all code is your original work. `</legalese>`
+
+## Marked
+
+Copyright (c) 2018+, MarkedJS (https://github.com/markedjs/)
+Copyright (c) 2011-2018, Christopher Jeffrey (https://github.com/chjj/)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+## Markdown
+
+Copyright © 2004, John Gruber
+http://daringfireball.net/
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+* Neither the name “Markdown” nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+This software is provided by the copyright holders and contributors “as is” and any express or implied warranties, including, but not limited to, the implied warranties of merchantability and fitness for a particular purpose are disclaimed. In no event shall the copyright owner or contributors be liable for any direct, indirect, incidental, special, exemplary, or consequential damages (including, but not limited to, procurement of substitute goods or services; loss of use, data, or profits; or business interruption) however caused and on any theory of liability, whether in contract, strict liability, or tort (including negligence or otherwise) arising in any way out of the use of this software, even if advised of the possibility of such damage.
+
+================================================================================
+Cobble (https://github.com/DumiFlex/pixel-mascots, mascots/cobble), by DumiFlex, commit 66d52d56bf518a9edab8eb397d5a654c7f8fa98d
+================================================================================
+
+The pixel Salty in the web console's chat and on its share cards: serve/web/salty-pixel.webp, serve/web/buddy-art.js and
+serve/web/salty-cards.webp hold his drawings, unchanged, made by tools/salty_frames.py and tools/salty_cards.py with his own code.
+
+MIT License
+
+Copyright (c) 2026 DumiFlex
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

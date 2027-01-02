@@ -1,16 +1,27 @@
 // src/kernels/cuda/gu2.cuh - DEC_GU2=1: the grouped gate/up rows of the grid formats (IQ1_S, IQ2_XXS, IQ2_XS,
-// IQ2_S, IQ3_XXS, IQ3_S), Q2_0 and IQ4_XS with n_embd 2560 or 5120, two rows a warp.  Included by iq_kernels.cu (its
-// Split / Fmt / grid helpers).
+// IQ2_S, IQ3_XXS, IQ3_S) with n_embd 2048, 2560 or 5120, Q2_0 and IQ4_XS with 2560 or 5120, two rows a warp, and
+// the programmatic chain's launch helpers.  Its kernels are templates: a file that includes it compiles those it launches.
 //
 // Bitwise native_gu_multi_kernel's: each lane sums the calls k = lane, lane + 32, ... of a row in that order (fused
 // multiply-adds of the block scale product and the integer sum, as the contracted `s += apply`), then the same
 // warp_sum.  A warp takes two rows, so each activation load serves both.  At n_embd 2560 the 80 calls of a row
 // leave the third pass half idle: it runs row A's call on lanes 0..15 and row B's on lanes 16..31, and row B's
-// scale and sum go to lane - 16 by shuffle before its add.  At 5120 a row is five whole passes.  The weight side
+// scale and sum go to lane - 16 by shuffle before its add.  At 5120 a row is five whole passes, at 2048 two.  The weight side
 // differs only in how the same integers are made: the part's words are aligned 32-bit loads funnel-shifted to the
 // 2-byte block layout, the grid table is in shared memory for every format, and a sign byte's masks come from
 // prmt's sign-replicating mode instead of the SIMD compare and subtract.
 #pragma once
+
+#include "iq_kernels_multi.cuh"
+
+#include "basalt/kernels/pdl.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace basalt::kernels {
+namespace {
 
 namespace gu2 {
 
@@ -315,7 +326,7 @@ __device__ __forceinline__ const uint32_t* table_grid() {
 }
 
 // rows r0, r0 + 1 (gate or up rows r of `dst`; row A at rowA, row B row_bytes after it) for the n <= NC entries
-// from e: entry e + c's activation is xq + ent_tok[e + c] * KC (KC calls a row, one q8_1 block each: 80 or 160)
+// from e: entry e + c's activation is xq + ent_tok[e + c] * KC (KC calls a row, one q8_1 block each: 64, 80 or 160)
 template<int TY, int NC, int KC>
 __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r, int e, int n,
                                       const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
@@ -328,7 +339,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
     float sA[NC], sB[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
-    static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
+    static_assert(KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
 #pragma unroll
     for (int it = 0; it < KC / 32; ++it) {
         const int k = lane + 32 * it;
@@ -423,13 +434,23 @@ template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 |
 // the grid formats and Q2_0 (the grouped launch and the peer kernel's Q2_0 build)
 template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
-// three blocks an SM at 5120-value rows, where a format's decode fits the 80 registers that leaves (IQ2_S's and
-// IQ3_S's would spill); the 2560-value rows as they were
-template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG != 21 && TG != 22 ? 3 : 1;
+// At 5120 values, IQ2_XXS fits four blocks per SM at 64 registers
+// without spilling. The other formats need more registers, especially
+// IQ2_S and IQ3_S. 2048-value rows keep two blocks per SM in every
+// format; the 2560-value rows set no bound.
+// On sm_89 (an Ada second card) those bounds leave the 5120-value IQ1_S
+// and IQ2_XXS kernels too few registers and they spill; two blocks per
+// SM fit there. Every other architecture and format keeps its bound.
+template<int TG, int TU, int KC>
+inline constexpr int kGu2MinBlocks = KC == 64 ? 2 : KC != 160 || TG == 21 || TG == 22 ? 1
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+                                    : TG == TU && (TG == 16 || TG == 19) ? 2
+#endif
+                                    : TG == 16 && TU == 16 ? 4 : 3;
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>
-__global__ void __launch_bounds__(256, kGu2MinBlocks<TG, KC>)
+__global__ void __launch_bounds__(256, kGu2MinBlocks<TG, TU, KC>)
 native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
                   const int32_t* __restrict__ grp_start,
                   const int32_t* __restrict__ n_groups,
@@ -457,9 +478,12 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
     return L.n_embd == 32 * kc && L.n_ff % 2 == 0 && L.gu_row % 4 == 0 && L.up_row % 4 == 0 && L.up_off % 4 == 0;
 }
 
-// The layers whose gate and up rows differ in type, as (gate, up) pairs: the kernels are built for these mixes only.
-// UD-IQ1_S: IQ2_S gate with IQ2_XXS up.
-#define GU_MIX(X) X(22, 16)
+// The layers whose gate and up rows differ in type, as (gate, up) pairs:
+// GU2_MIX: gu2::Fmt2-capable pairs (UD-IQ1_S: IQ2_S gate + IQ2_XXS up).
+// GU_MULTI_MIX: the grouped kernel reads each half with its own row type.
+#define GU2_MIX(X) X(22, 16)
+#define GU_MULTI_MIX(X) X(13, 12) X(12, 13) X(18, 23) X(23, 12)
+#define GU_MIX(X) GU2_MIX(X) GU_MULTI_MIX(X)
 
 // ---------------------------------------------------------------- DEC_GU2=2: a programmatic chain
 // The SwiGLU pass and the down kernel launched as programmatic dependents (gate/up -> SwiGLU -> down), each grid
@@ -472,31 +496,25 @@ __device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid
     for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
 }
 
-// swiglu_q8_1_entries_kernel's body after the wait
-__global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const float* __restrict__ gate,
-                                                                      const float* __restrict__ up,
-                                                                      const int32_t* __restrict__ grp_start,
-                                                                      const int32_t* __restrict__ n_groups, int n_ff,
-                                                                      block_q8_1* __restrict__ hq) {
-    pdl_trigger();
-    const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
-    pdl_wait();
-    for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
-         i += (long long) gridDim.x * blockDim.x) {
-        const float g = gate[i];
-        const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
-        q8_1_store(h, hq, i);
-    }
-}
-
-template<typename... KArgs, typename... Args>
+template<unsigned Threads = 256, typename... KArgs, typename... Args>
 void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cudaStream_t s, Args... args) {
-    // Ada fork: the programmatic edge needs griddepcontrol (compute 9.0+); on 8.9 the pdl_kernel_ok test always
-    // fell to this plain launch, so the direct form is the behavior, not a change of it.
-    kernel<<<grid, 256, smem, s>>>(args...);
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = dim3(Threads);
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = s;
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
 }
 
 template<typename... KArgs, typename... Args>
 void launch_dependent(void (*kernel)(KArgs...), dim3 grid, cudaStream_t s, Args... args) {
     launch_dependent_smem(kernel, grid, 0, s, args...);
 }
+
+}  // namespace
+}  // namespace basalt::kernels

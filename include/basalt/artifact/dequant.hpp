@@ -17,6 +17,7 @@
 // sign and stride bugs, which are the failure modes a dequantizer actually has. It is deliberately
 // not a correctness-vs-ggml test - that needs ggml linked.
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -65,6 +66,16 @@ inline uint16_t read_u16(const uint8_t* p) {
     return (uint16_t)(p[0] | (p[1] << 8));
 }
 
+// ---- Q1_0: 128 elements from an 18-byte block. Bit 1 -> +d, bit 0 -> -d.
+inline void dequantize_q1_0(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block));
+    const float neg_d = -d;
+    const uint8_t* qs = block + 2;
+    for (int j = 0; j < 128; ++j) {
+        out[j] = ((qs[j >> 3] >> (j & 7)) & 1) ? d : neg_d;
+    }
+}
+
 // ---- Q2_0: 64 elements from an 18-byte block. Mirrors dequantize_row_q2_0 (ggml master 3cf03257).
 inline void dequantize_q2_0(const uint8_t* block, float* out) {
     const float d = fp16_to_fp32(read_u16(block));
@@ -91,6 +102,18 @@ inline void dequantize_q4_0(const uint8_t* block, float* out) {
     for (int j = 0; j < 16; ++j) {
         out[j] = (float)((int)(qs[j] & 0x0F) - 8) * d;
         out[j + 16] = (float)((int)(qs[j] >> 4) - 8) * d;
+    }
+}
+
+// ---- Q4_1: 32 elements from a 20-byte block {fp16 d, fp16 m, uint8 qs[16]}. Low nibble is element j,
+// high nibble is j+16; asymmetric: value = code * d + m (code 0..15).
+inline void dequantize_q4_1(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block));
+    const float m = fp16_to_fp32(read_u16(block + 2));
+    const uint8_t* qs = block + 4;
+    for (int j = 0; j < 16; ++j) {
+        out[j] = (float)(qs[j] & 0x0F) * d + m;
+        out[j + 16] = (float)(qs[j] >> 4) * d + m;
     }
 }
 
@@ -339,12 +362,31 @@ inline float ue8m0_to_fp32(uint8_t x) {
     return f;
 }
 
-inline float e4m3_to_fp32(uint8_t b) {
-    const int e = (b >> 3) & 0xF, m = b & 0x7;
-    if (e == 15 && m == 7) return 0.0f;
-    const float v = e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.0f + (float) m * 0.125f, e - 7);
-    return (b & 0x80) ? -v : v;
+namespace detail {
+constexpr std::array<float, 256> make_e4m3_table() {
+    std::array<float, 256> t{};
+    for (int b = 0; b < 256; ++b) {
+        const int e = (b >> 3) & 0xF, m = b & 0x7;
+        if (e == 15 && m == 7) {
+            t[(size_t) b] = 0.0f;
+            continue;
+        }
+        float v = 0.0f;
+        if (e == 0) {
+            v = (float) m * (1.0f / 512.0f);
+        } else {
+            const float base = 1.0f + (float) m * 0.125f;
+            const int exp = e - 7;
+            v = exp >= 0 ? base * (float) (1 << exp) : base / (float) (1 << (-exp));
+        }
+        t[(size_t) b] = (b & 0x80) ? -v : v;
+    }
+    return t;
 }
+inline constexpr std::array<float, 256> kE4M3Table = make_e4m3_table();
+}  // namespace detail
+
+inline float e4m3_to_fp32(uint8_t b) { return detail::kE4M3Table[b]; }
 
 inline void dequantize_mxfp8(const uint8_t* block, float* out) {
     const uint8_t* d = block;

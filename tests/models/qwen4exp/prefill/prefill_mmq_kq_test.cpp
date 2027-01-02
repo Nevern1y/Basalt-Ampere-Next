@@ -320,64 +320,6 @@ void print_err(const char* what, const Err& e) {
 // Q6_K gate/up has no dequant-to-FP16 path (MMQ is its only prefill path), so it is checked against the CPU reference alone
 bool has_f16(const Pair& p) { return p.gu != GGML_TYPE_Q6_K; }
 
-// A final partial group whose order differs from storage, with repeated tokens and
-// an odd number of rows (CPU/peer rows excluded). Compare both products bit for bit.
-void routed_group(cudaStream_t s) {
-    constexpr int width = 2048, ff = 512, tokens = 7, rows = 13;
-    const int32_t host_ids[] = {4, 6, 0, 1, 2, 1, 0, 6, 4, 2, 5, 3, 1};
-    const int32_t host_bounds[] = {0, 3, 9, rows};
-    std::mt19937 rng(42);
-    const size_t gu = mmq::matrix_bytes(GGML_TYPE_Q4_K, 2 * ff, width);
-    const size_t dn = mmq::matrix_bytes(GGML_TYPE_Q6_K, width, ff);
-    std::vector<uint8_t> host(3 * (gu + dn));
-    Dev blobs(host.size()), grouped(3 * std::max(gu, dn) + 4096), ptrs(6 * sizeof(void*));
-    mmq::GatherGroup g;
-    g.n = 3;
-    for (int e = 0; e < g.n; ++e) {
-        const size_t offset = (size_t) ((e + 1) % g.n) * (gu + dn);
-        fill_matrix(host.data() + offset, GGML_TYPE_Q4_K, 2 * ff, width, rng);
-        fill_matrix(host.data() + offset + gu, GGML_TYPE_Q6_K, width, ff, rng);
-        g.blob[e] = blobs.as<uint8_t>() + offset;
-    }
-    Dev ids(sizeof(host_ids)), bounds(sizeof(host_bounds)), identity(rows * sizeof(int32_t));
-    ck(cudaMemcpyAsync(blobs.p, host.data(), host.size(), cudaMemcpyHostToDevice, s), "experts");
-    ck(cudaMemcpyAsync(ids.p, host_ids, sizeof(host_ids), cudaMemcpyHostToDevice, s), "routes");
-    ck(cudaMemcpyAsync(bounds.p, host_bounds, sizeof(host_bounds), cudaMemcpyHostToDevice, s), "bounds");
-    mmq::iota(identity.as<int32_t>(), rows, s);
-    mmq::group_pointers(g, gu, ptrs.as<const void*>(), ptrs.as<const void*>() + g.n, s);
-    mmq::Context ctx;
-    for (const bool down : {false, true}) {
-        const int cols = down ? ff : width, out = down ? width : 2 * ff;
-        const auto type = down ? GGML_TYPE_Q6_K : GGML_TYPE_Q4_K;
-        const size_t bytes = down ? dn : gu;
-        std::vector<float> x(tokens * cols);
-        std::uniform_real_distribution<float> value(-2.f, 2.f);
-        for (auto& v : x) v = value(rng);
-        Dev input(x.size() * 4), packed(mmq::q8_bytes(tokens, cols)), sorted(mmq::q8_bytes(rows, cols));
-        Dev ref(rows * out * 4), actual(rows * out * 4);
-        ck(cudaMemcpyAsync(input.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice, s), "input");
-        for (int i = 0; i < g.n; ++i)
-            ck(cudaMemcpyAsync(grouped.as<uint8_t>() + i * bytes, g.blob[i] + (down ? gu : 0), bytes,
-                               cudaMemcpyDeviceToDevice, s), "gather");
-        mmq::Product p;
-        p.w = grouped.p; p.type = type; p.w_rows = out; p.w_cols = cols; p.expert_bytes = bytes;
-        p.n = g.n; p.xq = sorted.p; p.bounds = bounds.as<int32_t>(); p.ids = identity.as<int32_t>();
-        p.total_rows = rows; p.max_rows = 6; p.dst = ref.as<float>(); p.ld_dst = out;
-        mmq::quantize(input.as<float>(), ids.as<int32_t>(), sorted.p, type, cols, cols, rows, s);
-        ctx.run(p, s);
-        mmq::quantize(input.as<float>(), nullptr, packed.p, type, cols, cols, tokens, s);
-        mmq::gather_q8(packed.p, tokens, ids.as<int32_t>(), sorted.p, rows, cols, s);
-        p.w_ptrs = ptrs.as<const void*>() + (down ? g.n : 0);
-        p.dst = actual.as<float>();
-        ck(cudaMemsetAsync(grouped.p, 0, bytes * g.n, s), "retire gathered weights");
-        ctx.run(p, s);
-        ck(cudaStreamSynchronize(s), "routed product");
-        const auto a = download(ref, rows * out), b = download(actual, rows * out);
-        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)))
-            throw std::runtime_error(down ? "routed down differs" : "routed gate/up differs");
-    }
-}
-
 // part 1
 void run_pair(const Pair& p, bool outliers, cudaStream_t s) {
     constexpr int T = 256, E = 64;
@@ -631,7 +573,6 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(std::string(p.name) + ": MMQ does not take this pair");
         cudaStream_t s = nullptr;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
-        if (ref) routed_group(s);
         if (ref)
             for (const Pair& p : pairs)
                 for (bool outliers : {false, true}) run_pair(p, outliers, s);

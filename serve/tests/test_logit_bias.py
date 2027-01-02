@@ -42,6 +42,7 @@ class Parsing(unittest.TestCase):
 
     def test_engine_key(self):
         self.assertEqual(engine_key(normalize({"9": 2.5, "7": -100}, 20)), " logit_bias=7:-100,9:2.5")
+        self.assertEqual(engine_key(normalize({"7": -99.99999})), " logit_bias=7:-99.99999")
         self.assertEqual(engine_key({}), "")
         self.assertEqual(engine_key(None), "")
         self.assertEqual(engine_key({"7": -100.0}), "")           # a body's own string keys are never forwarded
@@ -58,7 +59,11 @@ class Parsing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot apply"):
             checked(req, SimpleNamespace(info={"context": 4096}))
         with self.assertRaisesRegex(ValueError, "beside other slots"):
+            checked(req, SimpleNamespace(info={"context": 4096, "logit_bias": 10}, batch=1))
+        with self.assertRaisesRegex(ValueError, "beside other slots"):
             checked(req, SimpleNamespace(info={"context": 4096, "logit_bias": 10}, batch=2))
+        for slots in (1, 2):
+            self.assertEqual(checked(req, SimpleNamespace(info={"context": 4096, "logit_bias": 10, "slot_bias": 1}, batch=slots)), {5: 1.0})
         self.assertEqual(checked(req, SimpleNamespace(info={"version": None})), {5: 1.0})   # not started: not judged
         self.assertEqual(checked(req, SimpleNamespace()), {5: 1.0})
         self.assertEqual(checked({}, SimpleNamespace(info={"context": 1}, batch=2)), {})

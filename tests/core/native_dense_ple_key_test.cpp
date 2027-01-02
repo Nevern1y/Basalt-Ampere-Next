@@ -6,16 +6,18 @@
 //      still gets its native upload.
 //   2. A quantized key row (a shape-only row) + a Q8_0 source key: the key stays skipped and is served natively.
 //   3. index_code_bits on a missing row and a missing index.
+//   4. BF16 attention K/V stay in the dense arena even when the shared MMVQ kernels support BF16.
 // Synthetic files at small dimensions; needs a CUDA device for the arena (exits 77 without one).
 #include "basalt/models/builtin.hpp"
 #include "gguf_fixture.hpp"
 
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/core/weights.hpp"
+#include "basalt/core/start_refusal.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -60,16 +62,16 @@ std::vector<fixture::Kv> arch_keys() {
 
 // A shape-only quantized row (what the converter writes for a tensor the source tensors serve) and, with `bf16_key`,
 // the key as a raw BF16 row (index kind 4) in dense.bin.
-void write_pack(const fs::path& dir, bool bf16_key) {
+void write_pack(const fs::path& dir, bool bf16_key, const char* key = KEY) {
     fs::create_directories(dir);
     const uint64_t key_bytes = NE0 * NE1 * 2;
     std::string idx = "# align 256 pool " + std::to_string(bf16_key ? 2048 + 256 : 256) + " tensors 2\n";
     idx += std::string(QKV) + " 0 0 0 0 0 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
     if (bf16_key)
-        idx += std::string(KEY) + " 0 4 0 " + std::to_string(key_bytes) + " 256 " + std::to_string(key_bytes) +
+        idx += std::string(key) + " 0 4 0 " + std::to_string(key_bytes) + " 256 " + std::to_string(key_bytes) +
                " 256 4 0 0 1 0 0 0 0 0 0 0\n";
     else
-        idx += std::string(KEY) + " 0 0 0 0 256 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
+        idx += std::string(key) + " 0 0 0 0 256 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
     std::ofstream(dir / "index.txt", std::ios::binary) << idx;
     std::vector<char> bytes(bf16_key ? key_bytes : 16);
     for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (char) fixture::pattern(9, i);
@@ -94,7 +96,8 @@ basalt::core::PackFiles pack_of(const fs::path& dir) {
 }
 
 // the generate driver's order (src/program/generate): served_names, keep_unquantized_ple_key, pool_bytes, load, NativeDense::load.
-void load(const fs::path& pack, const std::string& shard, Loaded& l) {
+void load(const fs::path& pack, const std::string& shard, Loaded& l,
+          NativeDense::LoadRole role = NativeDense::LoadRole::Required) {
     const std::vector<std::string> shards{shard};
     if (!NativeDense::served_names(shards, true, l.skip, l.err)) return;
     if (!NativeDense::keep_unquantized_ple_key(pack_of(pack), l.skip, l.err)) return;
@@ -102,7 +105,7 @@ void load(const fs::path& pack, const std::string& shard, Loaded& l) {
     if (!WeightTable::pool_bytes(pack_of(pack), pool, l.err, &l.skip)) return;
     if (cudaMalloc(&l.arena, pool ? pool : 256) != cudaSuccess) { l.err = "cudaMalloc"; return; }
     if (!l.wt.load(pack_of(pack), l.arena, pool ? pool : 256, l.err, &l.skip)) return;
-    l.ok = l.dense.load(shards, l.wt, l.err, true);
+    l.ok = l.dense.load(shards, l.wt, l.err, true, 0, -1, nullptr, 0, nullptr, role);
 }
 }  // namespace
 
@@ -157,6 +160,63 @@ int main() {
         const auto* k = l.wt.find(KEY);
         check(k && !k->resident && k->native_data && k->native_type == 8, "the key is served natively");
         check(l.dense.tensor_count() == 2, "two native matrices");
+    }
+
+    std::printf("2b. BF16 attention projection (type 30) served natively alongside Q8_0\n");
+    {
+        const char* ATTN_K = "blk.11.attn_k.weight";
+        const fs::path pack = tmp.path / "bf16_attn";
+        fs::create_directories(pack);
+        const uint64_t bf16_bytes = NE0 * NE1 * 2;
+        std::string idx = "# align 256 pool " + std::to_string(bf16_bytes + 256) + " tensors 2\n";
+        idx += std::string(QKV) + " 0 0 0 0 0 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
+        idx += std::string(ATTN_K) + " 0 4 0 " + std::to_string(bf16_bytes) + " 256 " + std::to_string(bf16_bytes) +
+               " 256 4 0 0 1 0 0 0 0 0 0 0\n";
+        std::ofstream(pack / "index.txt", std::ios::binary) << idx;
+        std::vector<char> dummy(bf16_bytes, 0);
+        std::ofstream(pack / "dense.bin", std::ios::binary).write(dummy.data(), (std::streamsize) dummy.size());
+
+        const std::string shard = (tmp.path / "bf16_attn.gguf").string();
+        fixture::write(shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {ATTN_K, {NE0, NE1}, 30, 5}});
+        Loaded l;
+        load(pack, shard, l);
+        check(l.ok, "BF16 attention projection loads natively " + l.err);
+        check(l.skip.count(ATTN_K) == 1, "BF16 attention projection is skipped from arena");
+        const auto* ak = l.wt.find(ATTN_K);
+        check(ak && !ak->resident && ak->native_data && ak->native_type == 30,
+              "BF16 attention projection attached with native_type 30");
+        check(l.dense.tensor_count() == 2, "two native matrices loaded (Q8_0 + BF16)");
+        if (ak && ak->native_data) {
+            std::vector<unsigned char> back(bf16_bytes);
+            cudaMemcpy(back.data(), ak->native_data, back.size(), cudaMemcpyDeviceToHost);
+            bool same = true;
+            for (size_t i = 0; i < back.size(); ++i) same = same && back[i] == fixture::pattern(5, i);
+            check(same, "native BF16 bytes match GGUF payload");
+        }
+        // A quantized GGUF tensor against an unquantized BF16 index row must still fail.
+        const std::string bad_shard = (tmp.path / "bf16_attn_bad.gguf").string();
+        fixture::write(bad_shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {ATTN_K, {NE0, NE1}, 8, 5}});
+        Loaded bad;
+        load(pack, bad_shard, bad, NativeDense::LoadRole::Optional);
+        check(!bad.ok && bad.err == std::string("native dense: incompatible matrix ") + ATTN_K,
+              "quantized GGUF tensor against BF16 index row is still refused");
+    }
+
+    // Check the optional path first because a settings refusal lasts until process exit.
+    {
+        check(basalt::core::start_exit_code(1) == 1, "ordinary failures remain retryable");
+        const std::string shard = (tmp.path / "mismatch.gguf").string();
+        fixture::write(shard, arch_keys(), {{QKV, {NE0, NE1 + 1}, 8, 1}, {KEY, {NE0, NE1}, 8, 2}});
+        Loaded optional;
+        load(tmp.path / "q8", shard, optional, NativeDense::LoadRole::Optional);
+        check(!optional.ok && basalt::core::start_exit_code(1) == 1,
+              "an optional prompt split can fall back without marking the process refused");
+        Loaded l;
+        load(tmp.path / "q8", shard, l);
+        check(!l.ok && l.err == std::string("native dense: incompatible matrix ") + QKV,
+              "a matrix with an extra row reports the incompatible tensor");
+        check(basalt::core::start_exit_code(1) == basalt::core::kExitSettingsRefused,
+              "the server will not retry the same incompatible pack");
     }
 
     std::printf("3. index_code_bits edge cases\n");

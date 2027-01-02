@@ -1,0 +1,38 @@
+{
+  "submitter": "inDane",
+  "date": "2026-12-30",
+  "commit": "f87b2c9bad",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "A100-PCIE-40GB",
+      "vram_gib": 40,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 21.0,
+      "sm_mhz": 1410,
+      "mem_mhz": 1215
+    }
+  ],
+  "ram_gib": 486,
+  "cpu": "AMD EPYC 75F3, 64 cores",
+  "ram_gbps": 73.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8201.4,
+  "prefill_64k_tps": 10067.9,
+  "decode_tps": 425.1,
+  "decode_conv_tps": 272.4,
+  "decode_struct_tps": 566.3,
+  "decode_prose_tps": 218.9,
+  "accept_conv_pct": 60.8,
+  "accept_struct_pct": 92.2,
+  "accept_prose_pct": 50.8,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

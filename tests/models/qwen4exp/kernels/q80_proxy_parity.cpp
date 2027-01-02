@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/q80_proxy.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -101,8 +102,8 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&wgp, (size_t) nsub * rb), "wgp");
     ck(cudaMemcpyAsync(wp, w, hw.size(), cudaMemcpyDeviceToDevice, s), "wp copy");
     ck(cudaMemcpyAsync(wgp, wg, (size_t) nsub * rb, cudaMemcpyDeviceToDevice, s), "wgp copy");
-    k::q80p_pack(wp, rows, s);
-    k::q80p_pack(wgp, nsub, s);
+    k::q80p_pack(wp, n_in, rows, s);
+    k::q80p_pack(wgp, n_in, nsub, s);
     float* x = nullptr;
     void* xq = nullptr;
     float *y0 = nullptr, *y1 = nullptr, *y2 = nullptr;

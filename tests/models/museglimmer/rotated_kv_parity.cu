@@ -137,11 +137,22 @@ void hybrid() {
     mg::Attn d;
     d.sh = p.sh; d.kv = p.kv; d.q = query.p; d.pos = dp.p; d.gate = dg.p; d.ld_gate = W;
     d.max_keys = N; d.scratch = scratch.p; d.act = bits.p;
+    auto run_decode = [&]() {
+        for (int off = 0; off < N; off += mg::kBatchRows) {
+            const int n = std::min(mg::kBatchRows, N - off);
+            mg::Attn sub = d;
+            sub.q = query.p + (size_t) off * W;
+            sub.pos = dp.p + off;
+            sub.gate = dg.p + (size_t) off * W;
+            sub.act = bits.p + (size_t) off * W;
+            mg::attn_decode(sub, n, nullptr);
+        }
+    };
     a.kv_type = d.kv_type = mg::KvType::Rotated;
-    mg::attn_prompt(a, N, nullptr); mg::attn_decode(d, N, nullptr);
+    mg::attn_prompt(a, N, nullptr); run_decode();
     const auto full = out.get(); const auto full_d = bits.get();
     a.kv_type = d.kv_type = mg::KvType::RotatedLSA;
-    mg::attn_prompt(a, N, nullptr); mg::attn_decode(d, N, nullptr);
+    mg::attn_prompt(a, N, nullptr); run_decode();
     require(full == out.get() && full_d == bits.get(), "short history must take full attention");
     for (int r : {0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 66}) for (int h = 0; h < H; ++h) {
         const int ix = r * W + h * D;

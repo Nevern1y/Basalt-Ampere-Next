@@ -7,7 +7,7 @@ import os
 import secrets
 import threading
 
-from serve.local import Problem, hub
+from serve.local import KV_FORMATS, SCENARIOS, Problem, hub, resident
 from serve.local.catalog import RUNNERS, plan, variants
 from serve.local.manager import Manager
 
@@ -40,14 +40,13 @@ class Library:
         return key
 
     def status(self):
-        from serve.config import SCENARIOS
         current = self.manager.status()
         with self.lock:
             items = [{'id': key, 'name': path.name} for key, path in self.items.items()]
             return dict(current, items=items, transfer=self.transfer, downloads=self.args.allow_downloads,
                         examples=hub.EXAMPLES, backends=['auto', *RUNNERS.values()], scenarios=SCENARIOS,
                         defaults={key: getattr(self.args, key, None) for key in ('alias', 'backend', 'scenario', 'gpu', 'gpu_mode',
-                                  'gpu_share', 'max_context', 'max_running', 'spec', 'vision', 'kv', 'kv_resident', 'atx_activations', 'dense_prefill', 'dense_draft')})
+                                  'gpu_share', 'max_context', 'max_running', 'spec', 'vision', 'kv', 'kv_resident', 'vram_reserve_mib')})
 
     def _selection(self, data):
         key = data.get('id')
@@ -63,28 +62,24 @@ class Library:
                 if not isinstance(value, str) or len(value) > 256 or value.startswith('-') or not value.isprintable():
                     raise Problem('invalid_request', f'Invalid {field}')
                 setattr(args, field, value or None)
-        from serve.config import SCENARIOS
         if args.scenario not in SCENARIOS or args.gpu_mode not in (None, 'peer', 'split'):
             raise Problem('unsupported_feature', 'Unknown scenario or GPU mode')
         context = data.get('max_context', args.max_context)
         if type(context) is not int or not 0 <= context < 2**31:
             raise Problem('invalid_request', 'Context must be a nonnegative integer')
         args.max_context = context
-        for field, low, high in (('max_running', 1, 64), ('spec', 0, 2**31 - 1), ('kv_resident', 0, 2**31 - 1)):
+        for field, low, high in (('max_running', 1, 64), ('spec', 0, 2**31 - 1), ('vram_reserve_mib', 0, 2**31 - 1)):
             if field in data:
                 value = data[field]
                 if value is not None and (type(value) is not int or not low <= value <= high):
                     raise Problem('invalid_request', f'Invalid {field}')
                 setattr(args, field, value)
-        for field, modes in (('kv', ('fp16', 'int8', 'fp8', 'nvfp4', 'rotated', 'rotated-lsa', 'fp16-lsa',
-                                     'hybrid-kvarn4', 'hybrid-kvarn4-lsa', 'hybrid-kvarn3-qjl', 'hybrid-kvarn7v6')),
-                             ('atx_activations', ('fp16', 'int8')), ('dense_prefill', ('fp16', 'int8')),
-                             ('dense_draft', ('auto', 'lookup', 'dflash2'))):
-            if field in data:
-                value = data[field]
-                if value is not None and value not in modes:
-                    raise Problem('invalid_request', f'Invalid --{field.replace("_", "-")} mode')
-                setattr(args, field, value)
+        if 'kv_resident' in data:
+            args.kv_resident = None if data['kv_resident'] is None else resident(data['kv_resident'])
+        if 'kv' in data:
+            if data['kv'] is not None and data['kv'] not in KV_FORMATS:
+                raise Problem('invalid_request', 'Invalid --kv mode')
+            args.kv = data['kv']
         if 'vision' in data:
             if data['vision'] not in ('auto', 'on', 'off'):
                 raise Problem('invalid_request', 'Invalid vision mode')

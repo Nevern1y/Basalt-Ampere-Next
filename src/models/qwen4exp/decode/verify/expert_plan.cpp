@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
+#include "table_puts.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
@@ -56,12 +57,39 @@ bool Verifier::dm_sync(std::string& err) {
     unsigned long long* const pin_ptab0 = (unsigned long long*) (pin + (pin ? (size_t) LE * 4 : 0));
     int32_t* const pin_res1 = (int32_t*) (pin + (pin ? (size_t) LE * 12 : 0));
     unsigned long long* const pin_ptab1 = (unsigned long long*) (pin + (pin ? (size_t) LE * 16 : 0));
-    const bool up0 = span(hits_.h_res, d->shadow0, a, b);
+    auto slot_addr0 = [&](int32_t slot) {
+        return slot >= 0 ? (unsigned long long) (hits_.cache_base + (hits_.slot_off ? (size_t) hits_.slot_off[slot]
+                                                                                    : (size_t) slot * hits_.blob))
+                         : 0ull;
+    };
+    std::vector<uint32_t>& ch = d->put_i;
+    // A few changed entries (a swap round's): the table-put kernel writes them from its launch arguments on the
+    // window's stream, in place of copies of the span between the first and the last.
+    const bool moved0 = std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0;
+    bool put0 = false;
+    if (moved0) {
+        basalt::kernels::DmTablePut rp, tp;
+        rp.tab = reinterpret_cast<unsigned long long*>(d->res0);
+        tp.tab = d->ptab0;
+        const OnDevice on(device_);
+        const TablePuts r = publish_table_puts(hits_.h_res, d->shadow0, slot_addr0, rp, tp, ch,
+                                               [&](const basalt::kernels::DmTablePut& p) {
+                                                   return basalt::kernels::dec_moe_table_put(p, cs_);
+                                               });
+        if (r == TablePuts::Failed) {
+            err = "verify: device-planned MoE residency update";
+            return false;
+        }
+        put0 = r == TablePuts::Published;
+        if (put0) decode_events().tag(1u << 4);
+    }
+    const bool up0 = moved0 && !put0 && span(hits_.h_res, d->shadow0, a, b);
     if (up0) {
         decode_events().tag(1u << 4);
         const int32_t* src = d->shadow0.data() + a;
         if (pin) { std::memcpy(pin_res0 + a, src, (b - a) * 4); src = pin_res0 + a; }
         if (copy_small(d->res0 + a, src, (b - a) * 4, cs_) != cudaSuccess) {
+            mirror_unknown(d->shadow0);
             err = "verify: device-planned MoE residency upload";
             return false;
         }
@@ -70,18 +98,13 @@ bool Verifier::dm_sync(std::string& err) {
         std::vector<unsigned long long> pv;
         unsigned long long* p = pin_ptab0 + a;
         if (!pin) { pv.resize(b - a); p = pv.data(); }
-        for (size_t i = a; i < b; ++i) {
-            const int32_t slot = d->shadow0[i];
-            p[i - a] = slot >= 0 ? (unsigned long long) (hits_.cache_base + (hits_.slot_off ? (size_t) hits_.slot_off[slot]
-                                                                                             : (size_t) slot * hits_.blob))
-                                 : 0ull;
-        }
+        for (size_t i = a; i < b; ++i) p[i - a] = slot_addr0(d->shadow0[i]);
         if (copy_small(d->ptab0 + a, p, (b - a) * 8, cs_) != cudaSuccess) {
+            mirror_unknown(d->shadow0);
             err = "verify: glue table upload";
             return false;
         }
     }
-    std::vector<uint32_t>& ch = d->put_i;
     ch.clear();
     if (d->pdev >= 0) {
         const int32_t* now = peer_->residency().data();
@@ -99,6 +122,7 @@ bool Verifier::dm_sync(std::string& err) {
         const int32_t* src = d->shadow1.data() + a;
         if (pin) { std::memcpy(pin_res1 + a, src, (b - a) * 4); src = pin_res1 + a; }
         if (copy_small(d->res1 + a, src, (b - a) * 4, cs_) != cudaSuccess) {
+            mirror_unknown(d->shadow1);
             err = "verify: device-planned MoE peer residency upload";
             return false;
         }
@@ -112,25 +136,15 @@ bool Verifier::dm_sync(std::string& err) {
             if (!pin) { pv.resize(b - a); p = pv.data(); }
             for (size_t i = a; i < b; ++i) p[i - a] = addr(i);
             if (cudaMemcpyAsync(d->ptab + a, p, (b - a) * 8, cudaMemcpyHostToDevice, d->ps) != cudaSuccess) {
+                mirror_unknown(d->shadow1);
                 err = "verify: device-planned MoE peer table upload";
                 return false;
             }
-        } else {
-            // the changed entries ride in kernel arguments: the peer window behind them on the stream never waits
-            // for the refill copies queued ahead of it on the card's copy engine
-            basalt::kernels::DmTablePut tp;
-            tp.tab = d->ptab;
-            for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmTablePutMax) {
-                tp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmTablePutMax);
-                for (int j = 0; j < tp.n; ++j) {
-                    tp.idx[j] = ch[k + (size_t) j];
-                    tp.val[j] = addr(ch[k + (size_t) j]);
-                }
-                if (!basalt::kernels::dec_moe_table_put(tp, d->ps)) {
-                    err = "verify: device-planned MoE peer table update";
-                    return false;
-                }
-            }
+        } else if (!publish_peer_puts(d->shadow1, ch, d->ptab, addr, [&](const auto& p) {
+                       return basalt::kernels::dec_moe_table_put(p, d->ps);
+                   })) {
+            err = "verify: device-planned MoE peer table update";
+            return false;
         }
     }
     // further peers: pageable sources, so each copy has taken its bytes when the call returns
@@ -145,6 +159,7 @@ bool Verifier::dm_sync(std::string& err) {
         b = (size_t) ch.back() + 1;
         std::memcpy(x.shadow.data() + a, now + a, (b - a) * 4);
         if (copy_small(x.res + a, x.shadow.data() + a, (b - a) * 4, cs_) != cudaSuccess) {
+            mirror_unknown(x.shadow);
             err = "verify: device-planned MoE residency upload of a further peer";
             return false;
         }
@@ -156,23 +171,17 @@ bool Verifier::dm_sync(std::string& err) {
             std::vector<unsigned long long> pv(b - a);
             for (size_t i = a; i < b; ++i) pv[i - a] = addr(i);
             if (cudaMemcpyAsync(x.ptab + a, pv.data(), (b - a) * 8, cudaMemcpyHostToDevice, x.ps) != cudaSuccess) {
+                mirror_unknown(x.shadow);
                 err = "verify: device-planned MoE table upload of a further peer";
                 return false;
             }
             continue;
         }
-        basalt::kernels::DmTablePut tp;
-        tp.tab = x.ptab;
-        for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmTablePutMax) {
-            tp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmTablePutMax);
-            for (int j = 0; j < tp.n; ++j) {
-                tp.idx[j] = ch[k + (size_t) j];
-                tp.val[j] = addr(ch[k + (size_t) j]);
-            }
-            if (!basalt::kernels::dec_moe_table_put(tp, x.ps)) {
-                err = "verify: device-planned MoE table update of a further peer";
-                return false;
-            }
+        if (!publish_peer_puts(x.shadow, ch, x.ptab, addr, [&](const auto& p) {
+                return basalt::kernels::dec_moe_table_put(p, x.ps);
+            })) {
+            err = "verify: device-planned MoE table update of a further peer";
+            return false;
         }
     }
     return true;
@@ -181,7 +190,7 @@ bool Verifier::dm_sync(std::string& err) {
 unsigned int* Verifier::landed_words() const { return dm_ != nullptr && dm_->landed_pin != nullptr ? dm_->landed : nullptr; }
 
 bool Verifier::landed_ok() const {
-    if (landed_words() == nullptr || !landed_glue_) return false;
+    if (landed_words() == nullptr || !landed_glue_ || !tail_on()) return false;
     for (int t = 1; t <= solo_max_t(); ++t)
         if ((ar_off_ ? exec_nr_[t] : exec_[t]) == nullptr || (ar_off_ ? stale_nr_[t] : stale_[t])) return false;
     if (device_ < 0 || device_ >= 64) return false;
@@ -214,7 +223,7 @@ bool Verifier::landed_need(uint32_t round, std::string& err) {
 }
 
 bool Verifier::dm_fence(cudaStream_t s) {
-    if (dm_ == nullptr) return true;
+    if (!tail_on()) return true;
     const OnDevice on_device(device_);
     if (fence_ev_ == nullptr && cudaEventCreateWithFlags(&fence_ev_, cudaEventDisableTiming) != cudaSuccess) {
         cudaGetLastError();

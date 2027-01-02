@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <utility>
 
 namespace basalt::program {
 
@@ -153,30 +155,137 @@ bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err) {
     return false;
 }
 
+bool parse_plan_reclaim(const std::string& text, std::vector<GpuReclaim>& out, std::string& err) {
+    out.clear();
+    const std::string t = trim(text);
+    if (t.empty()) return true;
+    for (const std::string& w : split_commas(t)) {
+        const size_t colon = w.find(':');
+        const std::string card = colon == std::string::npos ? std::string() : trim(w.substr(0, colon));
+        const std::string mib = colon == std::string::npos ? std::string() : trim(w.substr(colon + 1));
+        const bool mib_digits = !mib.empty() && mib.size() <= 9 && mib.find_first_not_of("0123456789") == std::string::npos;
+        if (!all_digits(card) || !mib_digits) {
+            err = "plan-reclaim-mib \"" + t + "\": expected CARD:MIB pairs like 0:21504,1:3100, the cards as --gpu numbers them";
+            return false;
+        }
+        const int c = std::atoi(card.c_str());
+        for (const GpuReclaim& r : out)
+            if (r.card == c) {
+                err = "plan-reclaim-mib " + t + ": GPU " + card + " is listed twice";
+                return false;
+            }
+        out.push_back({c, (uint64_t) std::strtoull(mib.c_str(), nullptr, 10) << 20});
+    }
+    return true;
+}
+
+uint64_t reclaim_of(const std::vector<GpuReclaim>& reclaim, int card) {
+    for (const GpuReclaim& r : reclaim)
+        if (r.card == card) return r.bytes;
+    return 0;
+}
+
 namespace {
 
-// "3,1" as numbers, one per card; false when any is not a positive finite number or the count is not `n`.
-bool parse_shares(const std::string& text, size_t n, std::vector<double>& out) {
-    out.clear();
-    for (const std::string& w : split_commas(trim(text))) {
-        char* end = nullptr;
-        const double v = w.empty() ? 0.0 : std::strtod(w.c_str(), &end);
-        if (w.empty() || end != w.c_str() + w.size() || !(v > 0.0) || !std::isfinite(v)) return false;
-        out.push_back(v);
+// Scaling decimal weights to a common unit can exceed 64 bits. Long division keeps every digit, including
+// when two different splits would round to the same float. The empty string represents a zero remainder.
+std::pair<std::string, std::string> divide_digits(const std::string& n, const std::string& divisor) {
+    std::string quotient, rem;
+    for (char digit : n) {
+        if (!rem.empty() || digit != '0') rem += digit;
+        char q = '0';
+        while (rem.size() > divisor.size() || (rem.size() == divisor.size() && rem >= divisor)) {
+            int borrow = 0;
+            for (size_t i = 0; i < divisor.size() || borrow; ++i) {
+                char& d = rem[rem.size() - 1 - i];
+                const int sub = i < divisor.size() ? divisor[divisor.size() - 1 - i] - '0' : 0;
+                const int diff = d - '0' - sub - borrow;
+                borrow = diff < 0;
+                d = (char) ('0' + diff + 10 * borrow);
+            }
+            rem.erase(0, rem.find_first_not_of('0'));
+            ++q;
+        }
+        if (!quotient.empty() || q != '0') quotient += q;
     }
-    return out.size() == n;
+    return {quotient, rem};
 }
 
 std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_major) + std::to_string(c.cc_minor); }
 
 }  // namespace
 
-// An unknown NVML capability is checked through the runtime after narrowing the CUDA device list.
-bool gpu_main_supported(const GpuCard& c) {
-    return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor);
+GpuShares parse_gpu_shares(const std::string& text) {
+    auto weights = split_commas(text);
+    if (weights.size() < 2) return {};
+    // Represent each decimal as an integer times a power of ten. Check the range before expanding exponents.
+    std::vector<int> powers;
+    for (std::string& w : weights) {
+        char* end = nullptr;
+        const double v = std::strtod(w.c_str(), &end);
+        if (end != w.c_str() + w.size() || !(v > 0.0) || !std::isfinite(v)) return {};
+        if (w.front() == '+') w.erase(0, 1);
+        int power = 0;
+        const size_t e = w.find_first_of("eE");
+        if (e != std::string::npos) {
+            power = (int) std::strtol(w.c_str() + e + 1, nullptr, 10);
+            w.erase(e);
+        }
+        const size_t dot = w.find('.');
+        if (dot != std::string::npos) {
+            power -= (int) (w.size() - dot - 1);
+            w.erase(dot, 1);
+        }
+        w.erase(0, w.find_first_not_of('0'));
+        if (w.empty() || w.find_first_not_of("0123456789") != std::string::npos) return {};
+        powers.push_back(power);
+    }
+    const int unit = *std::min_element(powers.begin(), powers.end());
+    std::string gcd;
+    for (size_t i = 0; i < weights.size(); ++i) {
+        std::string& w = weights[i];
+        w.append((size_t) (powers[i] - unit), '0');
+        for (std::string r = w; !r.empty() && gcd != "1";) {
+            std::string next = divide_digits(gcd, r).second;
+            gcd = std::move(r);
+            r = std::move(next);
+        }
+    }
+    // Reduce before converting to double so equivalent spellings land on the same side of a layer cut.
+    GpuShares out;
+    size_t longest = 0;
+    for (std::string& w : weights) {
+        if (gcd != "1") w = divide_digits(w, gcd).first;
+        longest = std::max(longest, w.size());
+        if (!out.ratio.empty()) out.ratio += ',';
+        out.ratio += w;
+    }
+    // A reduced integer can exceed double's range. Scale all weights together to keep their sum finite.
+    constexpr size_t digits = std::numeric_limits<double>::digits10;
+    const std::string scale = longest > digits ? "e-" + std::to_string(longest - digits) : "";
+    double sum = 0;
+    for (const auto& w : weights) {
+        out.fractions.push_back(std::strtod((w + scale).c_str(), nullptr));
+        sum += out.fractions.back();
+    }
+    for (double& v : out.fractions) {
+        v /= sum;
+        if (v == 0) return {};
+    }
+    return out;
 }
-// Every architecture a main card takes is also a second card here: this build's kernels all have sm_86/sm_89 forms.
-bool gpu_peer_supported(const GpuCard& c) { return gpu_main_supported(c); }
+
+// The main GPU runs the model's decode kernels (NVFP4 tensor cores, Blackwell instructions) — this build's compute capability only.
+// A peer GPU runs only the expert tier's standard CUDA kernels (Q8_1/Q2_0 rows, shared-memory rings,
+// doorbells), which a build with -DPEER_ADA=ON also compiles for sm_89 (Ada).
+bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor); }
+// sm_89 (Ada, -DPEER_ADA=ON) and sm_86 / sm_80 (Ampere, -DPEER_AMPERE=ON) are the older architectures the peer
+// kernels can be compiled for; a peer card of any other pre-Blackwell arch, or one whose option is off,
+// is rejected here
+// rather than failing later with 'no kernel image' at the first peer launch.
+bool gpu_peer_supported(const GpuCard& c) {
+    return c.cc_major == 0 || core::cuda_cc_peer_compiled(c.cc_major, c.cc_minor);
+}
 
 std::string gpu_label(const std::vector<GpuCard>& visible, int index) {
     std::string s = "GPU " + std::to_string(index);
@@ -215,10 +324,13 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         c.cards.clear();
         return c;
     };
-    // the main card runs the model's own kernels: sm_86 (Ampere) or sm_89 (Ada)
-    if (known && !gpu_main_supported(visible[(size_t) c.cards[0]]))
-        return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " + arch_name(visible[(size_t) c.cards[0]]) +
-                      "; this build supports " + core::cuda_cc_name());
+    // the main card runs the model's own kernels: this build's compute capability only
+    if (known && !gpu_main_supported(visible[(size_t) c.cards[0]])) {
+        const GpuCard& g = visible[(size_t) c.cards[0]];
+        const std::string hint = core::cuda_cc_package_hint(g.cc_major, g.cc_minor, core::kCudaCC);
+        return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " +
+                      (hint.empty() ? arch_name(g) + "; the main card must be " + core::cuda_cc_name() : hint));
+    }
     // what the settings say about the number of cards
     const size_t count = c.cards.size();
     const std::string mode_text = gpu_mode_name(mode);
@@ -244,25 +356,29 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         return refuse("gpu " + shown + " names " + std::to_string(count) + " cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
     c.mode = mode;
     if (!trim(share_text).empty()) {
-        std::vector<double> shares;
-        if (!parse_shares(share_text, count, shares))
+        auto shares = parse_gpu_shares(share_text);
+        if (shares.fractions.size() != count)
             return refuse("gpu-share \"" + trim(share_text) + "\": expected one positive number per card of gpu (" +
                           std::to_string(count) + " cards), like 3,1");
-        double sum = 0;
-        for (double v : shares) sum += v;
-        if (!std::isfinite(sum) || *std::min_element(shares.begin(), shares.end()) / sum == 0)
-            return refuse("gpu-share: the shares cannot be normalized to positive finite values");
-        for (double v : shares) c.shares.push_back(v / sum);
+        c.shares = std::move(shares.fractions);
     }
-    // the cards after the main one: sm_86 (Ampere) and sm_89 (Ada) cards all run peer, split and tensor
+    // the cards after the main one: a peer takes this build's capability, or an older architecture the build was
+    // told to cover (sm_89 with -DPEER_ADA=ON, sm_86 and sm_80 with -DPEER_AMPERE=ON); split and tensor this capability only
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
+        // the build flag that would cover this card as a peer, if one would
+        const std::string flag = (g.cc_major == 8 && g.cc_minor == 9) ? "-DPEER_ADA=ON"
+                               : (g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0)) ? "-DPEER_AMPERE=ON"
+                                                                                           : std::string();
         if (mode == GpuMode::Peer) {
             if (!gpu_peer_supported(g))
-                return refuse("gpu-mode peer: " + who + " is " + arch_name(g) + "; peer runs on " + core::cuda_cc_name() + " cards");
+                return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
+                              (!flag.empty() ? "; peer takes " + arch_name(g) + " in a " + flag + " build"
+                                             : "; peer runs on " + core::cuda_cc_name() + " cards"));
         } else if (!gpu_main_supported(g)) {
-            return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards");
+            return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
+                          (!flag.empty() ? " (peer takes " + arch_name(g) + " in a " + flag + " build)" : std::string()));
         }
     }
     return c;
@@ -279,16 +395,22 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
         const int takes[3] = {m.peer, m.split, m.tensor};
         for (int i = 0; i < 3; ++i)
             if (takes[i] > 0) runs += (runs.empty() ? "" : " or ") + std::string(names[i]);
-        return head + " does not run it" + (c.mode == GpuMode::Tensor ? " (not built)" : "") +
-               (runs.empty() ? std::string() : "; it runs " + runs);
+        // a model that takes no second card runs on one card only
+        if (runs.empty()) return head + " does not run it; it runs on one card";
+        return head + " does not run it" + (c.mode == GpuMode::Tensor ? " (not built)" : "") + "; it runs " + runs;
     }
     if ((int) c.cards.size() > most)
         return head + " takes at most " + std::to_string(most) + " cards" +
                (c.mode == GpuMode::Peer ? " (the main card and " + std::to_string(most - 1) + (most == 2 ? " peer)" : " peers)") : std::string()) +
                "; gpu names " + std::to_string(c.cards.size());
-    // In this Ampere/Ada build, every kernel has a full sm_86/sm_89 form, so any peer card matching our main
-    // capability runs peer mode without needing upstream's PEER_ADA guard.
-    (void) visible;
+    // an older peer (sm_89 in a -DPEER_ADA=ON build, sm_86 / sm_80 in a -DPEER_AMPERE=ON one) runs only the peer kernels
+    // those builds compile for it
+    for (size_t i = 1; c.mode == GpuMode::Peer && !m.peer_ada && i < c.cards.size(); ++i) {
+        const int k = c.cards[i];
+        if (k >= 0 && (size_t) k < visible.size() && visible[(size_t) k].cc_major != 0 &&
+            !core::cuda_cc_is_ours(visible[(size_t) k].cc_major, visible[(size_t) k].cc_minor))
+            return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(visible[(size_t) k]) + "; " + model + " runs peer on " + core::cuda_cc_name() + " cards";
+    }
     return {};
 }
 
@@ -307,10 +429,9 @@ std::vector<GpuCard> visible_gpus(bool& known) {
         GpuCard c;
         c.token = w;
         if (all_digits(w)) {
-            const int smi = std::atoi(w.c_str());
-            c.smi = smi;
-            for (const GpuCard& card : nv.cards)
-                if (card.smi == smi) { c = card; break; }
+            const size_t i = (size_t) std::atoi(w.c_str());
+            if (i < nv.cards.size()) c = nv.cards[i];
+            else c.smi = (int) i;
             c.token = w;
         } else {
             for (size_t i = 0; i < nv.uuids.size(); ++i)
@@ -351,7 +472,8 @@ std::string gpu_identity(size_t n) {
 
 std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& c, const std::string& arch,
                           const std::string& quality_flags, int quality_window, int spec, int64_t max_context,
-                          const std::string& model_name, const std::string& lossy, const std::string& community_kv) {
+                          const std::string& model_name, const std::string& lossy, const std::string& community_kv,
+                          const std::string& kv, const std::string& memory) {
     std::string devices, cards;
     for (int i : c.cards) {
         const GpuCard g = (size_t) i < visible.size() ? visible[(size_t) i] : unknown_card(i);
@@ -367,10 +489,10 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
         shares += (shares.empty() ? "" : ",") + std::string(b);
     }
     return "{" + (arch.empty() ? std::string() : "\"arch\":" + json_str(arch) + ",\"model\":" + json_str(model_name) + ",\"community_kv\":" + json_str(community_kv) + ",\"quality_flags\":" + json_str(quality_flags) +
-                                     ",\"quality_window\":\"" + std::to_string(quality_window) + "\",\"lossy\":" + json_str(lossy) + ",\"spec\":" +
+                                     ",\"quality_window\":\"" + std::to_string(quality_window) + "\",\"lossy\":" + json_str(lossy) + (kv.empty() ? std::string() : ",\"kv\":" + kv) + ",\"spec\":" +
                                      std::to_string(spec) + ",\"max_context\":" + std::to_string(max_context) + ",") + "\"devices\":" + json_str(devices) + ",\"cards\":[" + cards + "],\"mode\":" + json_str(gpu_mode_name(c.mode)) + ",\"shares\":[" + shares + "],\"notes\":[" + notes +
            "],\"warning\":" + json_str(c.warning) + ",\"error\":" + json_str(c.error) +
-           ",\"visible_count\":" + std::to_string(visible.size()) + "}";
+           ",\"visible_count\":" + std::to_string(visible.size()) + (memory.empty() ? std::string() : ",\"memory\":" + memory) + "}";
 }
 
 bool select_gpus(const std::string& text, const std::string& mode_text, const std::string& share_text, const char* label,

@@ -236,7 +236,7 @@ class Manager:
                 self.generated = False
                 self.error = None
                 self.state = 'registered'
-            if load or selection.backend == 'basalt' and (selection.args.inspect or not selection.facts.get('conversion')):
+            if load or selection.backend == 'basalt':
                 self._start(load)
 
     def unload(self, alias=None, *, if_idle_for=None):
@@ -293,25 +293,15 @@ class Manager:
                     raise Problem('load_failed', str(result.get('error', {}).get('message', 'Engine refused load')))
                 if not result.get('loaded') or result.get('context', {}).get('native') != self.selected.facts['context']:
                     raise Problem('load_failed', 'Native engine did not load the planned context')
-                actual = result.get('actual')
-                expected = self.selected.facts
-                for field in ('dense_prefill', 'attention'):
-                    if field in expected and (not isinstance(actual, dict) or actual.get(field) != expected[field]
-                                              or actual.get('kv') != expected['kv']):
-                        raise Problem('load_failed', f'Native engine did not preserve the planned {field} or KV setting')
-                if 'atx_activations' in expected:
-                    if not isinstance(actual, dict):
-                        raise Problem('load_failed', 'Native engine did not report the active ATX settings')
-                    for key in ('atx_activations', 'kv', 'spec'):
-                        if actual.get(key) != expected[key]:
-                            raise Problem('load_failed', f'Native engine did not preserve the planned {key} setting')
-                    if actual.get('drafter') != (expected['drafter'] or None):
-                        raise Problem('load_failed', 'Native engine did not preserve the planned drafter')
-                if isinstance(actual, dict):
-                    if actual.get('slots') != expected['slots']:
-                        raise Problem('load_failed', 'Native engine did not preserve the planned slot count')
-                    if actual.get('vision') != expected['vision']:
-                        raise Problem('load_failed', 'Native engine did not preserve the planned vision setting')
+                actual = dict(result.get('actual') or {})
+                actual['context'] = result['context']['native']
+                for field, group, key in (('slots', 'concurrency', 'serving'), ('vision', 'vision', 'enabled')):
+                    if key in result.get(group, {}):
+                        actual[field] = result[group][key]
+                for key in ('kv', 'spec', 'slots', 'vision'):
+                    if key in actual and actual[key] != self.selected.facts[key]:
+                        raise Problem('load_failed', f'Native worker changed the planned {key}: '
+                                      f'{self.selected.facts[key]} -> {actual[key]}')
                 worker.actual_at_load = actual
             with self.lock:
                 self.worker = worker

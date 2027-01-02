@@ -98,6 +98,13 @@ int main() {
         basalt::TensorInfo mx;
         mx.name = "blk.0.ffn_gate.weight";
         mx.shape = {64, 4};
+        mx.type = 218;
+        check(std::strcmp(basalt::ggml_type_name(218), "STQ_P1_W18_N46") == 0, "expert 218 retains the trellis name");
+        check(std::strcmp(mx.type_name(), "I8_F32") == 0 && basalt::tensor_payload_bytes(mx) == 8 * 36,
+              "I8_F32 retains a 32-bit multiplier per 32 codes (not Q8_0 or native row planes)");
+        mx.shape = {48, 2};
+        check(basalt::tensor_payload_bytes(mx) == 0, "a 218 block may not straddle two short rows");
+        mx.shape = {64, 4};
         mx.type = 39;
         mx.offset = 0;
         check(basalt::tensor_payload_bytes(mx) == 8 * 17, "tensor_payload_bytes computes MXFP4 byte size");

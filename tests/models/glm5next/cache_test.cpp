@@ -4,6 +4,7 @@
 // A second case built at the real model's sizes checks the byte total stays in 64 bits and grows with the context.
 #include "models/glm5next/cache.hpp"
 #include "models/glm5next/pack.hpp"
+#include "models/glm5next/prefill_plan.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -21,18 +22,67 @@ void check(bool ok, const char* what) {
     }
 }
 
+bool file_exists(const std::string& p) {
+    FILE* f = std::fopen(p.c_str(), "rb");
+    if (f) {
+        std::fclose(f);
+        return true;
+    }
+    return false;
+}
+
 std::string fixture() {
-    const char* path = std::getenv("GLM5NEXT_TINY_PACK");
-    return path ? path : "";
+    if (const char* e = std::getenv("GLM5NEXT_TINY_PACK"); e && *e && file_exists(e)) return e;
+#ifdef GLM_SRC_DIR
+    const std::string out = "/tmp/glm5next_tiny_test.basalt";
+    const std::string cmd = "python3 '" GLM_SRC_DIR "/tools/convert/glm5next_tiny_pack.py' '" + out + "' >/dev/null 2>&1";
+    if (std::system(cmd.c_str()) == 0 && file_exists(out)) return out;
+#endif
+    return "";
 }
 
 }  // namespace
 
 int main() {
+    // Prefill plan context term: indexer scores ([T][n_pool]) and pool table ([kpool][n_pool]) are each counted once.
+    {
+        Geometry g;
+        g.n_embd = 4096;
+        g.n_head = 32;
+        g.kda_head_dim = 128;
+        g.qk_dim = 192;
+        g.kv_lora = 512;
+        g.v_dim = 128;
+        g.q_lora = 1536;
+        g.idx_heads = 32;
+        g.idx_dim = 128;
+        g.idx_top_k = 2048;
+        g.kpool = 16;
+        g.n_ff = 12288;
+        g.n_ff_exp = 1536;
+        g.n_shared = 1;
+        g.n_expert = 256;
+        g.n_used = 8;
+        g.conv = 4;
+        g.nextn = 1;
+        const uint64_t c1 = 65536, c2 = 262144;
+        const int T = 8192;
+        const uint64_t dp = (c2 - c1) / (uint64_t) g.kpool;
+        const uint64_t expected_delta = dp * ((uint64_t) T + (uint64_t) g.kpool);
+        const uint64_t got_delta = prefillp::window_units(g, c2, T) - prefillp::window_units(g, c1, T);
+        check(got_delta == expected_delta, "window_units counts indexer scores (T * n_pool) once");
+        const uint64_t slope_delta = (prefillp::window_units(g, c2, 1) - prefillp::window_units(g, c2, 0)) -
+                                     (prefillp::window_units(g, c1, 1) - prefillp::window_units(g, c1, 0));
+        check(slope_delta == dp, "max_chunk per-token context slope is n_pool (not 2 * n_pool)");
+        const int chunk_256k = prefillp::max_chunk(g, c2, 2ull << 30);
+        check(chunk_256k > 0 && prefillp::window_bytes(g, c2, chunk_256k) + prefillp::kMargin <= (2ull << 30),
+              "max_chunk stays within the free-memory budget at 256K context");
+    }
+
     const std::string path = fixture();
     if (path.empty()) {
-        std::printf("SKIP: no tiny pack; configure a Python interpreter with NumPy or set GLM5NEXT_TINY_PACK\n");
-        return 77;
+        std::printf("SKIP: no tiny pack\n");
+        return g_failures != 0 ? 1 : 0;
     }
     Pack p;
     std::string err;

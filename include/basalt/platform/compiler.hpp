@@ -8,18 +8,21 @@
 
 #include <cstdint>
 
+// GCC and Clang spell every instruction below as a builtin, so no intrinsics header is included for them: this header
+// reaches most of the engine, and <immintrin.h> costs a file more than all of its own code. A file that uses the vector
+// intrinsics includes <immintrin.h> or <arm_neon.h> itself.
 #if defined(__x86_64__) || defined(_M_X64)
 #define BASALT_ARCH_X86 1
-#include <immintrin.h>
 #if defined(_MSC_VER)
+#include <immintrin.h>
 #include <intrin.h>
 #else
 #include <cpuid.h>
 #endif
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #define BASALT_ARCH_ARM64 1
-#include <arm_neon.h>
 #if defined(_MSC_VER)
+#include <arm_neon.h>
 #include <intrin.h>
 #endif
 #else
@@ -34,11 +37,18 @@
 #define BASALT_TARGET_AVX2_FMA_F16C __attribute__((target("avx2,fma,f16c")))
 #endif
 
+// Native MSVC stages arrays of decoded vector blocks on the stack. Keep clang-cl on the regular path.
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__INTEL_COMPILER)
+#define BASALT_AVOID_DECODED_ROW_ARRAY 1
+#endif
+
 // Keeps per-width kernel instantiations out of their dispatch switch so each width gets its own register frame.
 #if defined(_MSC_VER)
 #define BASALT_NOINLINE __declspec(noinline)
+#define BASALT_FORCEINLINE __forceinline
 #else
 #define BASALT_NOINLINE __attribute__((noinline))
+#define BASALT_FORCEINLINE __attribute__((always_inline)) inline
 #endif
 
 namespace basalt::platform {
@@ -94,8 +104,10 @@ inline int ctz32(unsigned m) {
 /// cycles. Arm64: `isb`, which drains the pipeline and costs about as much; `yield` is a no-op on the cores this runs
 /// on, and a wait that counts its pauses (64 between two driver queries) would spin several times faster with it.
 inline void cpu_relax() {
-#if defined(BASALT_ARCH_X86)
+#if defined(BASALT_ARCH_X86) && defined(_MSC_VER)
     _mm_pause();
+#elif defined(BASALT_ARCH_X86)
+    __builtin_ia32_pause();
 #elif defined(_MSC_VER)
     __isb(_ARM64_BARRIER_SY);
 #else
@@ -107,8 +119,10 @@ inline void cpu_relax() {
 /// the store that publishes them. x86: `sfence`, which also drains non-temporal stores. Arm64 orders no two stores by
 /// itself: `dmb ishst` puts every earlier store before every later one.
 inline void store_fence() {
-#if defined(BASALT_ARCH_X86)
+#if defined(BASALT_ARCH_X86) && defined(_MSC_VER)
     _mm_sfence();
+#elif defined(BASALT_ARCH_X86)
+    __builtin_ia32_sfence();
 #elif defined(_MSC_VER)
     __dmb(_ARM64_BARRIER_ISHST);
 #else
@@ -128,16 +142,17 @@ inline void load_fence() {
 #endif
 }
 
-/// A read prefetch of the line at `p` into every cache level (`near`) or into L2 and beyond.
-inline void prefetch(const void* p, bool near = true) {
-#if defined(BASALT_ARCH_X86)
-    if (near) _mm_prefetch((const char*) p, _MM_HINT_T0);   // the hint is a compile-time constant on MSVC
+/// A read prefetch of the line at `p` into every cache level (`to_l1`) or into L2 and beyond.  Not `near`: <windows.h>
+/// defines that as an empty macro, and `bool near` would then reach the compiler as `bool`.
+inline void prefetch(const void* p, bool to_l1 = true) {
+#if defined(BASALT_ARCH_X86) && defined(_MSC_VER)
+    if (to_l1) _mm_prefetch((const char*) p, _MM_HINT_T0);   // the hint is a compile-time constant on MSVC
     else _mm_prefetch((const char*) p, _MM_HINT_T1);
 #elif defined(_MSC_VER)
-    if (near) __prefetch2(p, 0);   // PLDL1KEEP; the operation is a compile-time constant on MSVC
-    else __prefetch2(p, 2);        // PLDL2KEEP
+    if (to_l1) __prefetch2(p, 0);   // PLDL1KEEP; the operation is a compile-time constant on MSVC
+    else __prefetch2(p, 2);         // PLDL2KEEP
 #else
-    if (near) __builtin_prefetch(p, 0, 3);
+    if (to_l1) __builtin_prefetch(p, 0, 3);
     else __builtin_prefetch(p, 0, 2);
 #endif
 }
@@ -149,9 +164,28 @@ inline float f16_round(float x) {
     // fcvt to half and back, in the FPCR's rounding mode (nearest even, which nothing in the engine changes)
     return vgetq_lane_f32(vcvt_f32_f16(vcvt_f16_f32(vdupq_n_f32(x))), 0);
 #elif defined(_MSC_VER)
-    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT)));
 #else
     return (float) (_Float16) x;
+#endif
+}
+
+/// Whether this CPU, and the OS saving its AVX state, can run AVX2 with FMA and F16C.
+inline bool cpu_has_avx2() {
+#if !defined(BASALT_ARCH_X86)
+    return false;
+#else
+    // Leaf 1: FMA (ECX bit 12), OSXSAVE (27), AVX (28), F16C (29); XCR0 saves XMM and YMM (0x6).
+    // Leaf 7 subleaf 0: AVX2 (EBX bit 5) — everything MSVC /arch:AVX2 and GNU -mavx2 -mfma -mf16c may emit.
+    unsigned r[4];
+    cpuid(0, 0, r);
+    if (r[0] < 7u) return false;
+    cpuid(1, 0, r);
+    const unsigned ecx1 = r[2];
+    if (!((ecx1 >> 12) & 1u) || !((ecx1 >> 27) & 1u) || !((ecx1 >> 28) & 1u) || !((ecx1 >> 29) & 1u)) return false;
+    if ((xgetbv0() & 0x6) != 0x6) return false;
+    cpuid(7, 0, r);
+    return ((r[1] >> 5) & 1u) != 0;
 #endif
 }
 

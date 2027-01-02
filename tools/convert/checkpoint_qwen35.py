@@ -38,7 +38,9 @@ import time
 import numpy as np
 
 import checkpoint as C
+import fp4q_cuda
 import model_sections as S
+from fp8_fp4_codecs import FP4Q_STEPS, e2m1_round, e4m3_round, fp4q_rows, ue4m3_round  # noqa: F401
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -114,8 +116,9 @@ class Plan:
     DENSE = True                        # a dense FFN: the checkpoint has no experts
 
     def keys(self, ck: C.Checkpoint):
-        """The checkpoint tensors this plan maps, in order."""
-        return ck.order
+        """The checkpoint tensors this plan maps, in order: the shards', then the drafter's in a file beside them."""
+        order = set(ck.order)
+        return ck.order + [k for k in ck.t if k.startswith("mtp.") and k not in order]
 
     def make_kv(self, name: str | None) -> dict:
         return model_kv(self.ck, name)
@@ -369,12 +372,6 @@ def f8q_row_scales(amax: np.ndarray) -> np.ndarray:
     return np.where(s > 0, s, np.float32(1)).astype(np.float32)
 
 
-def e4m3_round(x: np.ndarray) -> np.ndarray:
-    """float64 values -> E4M3 codes, to nearest with ties to the even code, saturating at 448 (no -0)."""
-    c = ue4m3_round(np.abs(x))
-    return c | np.where((x < 0) & (c > 0), 0x80, 0).astype(np.uint8)
-
-
 def fp4q_global(amax: float) -> np.float32:
     """The tensor scale of a matrix rounded to NVFP4: its largest |value| maps to E2M1 6 at the largest UE4M3 scale."""
     return np.float32(amax) / np.float32(6.0 * 448.0) if amax > 0 else np.float32(1)
@@ -387,47 +384,44 @@ def bf16_round(x: np.ndarray) -> np.ndarray:
     return (y.view(np.uint32) >> 16).astype("<u2")
 
 
-def ue4m3_round(x: np.ndarray) -> np.ndarray:
-    """Non-negative float32 values -> UE4M3 codes, to nearest with ties to the even code, saturating at 448."""
-    x = np.minimum(x, np.float32(448))
-    i = np.clip(np.searchsorted(UE4M3, x), 1, 126)
-    lo, hi = UE4M3[i - 1], UE4M3[i]
-    up = (x - lo > hi - x) | ((x - lo == hi - x) & (i % 2 == 0))
-    return np.where(up, i, i - 1).astype(np.uint8)
-
-
-def e2m1_round(x: np.ndarray) -> np.ndarray:
-    """float32 values -> E2M1 codes, to nearest with ties to the even code, saturating (as nvfp4_planes.cu rounds)."""
-    a = np.abs(x)
-    c = ((a > 0.25).astype(np.uint8) + (a >= 0.75) + (a > 1.25) + (a >= 1.75) + (a > 2.5) + (a >= 3.5) + (a > 5.0)).astype(np.uint8)
-    return c | np.where((x < 0) & (c > 0), 8, 0).astype(np.uint8)
-
-
-FP4Q_STEPS = range(-8, 17)    # UE4M3 codes tried around amax / 6 per group: half to four times that scale
-
-
-def fp4q_rows(x: np.ndarray, gs: np.float32):
-    """Rows [rows, K] (float32) -> (E2M1 codes [rows, K / 2], UE4M3 scales [rows, K / 16]): each 16-value group takes the
-    scale of least squared error among the UE4M3 codes near amax / (6 gs) (the first such when tied, amax / 6 first)."""
+def fp4q_bf16(u: np.ndarray, x: np.ndarray, gs: np.float32):
+    """`fp4q_rows` on BF16 bits `u` and their float32 values `x` [rows, K]: on the GPU when built, else on the CPU."""
     rows, K = x.shape
-    g = x.reshape(rows, K // 16, 16)
-    c0 = ue4m3_round(np.abs(g).max(-1) / (np.float32(6) * gs)).astype(np.int32)
-    best_err = best_code = None
-    for d in sorted(FP4Q_STEPS, key=abs):
-        c = np.clip(c0 + d, 0, 126)
-        sd = UE4M3[c] * gs
-        inv = np.where(sd > 0, np.float32(1) / np.where(sd > 0, sd, 1), 0).astype(np.float32)
-        q = e2m1_round(g * inv[..., None])
-        err = ((E2M1[q].astype(np.float32) * sd[..., None] - g) ** 2).sum(-1)
-        if best_err is None:
-            best_err, best_code = err, c
-        else:
-            better = err < best_err
-            best_err, best_code = np.where(better, err, best_err), np.where(better, c, best_code)
-    sd = UE4M3[best_code] * gs
-    inv = np.where(sd > 0, np.float32(1) / np.where(sd > 0, sd, 1), 0).astype(np.float32)
-    q = e2m1_round(g * inv[..., None]).reshape(rows, K)
-    return (q[:, 0::2] | (q[:, 1::2] << 4)).astype(np.uint8), best_code.astype(np.uint8)
+    done = fp4q_cuda.rows_bf16(u, rows, K, gs)
+    return done if done is not None else fp4q_rows(x, np.float32(gs))
+
+
+def fp4q_gptq(x: np.ndarray, gs: np.float32, hessian: np.ndarray, damp: float = 0.01, block: int = 128):
+    """fp4q_rows with error feedback (GPTQ): columns are rounded in order and each one's error, through the inverse
+    Cholesky factor of `hessian` [K, K] (the second moment of the inputs, damped by `damp` x its mean diagonal), moves
+    the columns not yet rounded. A 16-value group's scale is fp4q_rows' (its error weighed by the diagonal) on the
+    group's values as they stand when the group is reached."""
+    rows, K = x.shape
+    w = np.array(x, np.float32)
+    h = np.array(hessian, np.float64)
+    dead = np.diag(h) <= 0
+    h[dead, dead] = 1
+    h += damp * np.mean(np.diag(h)) * np.eye(K)
+    hinv = np.linalg.cholesky(np.linalg.inv(h)).T.astype(np.float32)        # upper triangular
+    dg = np.diag(h).astype(np.float32)
+    codes, scales = np.empty((rows, K), np.uint8), np.empty((rows, K // 16), np.uint8)
+    for i1 in range(0, K, block):
+        i2 = min(i1 + block, K)
+        w1, e1, hi = w[:, i1:i2].copy(), np.zeros((rows, i2 - i1), np.float32), hinv[i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            c = i1 + i
+            if c % 16 == 0:
+                sc = fp4q_rows(w1[:, i:i + 16], gs, dg[c:c + 16])[1][:, 0]
+                scales[:, c // 16] = sc
+                sd = UE4M3[sc] * gs
+                inv = np.where(sd > 0, np.float32(1) / np.where(sd > 0, sd, 1), 0).astype(np.float32)
+            q = e2m1_round(w1[:, i] * inv)
+            codes[:, c] = q
+            err = (w1[:, i] - E2M1[q].astype(np.float32) * sd) / hi[i, i]
+            w1[:, i:] -= np.outer(err, hi[i, i:])
+            e1[:, i] = err
+        w[:, i2:] -= e1 @ hinv[i1:i2, i2:]
+    return (codes[:, 0::2] | (codes[:, 1::2] << 4)).astype(np.uint8), scales
 
 
 def _job(args):
@@ -463,11 +457,11 @@ def _job(args):
         return e4m3_round(x.astype(np.float64) / sc.astype(np.float64)[:, None]).tobytes()
     if args[0] == "fp4q":   # BF16 rows rounded to NVFP4: (codes, scales)
         _, path, off, ne0, row0, rows, gs = args
-        mm = np.memmap(path, dtype="<u2", mode="r", offset=off + row0 * ne0 * 2, shape=(rows, ne0))
-        x = S._bf16_to_f32(np.ascontiguousarray(mm)).reshape(rows, ne0)
+        u = np.fromfile(path, dtype="<u2", count=rows * ne0, offset=off + row0 * ne0 * 2).reshape(rows, ne0)
+        x = S._bf16_to_f32(u).reshape(rows, ne0)
         if not np.isfinite(x).all():
             return "a non-finite value"
-        codes, sc = fp4q_rows(x, np.float32(gs))
+        codes, sc = fp4q_bf16(u, x, np.float32(gs))
         return codes.tobytes(), sc
     op, path, off, dt, scale, ne0, ne1, row0, rows, kind, first, vh = args
     if dt == "F8_E4M3":
@@ -586,12 +580,25 @@ VISION_TYPES = ("qwen3_5_vision", "qwen3_5_moe_vision", "qwen3_5_moe", "qwen3_5"
                 "qwen4_exp_vision")
 
 
+def image_processor(ck: C.Checkpoint) -> dict:
+    """The image processor's settings: preprocessor_config.json, or processor_config.json's image_processor (transformers 5
+    writes that file alone)."""
+    for file in ("preprocessor_config.json", "processor_config.json"):
+        if (ck.dir / file).is_file():
+            pp = json.loads((ck.dir / file).read_text(encoding="utf-8"))
+            pp = pp.get("image_processor", pp)
+            if "image_mean" in pp and "image_std" in pp:
+                return pp
+    raise S.ConvertError(f"{ck.dir}: the vision tower needs image_mean and image_std in preprocessor_config.json or "
+                         "processor_config.json")
+
+
 def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's qwen3vl_merger layout)."""
     vc = ck.config["vision_config"]
     if vc.get("model_type") not in VISION_TYPES or vc.get("deepstack_visual_indexes"):
         raise S.ConvertError("config.json: the vision tower is not the Qwen3-VL one without deepstack layers")
-    pp = json.loads((ck.dir / "preprocessor_config.json").read_text(encoding="utf-8"))
+    pp = image_processor(ck)
     w = GGUFWriter()
     for k, v, t in (("general.architecture", "clip", "string"), ("general.type", "mmproj", "string"),
                     ("general.name", name + " (mmproj)", "string"), ("clip.has_vision_encoder", True, "bool"),
@@ -836,6 +843,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
         drafter = Drafter(a.drafter, ck) if getattr(a, "drafter", None) else None
         if drafter:
             kv.update(drafter.kv())
+        image_processor(ck)      # mmproj() reads it after the weights: refuse before anything is written
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -886,8 +894,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
             meta = {
                 "format": "basalt", "version": 2, "name": name, "arch": plan.ARCH,
                 "converter": {"tool": "tools/convert/convert.py"},
-                "sources": [{"path": p.name, "size": p.stat().st_size,
-                             "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck.shards],
+                "sources": [source_entry(p) for p in ck.files],
                 "gguf_kv": kv,
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},

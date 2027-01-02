@@ -4,6 +4,7 @@
 // holds the later layers' weights, experts and caches instead (cards(), card_of()).
 #pragma once
 
+#include "basalt/kernels/zha.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/device.hpp"
@@ -59,7 +60,7 @@ struct LayerWeights {
     int n_spill = 0;                         ///< experts in RAM (spill.hpp): the layer's last slots
     const int32_t* slot_map = nullptr;       ///< device [n_expert]: each expert's slot in `experts`; null: the expert's own
     const int32_t* slot_full = nullptr;      ///< gpu-mode peer: slot_map with the second card's experts in their slots too (slot_map has -1 for them)
-    const uint8_t* spill_host = nullptr;     ///< the RAM experts' blobs in slot order (pinned), null without a spill
+    const uint8_t* spill_host = nullptr;     ///< the RAM experts' blobs in slot order (page-locked or pageable fallback), null without a spill
     const float* msg_query = nullptr;        ///< core layers: [kStreams][n_embd]
     const uint16_t* ctrl_down[kStreams] = {};   ///< BF16 [gate_rank][2 n_embd]
     const uint16_t* ctrl_gf[kStreams] = {};     ///< BF16 [2 n_embd][gate_rank]: the gain rows, then the forget rows
@@ -81,7 +82,7 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const uint8_t* head() const { return head_; }              ///< Q8_0 [n_vocab][n_embd]
-    const uint16_t* embedding() const { return embd_dev_; }    ///< BF16 [n_vocab][n_embd], mapped host memory
+    const uint16_t* embedding() const { return embd_dev_; }    ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
     const float* embed_norm() const { return embed_norm_; }
     const float* output_norm() const { return output_norm_; }
     const float* output_query() const { return output_query_; }
@@ -107,10 +108,12 @@ public:
     const core::SharedKvPool& kv_pool(int card) const { return kv_pool_[card]; }
     bool cache_int8() const { return int8_; }
     bool cache_nvfp4() const { return nvfp4_; }
+    /// The drafter's full layers keep int8 K/V beside every quantized target cache (fp16 only with --kv fp16).
+    bool drafter_int8() const { return fp8_ || int8_ || nvfp4_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
     /// and windows, so nothing reads the experts while it holds their memory (lend_room).
     ImageEncoder& encoder() const { return vis_; }
-    /// What the sessions share (session.cpp's Shared): made by the first, gone with the last.
+    /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     const DsparkWeights* dspark() const { return dspark_.get(); }   // DSPARK HOOK: null without a drafter or with --spec 1
     /// Whether expert e of layer l is on the card (every one, unless the context asked for made some spill to RAM), a
@@ -124,8 +127,8 @@ public:
     const std::vector<size_t>& loaned_pairs() const { return loan_list_; }
     bool has_spill() const { return has_spill_; }
     /// The elastic spill: the experts the asked context sent to RAM come back to the card as copies while it has room beyond
-    /// its spare and the caches back only the positions in use. A fixed tier also excludes temporary prompt loans.
-    bool copies() const { return has_spill_ && flags_.expert_cache <= 0 && !flags_.diag_tier_frozen; }
+    /// its spare and the caches back only the positions in use. On with any spill the context made (not --expert-cache).
+    bool copies() const { return has_spill_ && flags_.expert_cache <= 0; }
     /// Copies RAM experts to the card, the highest ranked first (copy_heat.hpp), while `keep_free` bytes stay free; their
     /// blob table entries point at the copies. A map the card refuses reads the card again, and copies go back, the lowest
     /// ranked first, until `keep_free` is free. Bytes copied.
@@ -228,6 +231,7 @@ public:
     /// A prompt chunk sends layer l's rows to the second card: it holds experts of the layer that the main card has no copy of.
     bool peer_runs(int l) const { return peer_n(l) > 0 && !all_copied(l); }
     const SpillPlan& spill() const { return spill_; }
+    zha::Cache& hierarchy() const { return hierarchy_; }
     /// gpu-mode peer (docs/architecture/multi-gpu.md): the experts that spilled from the main card and the second card holds in
     /// its VRAM, the hottest first as far as its room goes. The main card runs every layer; a decode window's pairs on
     /// these experts go to the card from the CPU experts' doorbell thread (cpu_experts.hpp), a prompt chunk's rows go to
@@ -274,15 +278,18 @@ public:
     bool give_room(uint64_t bytes) noexcept;
 
 private:
-    /// true when the pack carries the fused projections in BF16 (converter --trunk bf16)
-    bool pack_trunk_bf16() const;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
                  float* dst = nullptr);
     uint16_t* small_bf16(const std::string& name, uint64_t values, core::LoadPlan& reads, int file, std::string& err,
                          uint16_t* dst = nullptr);
     /// Every layer's experts, the ones `spill_` sends to RAM there; their bytes on the card into `experts`.
     model::Result load_experts(core::LoadPlan& reads, int file, uint64_t& experts);
-    void release_expert_pages();
+    /// Unmaps and releases every expert range, last first; false on a CUDA failure, the steps already done recorded so a
+    /// later call resumes there.
+    bool release_expert_ranges();
+    /// Frees one expert placement (the buffers from `first_buffer` on, the ranges, the staging and the RAM copies) so
+    /// a start can place the experts again; dense weights and the drafter stay.
+    model::Result discard_start_experts(size_t first_buffer);
     /// Two cards (gpu-mode split): the layer split's cut by the shares (SplitHooks: split_spec and split_place below).
     model::Result plan_cards(const model::LoadRequest& req);
     // gpu-mode peer (PeerHooks): one second card holding spilled experts
@@ -298,7 +305,7 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     std::vector<LayerWeights> layers_;
-    std::vector<std::pair<int, void*>> dev_;   ///< every (device, allocation), freed with the model
+    std::vector<void*> dev_;                 ///< every device allocation, freed with the model
     uint8_t* head_ = nullptr;
     uint16_t* embd_host_ = nullptr;          ///< pinned, mapped
     uint16_t* embd_dev_ = nullptr;           ///< its device address
@@ -326,15 +333,17 @@ private:
         uint8_t* va = nullptr;
         uint64_t bytes = 0, own = 0;
         unsigned long long handle = 0;   ///< the own backing; 0 while lent (lend_room)
+        bool own_unmapped = false, tail_unmapped = false;   ///< cleanup steps done (release_expert_ranges)
     };
     SpillPlan spill_;
     std::vector<Range> ranges_;
     std::vector<unsigned long long> staging_;   ///< granule-sized pieces (the driver maps whole allocations only)
     uint8_t* spill_host_ = nullptr;
-    uint64_t spill_mapping_ = 0;   ///< Nonzero only for a host NUMA VMM allocation.
-    std::vector<uint8_t*> spill_arena_;   ///< [layer] the layer's pinned arena (spill_host_ + its offset, null without a spill)
+    bool spill_host_pinned_ = false;
+    std::vector<uint8_t*> spill_arena_;   ///< [layer] the layer's host arena (spill_host_ + its offset, null without a spill)
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)
     bool has_spill_ = false;
+    mutable zha::Cache hierarchy_;
     uint64_t reserve_ = 0;
     uint64_t spare_ = 0;   ///< --vram-reserve-mib: the free VRAM the copies leave (0: each step's own default)
     uint64_t elastic_keep_ = 0;   ///< elastic_keep(), set by plan
@@ -433,12 +442,40 @@ std::unique_ptr<model::ModelSession> make_session(InklingModel& model, std::stri
 /// The device bytes a session holds of its own for `context` positions in the selected KV cache format, its drafter aside,
 /// on card `card` of a split at `cut` (0: one card, every visit): the sliding-window visits' rings and its fixed buffers.
 uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4 = false, int cut = 0, int card = 0);
+/// What of session_bytes is a fixed region of the KV pool on card `card`: the window caches and the convolution rings.
+uint64_t session_ring_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4, int cut, int card);
 /// The KV pool bytes of card `card` the full visits' caches of one session take at `positions` positions, the drafter aside,
 /// each cache's allocation granules of `gran` bytes counted whole.
 uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut = 0, int card = 0);
+/// The KV floor (--kv-pool full|N) on card `card` of a run cut at `cut` (core::KvFloorShape) from the pack and the flags
+/// alone, the one the start holds and --gpu-plan lays out: a conversation maps its full visits' cells (pool_bytes) and its
+/// rings (the drafter's stay elastic: not pages of the floor). The floor is held last on its card.
+core::KvFloorShape kv_floor_shape(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut, int card,
+                                  int slots, const std::string& label);
+/// One card's room for a floor is what spilling its experts frees beside the slots, not a fixed figure: `fits(count)` says
+/// whether a floor of that many tokens starts. The largest count (at most every slot at the whole context) that does, -1
+/// when not even no floor does; and the start's refusal of `floor` naming it (core::kv_floor_refusal, its room the bytes of
+/// that count).
+template <class Fits>
+int64_t floor_fit(const core::KvFloorShape& shape, Fits&& fits) {
+    int64_t lo = -1, hi = (int64_t) shape.plan.slots * shape.plan.context;
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo + 1) / 2;
+        if (fits(std::max<int64_t>(mid, 0))) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+std::string floor_fit_refusal(int64_t floor, const core::KvFloorShape& shape, int64_t fit);
 /// The device bytes every session shares once on a card: the forward's scratch, the prompt path, the drafter's tap (the
 /// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit. The
 /// batch-width part of the scratch follows `sessions`, the rows one window of the run can hold (plan_charge.hpp).
 uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, int sessions);
+
+/// Allocates host memory for Inkling 2's spilled experts: tries portable page-locked RAM first and falls back to
+/// 4 KiB aligned pageable RAM only on known pin refusals (e.g. WDDM/WSL2 pin ceiling); other CUDA errors are
+/// propagated via `err` without clearing the runtime error state. Paired with `free_spill_host`.
+bool alloc_spill_host(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, int simulated_pin_error = 0);
+int free_spill_host(uint8_t*& ptr, bool& pinned);
 
 }  // namespace basalt::models::inkling2

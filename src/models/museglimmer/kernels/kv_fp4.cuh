@@ -4,6 +4,9 @@
 // exact in fp16, so decoding to fp16 rounds nothing. The format's layout is kernels.hpp's kv_cell_bytes. Device inlines.
 #pragma once
 
+#include "basalt/kernels/e2m1.cuh"
+#include "basalt/kernels/e4m3.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
@@ -39,39 +42,7 @@ __device__ __forceinline__ uint32_t kv4_code(float v) {
 
 /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
-    const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
-    uint4 out;
-    asm("{\n"
-        ".reg .b8 b0, b1, b2, b3;\n"
-        ".reg .b32 t0, t1, t2, t3;\n"
-        "mov.b32 {b0, b1, b2, b3}, %4;\n"
-        "cvt.rn.f16x2.e2m1x2 t0, b0;\n"
-        "cvt.rn.f16x2.e2m1x2 t1, b1;\n"
-        "cvt.rn.f16x2.e2m1x2 t2, b2;\n"
-        "cvt.rn.f16x2.e2m1x2 t3, b3;\n"
-        "mul.rn.f16x2 %0, t0, %5;\n"
-        "mul.rn.f16x2 %1, t1, %5;\n"
-        "mul.rn.f16x2 %2, t2, %5;\n"
-        "mul.rn.f16x2 %3, t3, %5;\n"
-        "}\n"
-        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
-        : "r"(codes), "r"(sc2));
-    return out;
-#else
-    const float s = __half2float(__ushort_as_half(sh));
-    auto val = [](uint32_t code) {
-        return __half2float(__ushort_as_half((unsigned short) (((code & 8u) << 12) | ((code & 7u) << 9)))) * 16384.0f;
-    };
-    __half2 h[4];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        const uint32_t b = (codes >> (8 * e)) & 0xffu;
-        h[e] = __floats2half2_rn(val(b & 15u) * s, val(b >> 4) * s);
-    }
-    return *reinterpret_cast<uint4*>(h);
-#endif
+    return kernels::e2m1x8_scaled(codes, __low2half(kernels::e4m3x2_f16x2(scale_code)));
 }
 
 }  // namespace basalt::models::museglimmer

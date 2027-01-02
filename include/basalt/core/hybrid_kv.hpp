@@ -67,6 +67,16 @@ struct HybridKvConfig {
         return int64_t(dim) * heads * layers * (refined() ? 34 : 64) / 16;
     }
     constexpr uint64_t warm_bytes() const { return fp16_bytes() + int8_bytes(); }
+    uint64_t pool_bytes(int64_t positions, uint64_t granule) const {
+        if (positions <= 0) return 0;
+        auto pages = [&](uint64_t row, int64_t length) {
+            const uint64_t n = row * (positions < length ? positions : length);
+            return granule ? (n + granule - 1) / granule * granule : n;
+        };
+        return pages(warm_row(), fp16_cells()) + pages(recent_row(), int8_cells()) +
+               pages(body_row(), int64_t(tier().resident) * group) + pages(projection_bytes(), 1) +
+               pages(tier().workspace(), 1) + pages(tier().cache_bytes(), 1);
+    }
     constexpr uint64_t live_bytes(int64_t pos) const {
         const auto prefix = pos < sink ? pos : sink;
         return warm_row() * prefix + recent_row() * (live(pos) - prefix);
@@ -77,6 +87,12 @@ struct HybridKvConfig {
     }
     constexpr uint64_t body_bytes() const { return body_row() * tier().resident * group; }
     constexpr int64_t live(int64_t pos) const { return pos - int64_t(groups(pos - 1)) * group; }
+    // At a tile boundary the oldest live journal still spans tail + tile.
+    // The tiered heavy-hitter counters have no historical copy.
+    constexpr int checkpoint_lag() const { return tier().far() ? 0 : tile; }
+    constexpr bool retains(int64_t pos, int64_t written) const {
+        return pos <= sink || written <= pos - (live(pos) - sink) + ring();
+    }
     constexpr uint64_t checkpoint(int64_t pos) const {
         return live_bytes(pos) + (pos && tier().far() ? uint64_t(tier().pages) * layers * sizeof(int) : 0);
     }
@@ -110,6 +126,8 @@ class HybridKvPolicy {
 public:
     bool open(HybridKvConfig cfg, PooledKv* pool, void* arena, std::string& error);
     bool active() const { return warm_ != nullptr; }
+    bool retains(int64_t pos) const { return cfg_.retains(pos, written_); }
+    void restored(int64_t pos) { truncate(pos); written_ = pos; }
     const HybridKvConfig& config() const { return cfg_; }
     uint8_t* keys(int layer) const { return warm_ + size_t(layer) * cfg_.heads * cfg_.dim * 4; }
     uint8_t* values(int layer) const { return keys(layer) + size_t(cfg_.heads) * cfg_.dim * 2; }
@@ -133,6 +151,7 @@ public:
     bool reclaim_if_needed(PooledKv& pool, SharedKvPool& budget, void* stream, uint64_t& released);
     void parked() { tiers_.set_archived(false); }
     void truncate(int64_t pos) {
+        if (!pos) written_ = 0;
         if (sealed_ > cfg_.groups(pos - 1)) sealed_ = cfg_.groups(pos - 1);
         if (!pos || tiers_.host()) reset_ = true;
     }
@@ -145,6 +164,7 @@ private:
     uint8_t *warm_ = nullptr, *recent_ = nullptr, *body_ = nullptr;
     float* projection_ = nullptr;
     int sealed_ = 0;
+    int64_t written_ = 0;   // includes rejected speculative writes, unlike the accepted history
     TieredKvManager tiers_;
     bool reset_ = true;
 };

@@ -1,0 +1,47 @@
+{
+  "submitter": "inDane",
+  "date": "2026-12-30",
+  "commit": "f87b2c9bad",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "A100-PCIE-40GB",
+      "vram_gib": 40,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 19.4,
+      "sm_mhz": 1410,
+      "mem_mhz": 1215
+    },
+    {
+      "name": "A100-PCIE-40GB",
+      "vram_gib": 40,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 19.5,
+      "sm_mhz": 1410,
+      "mem_mhz": 1215
+    }
+  ],
+  "ram_gib": 486,
+  "cpu": "AMD EPYC 75F3, 64 cores",
+  "ram_gbps": 68.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6747.3,
+  "prefill_64k_tps": 14347.8,
+  "decode_tps": 424.3,
+  "decode_conv_tps": 231.6,
+  "decode_struct_tps": 543.1,
+  "decode_prose_tps": 213.4,
+  "accept_conv_pct": 59.9,
+  "accept_struct_pct": 92.2,
+  "accept_prose_pct": 48.9,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.4,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 66661 --kv int8"
+}

@@ -1,0 +1,48 @@
+{
+  "submitter": "kawaii-not-kawaii",
+  "date": "2026-12-30",
+  "commit": "f81bbd5e3f",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 3080",
+      "vram_gib": 20,
+      "power_w": 220,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 13.5,
+      "sm_mhz": 1650,
+      "mem_mhz": 9251
+    },
+    {
+      "name": "RTX 3080",
+      "vram_gib": 20,
+      "power_w": 220,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 13.5,
+      "sm_mhz": 1650,
+      "mem_mhz": 9251
+    }
+  ],
+  "ram_gib": 39,
+  "cpu": "AMD Ryzen 9 3900X, 6 cores",
+  "ram_gbps": 38.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 1472.7,
+  "prefill_64k_tps": 1210.9,
+  "decode_tps": 156.9,
+  "decode_conv_tps": 77.1,
+  "decode_struct_tps": 295.4,
+  "decode_prose_tps": 55.3,
+  "accept_conv_pct": 33.9,
+  "accept_struct_pct": 99.1,
+  "accept_prose_pct": 30.2,
+  "draft_len_conv": 6.6,
+  "draft_len_struct": 14.8,
+  "draft_len_prose": 4.4,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 65742 --kv int8",
+  "notes": "Modded 20GB RTX 3080s (220W, +120MHz/1650MHz cap, KVM PCIe 4.0 x8, no P2P); v0.11.0-ampere.4"
+}

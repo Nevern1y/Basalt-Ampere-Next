@@ -1,5 +1,8 @@
 # Qwen3.6-35B-A3B
 
+**Qwen3.6-35B-A3B is deprecated.** Default builds include its successor [Qwen4-35B-A3B](qwen4-35b-a3b.md).
+To run an existing Qwen3.6-35B-A3B pack, [build from source](../building.md#building-only-some-models) with `-DBASALT_MODELS=qwen35moe`.
+
 A mixture-of-experts model built on the Qwen3.5/3.6 hybrid stack (`qwen35moe`). Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen36-35b-a3b.md).
 
 ## Pack
@@ -16,10 +19,9 @@ The `qwen35moe` architecture: 40 layers (30 gated delta-net, 10 gated attention)
 ## Memory and cards
 
 - **Single card only:** All weights and routed experts stay resident on the main Blackwell GPU (21.1 GiB); multi-GPU (`peer` and `split`) is refused.
-- **Ada (sm_89):** this fork's build serves it with the same command, but the model is one card with the experts resident, so it needs a card larger than 16 GiB - a 16 GiB RTX 40 card stops at the experts' allocation ([precision](../precision/qwen36-35b-a3b.md)).
 - **Context:** `--max-context`, default 8,192, up to 262,144 (past it with `--rope-scaling yarn --rope-scale F`). Supports `--kv fp16` (default), `--kv int8`, `--kv nvfp4` and the experimental `--kv k8v5` (9.1 KiB per position over the 10 attention layers against int8's 10.3; one card, not with `--kv-resident`).
-- **Slots:** up to 64 requests run at once with no setting, each slot's cells and recurrent state from the KV pool while it holds a
-  conversation ([running](../running.md#concurrent-requests); `--max-running` caps them).
+- **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state from the
+  KV pool while it holds a conversation ([running](../running.md#concurrent-requests)).
 
 ## Drafting
 

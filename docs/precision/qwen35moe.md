@@ -30,12 +30,6 @@ What the `qwen35moe` model computes in, where it rounds, and how far that is fro
 - A token's output rows do not depend on the other tokens in the chunk: for the same tokens, a batch of 4,096 and a batch of 2,048
   give the same bits.
 
-**On sm_89 (this fork's Ada build) there is no third case:** the FP4 block-scaled tensor cores are 12.0 and up, so a prompt chunk of
-64 rows or more runs the same per-pair INT8 kernels a decode window does - prompt and decode agree there, and the experts' accuracy
-is the 0.8% row above rather than the 1.5% one. Card size is the binding limit either way: the pack is ~21.1 GiB with the experts
-resident and the model is one card (no `peer`, no `split`), and the decode windows keep a second, `Q8_0`-as-planes copy of the dense
-matrices (attention, GDN, the shared expert), so a 16 GiB Ada card stops at the experts' allocation before any kernel runs.
-
 ## Measured error
 
 Real experts from the first layer, random tokens routed as in a chunk, against a double-precision reference (dequantize the blob,

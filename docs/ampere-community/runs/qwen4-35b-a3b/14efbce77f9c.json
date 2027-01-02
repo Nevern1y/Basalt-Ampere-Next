@@ -1,0 +1,39 @@
+{
+  "submitter": "SVWebo",
+  "date": "2026-12-31",
+  "commit": "223fe496f0",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3060",
+      "vram_gib": 12,
+      "power_w": 170,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 24.8,
+      "sm_mhz": 1927,
+      "mem_mhz": 7301
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "12th Gen Intel Core i5-12400, 6 cores",
+  "ram_gbps": 39.1,
+  "os": "Linux",
+  "quant": "IQ4_XS",
+  "kv": "int8",
+  "prefill_16k_tps": 1504.7,
+  "prefill_64k_tps": 2547.8,
+  "decode_tps": 169.2,
+  "decode_conv_tps": 117.6,
+  "decode_struct_tps": 210.6,
+  "decode_prose_tps": 96.8,
+  "accept_conv_pct": 62.7,
+  "accept_struct_pct": 92.7,
+  "accept_prose_pct": 52.8,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "GSQ-RCO Q4_K_S GGUF with MTP + DFlash2 heads as .basalt; experts mix Q3_K, Q4_K and IQ4_XS, so the row says IQ4_XS. Pack read from a ZFS dataset with recordsize=16K."
+}

@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 import http.client
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 import json
 import mimetypes
 import os
+import select
 import socket
 import threading
 from typing import cast
 from urllib.parse import unquote
 
 from serve import ROOT
-from serve.handler import RequestBody, BadBody, HTTP_BODY_S, request_path
+from serve.handler import HTTP_BODY_S, _serves, request_path
+from serve.handler_body import BadBody, _client_gone, body_reading
 from serve.local import Problem
 from serve.local.catalog import runner
 from serve.local.stream_result import GenerationResult
@@ -66,7 +69,7 @@ class Server(ThreadingHTTPServer):
         super().__init__(('127.0.0.1', port), Gateway)
 
 
-class Gateway(RequestBody):
+class Gateway(body_reading(SimpleNamespace(max_payload=32 << 20)), BaseHTTPRequestHandler):
     @property
     def local(self):
         return cast(Server, self.server)
@@ -74,6 +77,13 @@ class Gateway(RequestBody):
     timeout = HTTP_BODY_S
     disable_nagle_algorithm = True
     sent = False
+
+    def _disconnected(self):
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and _client_gone(self.connection)
+        except (OSError, ValueError):
+            return True
 
     def log_message(self, format, *args):
         # No URLs, prompts or API keys in the access log.
@@ -123,7 +133,7 @@ class Gateway(RequestBody):
         except (ValueError, RecursionError) as exc:
             self._json(Problem('invalid_request', str(exc)).payload(), 400)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            if not self.sent and not self._client_gone():
+            if not self.sent and not self._disconnected():
                 self._json(Problem('load_failed', 'Backend connection closed').payload(), 502)
         except (OSError, http.client.HTTPException):
             self._json(Problem('load_failed', 'Local worker disconnected; check its log and retry').payload(), 502)
@@ -134,19 +144,17 @@ class Gateway(RequestBody):
         lib = self.local.library
         manager = lib.manager
         post = self.command == 'POST'
+        if lib.args.no_ui and (path in ('/library', '/native') or path.startswith('/api/library/') or not _serves(path, 'no_ui')):
+            return self.send_error(404)
         if not post and path in ('', '/library', '/native', '/api-monitor'):
-            page = 'library.html'
-            if path == '/native' or not path and manager.selected and manager.selected.backend == 'basalt':
-                page = 'index.html'
-            elif path == '/api-monitor':
-                page = 'monitor.html'
+            page = 'index.html' if path in ('/native', '/api-monitor') else 'library.html'
             return self._send(200, 'text/html; charset=utf-8', (WEB / page).read_bytes())
         if not post and path.startswith(('/web/', '/fonts/')):
             _, group, name = path.split('/', 2)
             folder = WEB if group == 'web' else WEB / 'fonts'
             file = folder / name
             if (not name.isascii() or '/' in name or '\\' in name or ':' in name or
-                    file.suffix not in ('.woff2', '.js', '.css', '.png', '.svg') or not file.is_file()):
+                    file.suffix not in ('.woff2', '.js', '.css', '.png', '.svg', '.webp') or not file.is_file()):
                 return self.send_error(404)
             mime = 'text/javascript' if file.suffix == '.js' else mimetypes.guess_type(name)[0]
             return self._send(200, mime or 'application/octet-stream', file.read_bytes())
@@ -215,7 +223,7 @@ class Gateway(RequestBody):
                 'max_context': facts.get('context'),
                 'slots': facts.get('slots'),
                 'kv': facts.get('kv'),
-                **{k: facts[k] for k in ('atx_activations', 'dense_prefill', 'attention', 'lossy') if k in facts},
+                'draft_bytes': facts.get('draft_bytes'),
                 'spec': facts.get('spec'),
                 'drafter': facts.get('drafter') or None,
                 'vision': facts.get('vision'),
@@ -256,7 +264,7 @@ class Gateway(RequestBody):
             def disconnect():
                 nonlocal cancelled
                 while not done.wait(.2):
-                    if self._client_gone():
+                    if self._disconnected():
                         cancelled = True
                         with sock_lock:
                             try:
@@ -266,7 +274,7 @@ class Gateway(RequestBody):
                         return
 
             if watch_disconnect:
-                if self._client_gone():
+                if self._disconnected():
                     return
                 watcher = threading.Thread(target=disconnect, daemon=True, name='local-cancel')
                 watcher.start()

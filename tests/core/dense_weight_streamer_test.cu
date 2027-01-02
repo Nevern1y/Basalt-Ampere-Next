@@ -581,9 +581,7 @@ void test_deferred_timing(int dev, cudaStream_t st) {
     DenseWeightStreamer sm;
     std::string err;
     diagnostics().profile = true;
-    diagnostics().draft_log = "dense-stream-timing";
     const bool ok = init_and_fill(sm, dev, make_manual_plan(descs, 2), descs, err);
-    diagnostics().draft_log.clear();
     diagnostics().profile = false;
     check(ok, "profiled ring initialization");
     if (!ok) return;

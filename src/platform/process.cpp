@@ -2,19 +2,20 @@
 #include "basalt/platform/process.hpp"
 
 #include "basalt/core/progress.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <climits>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -56,6 +57,12 @@ namespace {
 #if defined(_WIN32)
 // Ctrl+C reaches the replacement too. Keep the launcher and its job alive while the child shuts down.
 BOOL WINAPI replacement_interrupt(DWORD event) { return event == CTRL_C_EVENT; }
+
+std::atomic<void (*)()> console_end_fn{nullptr};
+BOOL WINAPI console_end(DWORD) {
+    if (auto fn = console_end_fn.exchange(nullptr)) fn();
+    return FALSE;   // the default follows: the process ends
+}
 
 /// The command line CreateProcessW wants: UTF-16, in a buffer it is allowed to write into.
 std::vector<wchar_t> command_line(const std::vector<std::string>& argv) {
@@ -308,15 +315,32 @@ bool pipe_wait_readable(int fd, int timeout_ms) {
 #if defined(_WIN32)
     const HANDLE h = (HANDLE) _get_osfhandle(fd);
     if (h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_PIPE) return true;
+    // An anonymous pipe cannot be waited on, so it is polled. A plain Sleep rounds up to the system timer's tick (15.6 ms
+    // by default), which each command of a request would wait out. Within 2 s of the last bytes (the rest of a request's
+    // commands) a high-resolution waitable timer polls every millisecond without raising the system's timer rate; an
+    // idle pipe is polled at the plain tick as before.
+    constexpr auto kBurst = std::chrono::seconds(2);
+    thread_local const HANDLE tick =
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    thread_local std::chrono::steady_clock::time_point last_ready{};
     const bool infinite = timeout_ms < 0;
     const auto deadline = infinite ? std::chrono::steady_clock::time_point{}
                                    : std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     for (;;) {
         DWORD avail = 0;
-        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) || avail > 0) return true;   // data, or the writer is gone
+        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) || avail > 0) {   // data, or the writer is gone
+            last_ready = std::chrono::steady_clock::now();
+            return true;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!infinite && now >= deadline) return false;
+        if (tick != nullptr && now - last_ready < kBurst) {
+            LARGE_INTEGER due;
+            due.QuadPart = -10000;   // 1 ms, relative, in 100 ns units
+            if (SetWaitableTimer(tick, &due, 0, nullptr, nullptr, FALSE) && WaitForSingleObject(tick, INFINITE) == WAIT_OBJECT_0)
+                continue;
+        }
         if (!infinite) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return false;
             const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
             Sleep((DWORD) (left_ms < 10 ? (left_ms > 0 ? left_ms : 1) : 10));
         } else {
@@ -361,6 +385,16 @@ int child_wait(Child& c, int timeout_ms) {
 #endif
 }
 
+std::string child_exit_diagnostic(int status) {
+    if (status == -1) return {};
+#if defined(_WIN32)
+    // The loader can return STATUS_DLL_NOT_FOUND before the child writes any log.
+    if (static_cast<uint32_t>(status) == 0xC0000135u)
+        return "exit status 0xC0000135 (a required DLL was not found). Check the CUDA runtime libraries and PATH.";
+#endif
+    return "exit status " + std::to_string(status);
+}
+
 void child_terminate(Child& c) {
 #if defined(_WIN32)
     if (c.handle != nullptr) (void) TerminateProcess((HANDLE) c.handle, 1);
@@ -377,32 +411,41 @@ void child_close(Child& c) {
     c.id = -1;
 }
 
+[[noreturn]] void hard_exit(int code) noexcept {
+#if defined(_WIN32)
+    (void) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+    std::_Exit(code);
+#else
+    ::_exit(code);
+#endif
+}
+
+void arm_hard_exit_deadline(int code, int timeout_ms) noexcept {
+    static std::atomic<bool> armed{false};
+    if (armed.exchange(true, std::memory_order_acq_rel)) return;
+    if (timeout_ms <= 0) hard_exit(code);
+    try {
+        std::thread([code, timeout_ms]() noexcept {
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+            hard_exit(code);
+        }).detach();
+    } catch (...) {
+        hard_exit(code);
+    }
+}
+
 namespace {
-std::atomic<void*> g_stop_handle{nullptr};
-std::atomic<int64_t> g_stop_id{-1};
+Child g_stop_child;   // the child a stop signal ends: the run's engine, while it is running
 
 void on_stop_signal(int) noexcept {
-    Child c;
-    c.handle = g_stop_handle.load(std::memory_order_acquire);
-    c.id = g_stop_id.load(std::memory_order_acquire);
-    if (c.id > 0 || c.handle != nullptr) child_terminate(c);
+    if (g_stop_child.id > 0 || g_stop_child.handle != nullptr) child_terminate(g_stop_child);
     // The child has been told; this process does not wait for it to finish writing.
-#if defined(_WIN32)
-    _exit(130);
-#else
-    ::_exit(130);
-#endif
+    hard_exit(130);
 }
 }  // namespace
 
-void set_stop_child(const Child& c) {
-    g_stop_id.store(c.id, std::memory_order_release);
-    g_stop_handle.store(c.handle, std::memory_order_release);
-}
-void clear_stop_child() {
-    g_stop_handle.store(nullptr, std::memory_order_release);
-    g_stop_id.store(-1, std::memory_order_release);
-}
+void set_stop_child(const Child& c) { g_stop_child = c; }
+void clear_stop_child() { g_stop_child = Child{}; }
 
 void install_child_stop_signals() {
     (void) std::signal(SIGINT, on_stop_signal);
@@ -623,6 +666,10 @@ void on_crash_signal(int sig, siginfo_t* info, void*) noexcept {
 #endif
 }  // namespace
 
+bool crash_in_progress() noexcept {
+    return g_crash_logged.load(std::memory_order_relaxed);
+}
+
 void install_crash_handler() {
     (void) std::set_terminate(on_terminate);
 #if defined(_WIN32)
@@ -679,14 +726,26 @@ int spawn_and_wait(const std::vector<std::string>& argv) {
 #endif
 }
 
+void on_console_end(void (*fn)()) {
+#if defined(_WIN32)
+    console_end_fn.store(fn);
+    (void) SetConsoleCtrlHandler(console_end, TRUE);
+#else
+    (void) fn;
+#endif
+}
+
 int exec_replacing(const std::vector<std::string>& argv) {
     if (argv.empty()) { errno = EINVAL; return -1; }
 #if defined(_WIN32)
     // No exec here. The child runs in the process's place as far as the caller and its supervisor can see: this
     // process stays until the child ends, then ends with the child's exit code.
     const BOOL installed = SetConsoleCtrlHandler(replacement_interrupt, TRUE);
-    const int code = spawn_and_wait(argv);
-    if (code >= 0) std::exit(code);
+    // Only a missing handle means "not started": every int, -1 included, is an exit code a child can end with.
+    if (const HANDLE h = start(argv)) {
+        Child c{(int64_t) GetProcessId(h), h};
+        std::exit(child_wait(c, -1));
+    }
     if (installed) SetConsoleCtrlHandler(replacement_interrupt, FALSE);
     return -1;
 #else

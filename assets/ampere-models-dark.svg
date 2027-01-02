@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 386" width="820" height="386" role="img" aria-label="RTX 3090 v0.12.0-ampere.4 Multi-Model Benchmarks">
+  <defs>
+    <linearGradient id="structBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#F2662B"/>
+      <stop offset="1" stop-color="#FFA94D"/>
+    </linearGradient>
+    <linearGradient id="convBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#388BFD"/>
+      <stop offset="1" stop-color="#58A6FF"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="818" height="384" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1.2"/>
+
+  <!-- Header -->
+  <text x="24" y="34" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="18" font-weight="700" fill="#E6EDF3">RTX 3090 (24 GB, sm_86) · v0.12.0-ampere.4 Benchmarks</text>
+  <text x="24" y="54" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" fill="#8B949E">Single RTX 3090 (400 W) · basalt-bench --community (cold 16K/64K prefill, 64K ctx, --kv int8)</text>
+
+  <!-- Legend -->
+  <rect x="24" y="68" width="12" height="12" rx="3" fill="url(#structBar)"/>
+  <text x="42" y="78" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="600" fill="#E6EDF3">Structured Decode (struct)</text>
+  <rect x="224" y="68" width="12" height="12" rx="3" fill="url(#convBar)"/>
+  <text x="242" y="78" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="600" fill="#E6EDF3">Chat Decode (conv)</text>
+  <text x="794" y="78" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.6" fill="#8B949E">16K / 64K PREFILL</text>
+
+  <!-- Gridlines (x=235..635, width=400 for 0..800 t/s => 0.50 px/tps) -->
+  <line x1="235" y1="94" x2="235" y2="348" stroke="#21262D" stroke-width="1"/>
+  <line x1="335" y1="94" x2="335" y2="348" stroke="#161B22" stroke-width="1"/>
+  <line x1="435" y1="94" x2="435" y2="348" stroke="#161B22" stroke-width="1"/>
+  <line x1="535" y1="94" x2="535" y2="348" stroke="#161B22" stroke-width="1"/>
+  <line x1="695" y1="94" x2="695" y2="348" stroke="#21262D" stroke-width="1"/>
+
+  <!-- Row 1: Muse-Glimmer 1.5 30B NVFP4 -->
+  <text x="224" y="116" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#E6EDF3">Muse-Glimmer 1.5 30B</text>
+  <text x="224" y="131" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#8B949E">NVFP4 · 16.3 GiB (VRAM)</text>
+  <rect x="235" y="102" width="396" height="15" rx="3" fill="url(#structBar)"/>
+  <text x="638" y="114" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFA94D">791 t/s</text>
+  <rect x="235" y="120" width="65" height="13" rx="3" fill="url(#convBar)"/>
+  <text x="307" y="131" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#58A6FF">129 t/s</text>
+  <text x="794" y="116" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="600" fill="#E6EDF3">3,216 t/s</text>
+  <text x="794" y="131" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#8B949E">64K: 2,827 t/s</text>
+
+  <!-- Row 2: Mistral 5 Nano MXFP4 -->
+  <text x="224" y="166" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#E6EDF3">Mistral 5 Nano</text>
+  <text x="224" y="181" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#8B949E">MXFP4 · 52.0 GiB (VRAM+RAM)</text>
+  <rect x="235" y="152" width="364" height="15" rx="3" fill="url(#structBar)"/>
+  <text x="606" y="164" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFA94D">727 t/s</text>
+  <rect x="235" y="170" width="81" height="13" rx="3" fill="url(#convBar)"/>
+  <text x="323" y="181" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#58A6FF">162 t/s</text>
+  <text x="794" y="166" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="600" fill="#E6EDF3">2,529 t/s</text>
+  <text x="794" y="181" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#8B949E">64K: 4,594 t/s</text>
+
+  <!-- Row 3: Qwen4-35B-A3B STQ 4.0 bpw -->
+  <text x="224" y="216" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#E6EDF3">Qwen4-35B-A3B</text>
+  <text x="224" y="231" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#8B949E">STQ-4.000bpw · 31.5 GiB</text>
+  <rect x="235" y="202" width="295" height="15" rx="3" fill="url(#structBar)"/>
+  <text x="537" y="214" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFA94D">591 t/s</text>
+  <rect x="235" y="220" width="135" height="13" rx="3" fill="url(#convBar)"/>
+  <text x="377" y="231" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#58A6FF">270 t/s</text>
+  <text x="794" y="216" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="600" fill="#E6EDF3">3,736 t/s</text>
+  <text x="794" y="231" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#8B949E">64K: 5,676 t/s</text>
+
+  <!-- Row 4: Qwen4-35B-A3B NVFP4 -->
+  <text x="224" y="266" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#E6EDF3">Qwen4-35B-A3B</text>
+  <text x="224" y="281" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#8B949E">NVFP4 · 31.4 GiB</text>
+  <rect x="235" y="252" width="273" height="15" rx="3" fill="url(#structBar)"/>
+  <text x="515" y="264" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFA94D">545 t/s</text>
+  <rect x="235" y="270" width="124" height="13" rx="3" fill="url(#convBar)"/>
+  <text x="366" y="281" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#58A6FF">247 t/s</text>
+  <text x="794" y="266" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="600" fill="#E6EDF3">3,177 t/s</text>
+  <text x="794" y="281" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#8B949E">64K: 5,346 t/s</text>
+
+  <!-- Row 5: Qwen4-35B-A3B UD-Q4_K_M -->
+  <text x="224" y="316" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#E6EDF3">Qwen4-35B-A3B</text>
+  <text x="224" y="331" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#8B949E">UD-Q4_K_M · 37.3 GiB</text>
+  <rect x="235" y="302" width="218" height="15" rx="3" fill="url(#structBar)"/>
+  <text x="460" y="314" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFA94D">436 t/s</text>
+  <rect x="235" y="320" width="115" height="13" rx="3" fill="url(#convBar)"/>
+  <text x="357" y="331" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#58A6FF">229 t/s</text>
+  <text x="794" y="316" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#7EE787">4,599 t/s</text>
+  <text x="794" y="331" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" font-weight="700" fill="#7EE787">64K: 6,318 t/s</text>
+
+  <!-- Footer -->
+  <text x="24" y="371" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#8B949E">Measured on official sm_86 release (v0.12.0-ampere.4 / 223fe496f0) · AVX2 host (62 GiB RAM) · driver 595.112.13 · CUDA 13.5</text>
+</svg>

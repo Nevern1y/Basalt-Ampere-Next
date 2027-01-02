@@ -1,0 +1,38 @@
+{
+  "submitter": "dunkman",
+  "date": "2026-12-30",
+  "commit": "b418586e5a",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 4090",
+      "vram_gib": 24,
+      "power_w": 450,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.9,
+      "sm_mhz": 2775,
+      "mem_mhz": 10251
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 7 9850X3D, 8 cores",
+  "ram_gbps": 58.9,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 18732.9,
+  "prefill_64k_tps": 22037.4,
+  "decode_tps": 611.0,
+  "decode_conv_tps": 360.7,
+  "decode_struct_tps": 827.7,
+  "decode_prose_tps": 303.3,
+  "accept_conv_pct": 55.9,
+  "accept_struct_pct": 93.5,
+  "accept_prose_pct": 49.8,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

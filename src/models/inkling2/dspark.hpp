@@ -31,6 +31,8 @@
 // reference rounds to bf16 at every step; a draft only changes the speed (the target verifies every row).
 #pragma once
 
+#include "basalt/core/cell_copy.hpp"
+
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/elastic_array.hpp"
@@ -84,6 +86,7 @@ public:
     /// Q8_0 head (`head`, n_vocab rows), and the target's embedding (BF16 rows, device-readable) and embedding norm noted.
     model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, void* stream);
     uint64_t bytes() const { return bytes_; }
+    uint64_t fold_reclaim_bytes() const;
     DsHead head_args() const;
 
     DsparkGeometry geo;
@@ -203,7 +206,7 @@ public:
     const int32_t* q_ids_dev() const { return q_ids_d_; }
     const float* q_p_dev() const { return q_p_d_; }
     /// Conversations: the sliding-window layers' rings and the Markov feature ring are running state, the full layers' cells go with the target's.
-    size_t running_bytes(int64_t pos) const;
+    size_t running_bytes() const;
     void running_state(int64_t pos, bool save, core::RunningState& st) const;
     bool running_restored(int64_t pos, const uint8_t* head);
     size_t cells_bytes(int64_t positions) const;
@@ -218,9 +221,12 @@ public:
     /// The last ensure failed only because the device lacked the memory.
     bool out_of_memory() const;
     uint64_t backing_bytes() const;
+    uint64_t pool_held_bytes() const;
     bool save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, void* stream) const;
     /// Restores from kv[at..]; `at` moves past what it read. False when kv holds no drafter cells of that shape.
     bool restore_cells(const std::vector<core::ConversationKv>& kv, size_t& at, int64_t positions, void* stream);
+    bool cells_plan(const DsparkHook& from, int64_t positions, core::CellCopyPlan& plan, int device,
+                    cudaStream_t to_stream, cudaStream_t from_stream) const;
 
 private:
     friend class DsparkBatch;
@@ -312,6 +318,7 @@ public:
     model::Result draft(DsparkHook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
                         void* stream);
     model::Result take(int slot, int pending, int32_t* ids, float* conf, int max_n, int& n);
+    void* pending_stream() const;
 
 private:
     void* dev(size_t bytes, bool& ok);
@@ -344,8 +351,6 @@ private:
     bool synced_ = true;
 };
 
-/// The flags an Inkling 2 start takes for speculative decoding: --spec N, --draft-log FILE. False when `a` is neither.
-bool dspark_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o);
 /// With a drafter in the pack (o.model's) --spec defaults to the whole block (8), else 0; a --spec of 2 or more without one
 /// is dropped with a warning.
 void dspark_finish_flags(program::CommonOptions& o);

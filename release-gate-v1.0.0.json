@@ -1,0 +1,259 @@
+{
+  "product": "Basalt Ampere Next",
+  "version": "1.0.0",
+  "base": {
+    "engine": "0.12.0",
+    "repo": "dunkman/Basalt-Ampere",
+    "ref": "ampere-sm86",
+    "commit": "136dfc7c4d1bf119218e6eadf76c8fe7ec6d4b72"
+  },
+  "branch": "release/v1.0.0-stable",
+  "code_commit": "66d9d57e68495e05f2ca20434ca2fa6ff90fa28b",
+  "status": "READY_FOR_USER_APPROVAL",
+  "verdict": "GO_WITH_DOCUMENTED_CAVEATS",
+  "publish": false,
+  "phase_commits": [
+    "8a3589c6cb",
+    "0f99238964",
+    "939220b6c5",
+    "0bb541dfb8",
+    "932fcaf0db",
+    "5b4457a8bb",
+    "2c6af74377",
+    "03b554c75c",
+    "e4ebf0d558",
+    "2a715461bd",
+    "66b897d876",
+    "66d9d57e68"
+  ],
+  "phase65_audit_closure": {
+    "p0_blockers_closed": 7,
+    "p1_defects_closed": 9,
+    "upstream_mit_patches_applied": [
+      "jesdga95/basalt#5923 (ad4bc147)",
+      "jesdga95/basalt#5935 (95e850fa)",
+      "jesdga95/basalt#5998 (ee1303d2)",
+      "jesdga95/basalt#6007 (2884f387)"
+    ],
+    "community_items": [
+      "PR #13 doc links verified in release tree",
+      "Issue #15 compact quantized dflash2_shapes_fit test passing",
+      "Issue #14 @gabrielemantovani report documented in docs/compatibility.md"
+    ],
+    "policies": {
+      "cu_includes": "pass",
+      "model_layering": "pass",
+      "platform_boundary": "pass",
+      "stderr_logging": "pass",
+      "check_changelog_v1_0_0": "pass",
+      "flags_gen_check": "pass",
+      "check_file_lines_classification": "pass (18 pre-existing source files >1000 lines)"
+    },
+    "python_suites_windows": {
+      "serve_and_release_manifest": {
+        "passed": 3540,
+        "skipped": 81,
+        "failed": 0,
+        "subtests_passed": 13666
+      },
+      "tools_non_convert": {
+        "passed": 528,
+        "skipped": 42,
+        "failed": 0,
+        "subtests_passed": 230
+      },
+      "tools_convert": {
+        "passed": 749,
+        "skipped": 7,
+        "failed": 0,
+        "subtests_passed": 400
+      }
+    }
+  },
+  "phase7_verification": {
+    "test_host": {
+      "gpu": "NVIDIA GeForce RTX 3080 10 GiB (sm_86, PCIe 3.0 x16)",
+      "cpu": "AMD Ryzen 7 5700X (8C/16T, AVX2, no AVX-512 / AVX-VNNI)",
+      "ram_gib": 31,
+      "os_windows": "Windows 11 x64, Driver 621.47, CUDA 13.5",
+      "os_linux": "WSL2 Ubuntu 24.04 x64, GCC 13, CUDA 13.0"
+    },
+    "builds": {
+      "windows_x64_sm86": {
+        "status": "pass",
+        "targets": 2282,
+        "version_output": "v1.0.0 (66d9d57e68)"
+      },
+      "windows_x64_sm89": {
+        "status": "pass",
+        "targets": 938,
+        "version_output": "v1.0.0 (66d9d57e68)"
+      },
+      "linux_x64_sm86": {
+        "status": "pass",
+        "targets": 2088
+      },
+      "linux_x64_sm80": {
+        "status": "pass",
+        "targets": 724
+      }
+    },
+    "isa_and_ptxas": {
+      "windows_coff_dumpbin_unguarded_avx512": 0,
+      "windows_coff_objects_scanned": 613,
+      "linux_elf_llvm_objdump20_unguarded_avx512": 0,
+      "exl3_cu_sm86_entries": 72,
+      "exl3_cu_sm86_spill_stores_bytes": 0,
+      "exl3_cu_sm86_spill_loads_bytes": 0
+    },
+    "gpu_parity_oracles": {
+      "verify_aux_streams_evict_first_policy_sm86": "0x12f0000000000000 (PASS)",
+      "mmvq_multi_parity_i8_f32": {
+        "status": "pass",
+        "outputs_compared": 56885850,
+        "bitwise_diffs": 0,
+        "non_finite": 0,
+        "out_of_range_writes": 0,
+        "bench_2048x248320_t7_per_col_us": 5630.3,
+        "bench_2048x248320_t7_once_us": 845.9,
+        "bench_2048x248320_t7_speedup": 6.66,
+        "bench_2048x248320_t8_per_col_us": 6448.7,
+        "bench_2048x248320_t8_once_us": 908.7,
+        "bench_2048x248320_t8_speedup": 7.10
+      },
+      "dec_moe_parity_peer_rings": {
+        "bitwise_cases_passed": "80/80",
+        "windows_q5_1_us_1_2_4_8": [44.80, 57.60, 85.50, 138.40],
+        "windows_q8_0_us_1_2_4_8": [51.80, 63.40, 88.40, 146.40],
+        "wsl2_linux_q5_1_us_1_2_4_8": [39.64, 49.09, 67.90, 106.89],
+        "wsl2_linux_q8_0_us_1_2_4_8": [47.46, 55.87, 72.42, 114.80]
+      },
+      "key_museglimmer_and_ampere_suites": "PASS (museglimmer_attn_parity, museglimmer_attn_decode_parity, hybrid_kv_parity, museglimmer_rotated_kv_parity, museglimmer_exl3, museglimmer_atx_parity, museglimmer_proposals, museglimmer_stq_dense/prompt/prompt_q8/drafter, dense_weight_streamer_test, adapter_builtin_test, conversation_snapshot_test, sampler_parity, q6k_vhead_parity, hc_fused_parity, f16_gemm_test, hy4_encoder_parity, mistral5_prompt_experts_parity, mistral5_dflash_test)",
+      "wsl2_linux_key_gpu_suite": "24/26 PASS (only prefill_width_test and prefill_bf16_proj_test fail due to upstream cuBLASLt SM86 width heuristic fallback)",
+      "upstream_sm86_ctest_quirks_untouched": [
+        "dec_commit_lazy: math bitwise / 6.44e-7, L2 timing probe fails on RTX 3080 5 MB L2 (8.9 MB projection exceeds L2)",
+        "prefill_width_test (Win & Linux): cuBLASLt SM86 has no single algorithm across widths for 6144x2560, falls back to cublasGemmEx (worst |diff| 0.000389)",
+        "prefill_bf16_proj_test (Win & Linux): same cuBLASLt SM86 fallback on 512x2560 (0 diffs on 512x2048 T=1..16384)",
+        "mistral5_sdsa_parity: PASS on WSL2 Linux CUDA 13.0 (18.22s); on Windows CUDA 13.5 sdsa_attend_rows stress fmt=0 H=8 max_rel=3.07e-2 vs 3.00e-2",
+        "qsa_prompt_union_parity: PASS on WSL2 Linux CUDA 13.0 (16.46s); on Windows CUDA 13.5 tail subtest split-D 0.00535 (other 13 subtests pass)"
+      ]
+    },
+    "live_rtx3080_10gib": {
+      "ora_exl3_spec0_vs_spec16": {
+        "status": "pass",
+        "tokens_compared": 3840,
+        "token_diffs": 0,
+        "drafts_accepted": 2628,
+        "drafts_offered": 8902,
+        "tg1_spec0_median_tps": 52.35,
+        "tg1_spec16_median_tps": 122.45,
+        "tg1_spec16_peak_tps": 161.3,
+        "speedup": 2.34,
+        "gpu_weights_gib": 6.66,
+        "drafter_gib": 0.84,
+        "pcie_spill_mib": 0,
+        "free_vram_mib": 2046,
+        "cuda_graph_fallback_warnings": 0,
+        "vram_delta_mib": 0.0,
+        "dwm_gt2": 0,
+        "missed_frames": 0,
+        "dropped_frames": 0,
+        "note": "Ran on 66b897d876; subsequent 66d9d57e68 only modified non-EXL3 placement contraction path."
+      },
+      "ora_exl3_long_context_niah_compressed": {
+        "status": "pass",
+        "niah_passed": "4/4",
+        "results": {
+          "32K": {"needle": "cobalt-tern=638", "pass": true, "prompt_tps": 770.6, "tg1_tps": 62.07},
+          "64K": {"needle": "rose-badger=247", "pass": true, "prompt_tps": 562.4, "tg1_tps": 50.35},
+          "128K": {"needle": "birch-otter=519", "pass": true, "prompt_tps": 402.0, "tg1_tps": 30.84},
+          "256K": {"needle": "amber-hawk=853", "pass": true, "prompt_tps": 257.6, "tg1_tps": 17.00}
+        },
+        "vram_delta_mib": 2.57,
+        "dwm_gt2": 0,
+        "missed_frames": 0,
+        "dropped_frames": 0
+      },
+      "hybrid_kv_k7v6_vs_fp16_clean_code_docs_corpus": {
+        "rows_evaluated": 2048,
+        "seal_position": 4352,
+        "eval_positions": "6143..6654",
+        "ora_exl3_v1_0_0": {
+          "mean_kl": 0.00934,
+          "top1": 0.9795,
+          "matched": "2006/2048",
+          "ppl_fp16": 17.48,
+          "ppl_compressed": 17.61
+        },
+        "atx_compact_v1_0_0": {
+          "mean_kl": 0.01482,
+          "p99_kl": 0.1447,
+          "top1": 0.9790,
+          "matched": "2005/2048",
+          "ppl_fp16": 13.52,
+          "ppl_compressed": 13.41
+        },
+        "atx_compact_v0_3_0_beta6_reference": {
+          "mean_kl": 0.01646,
+          "p99_kl": 0.1727,
+          "top1": 0.9810,
+          "matched": "2009/2048",
+          "ppl_fp16": 13.47,
+          "ppl_compressed": 13.36
+        }
+      },
+      "atx_compact_continuity_vs_beta6": {
+        "atx_4096": "warmup/code/chat 0 token diffs; jsonl diverged at token 81; TG1 -1.4%..-7.3%, PP -0.4%..-1.1%",
+        "atx_33792": "64/64 exact token match (hash 4aef46c7bb948a94...); reduced_placement streamed 1 FFN matrix with 830 MiB free VRAM; TG1 22.94 vs 24.66 (-7.0%), PP 760.1 vs 809.4 (-6.1%)"
+      },
+      "qwen4_35b_a3b_nvfp4_moe_smoke": {
+        "status": "pass",
+        "text": "Paris",
+        "exact": true,
+        "stop": true,
+        "vram_experts": 3194,
+        "ram_experts": 2421,
+        "free_vram_mib": 465
+      },
+      "ora_exl3_64k_cancellation_and_recovery": {
+        "status": "pass",
+        "prefill_cancelled_at_tokens": 37120,
+        "prefill_cancel_ms": 410.0,
+        "retry_reused_tokens": 32768,
+        "decode_cancelled_at_tokens": 9,
+        "decode_cancel_ms": 3.17,
+        "decode_reused_tokens": 73723,
+        "recovery_reused_tokens": 73727,
+        "greedy_ids_equal": true,
+        "residual_vram_mib": 0
+      }
+    },
+    "portable_zips": {
+      "windows_x64": {
+        "archive": "Basalt-Ampere-Next-v1.0.0-windows-x64.zip",
+        "bytes": 480973798,
+        "members": 1755,
+        "sha256": "5bfe39151875f6e10e08617687b0783779b1378d52645cee1b5bebbad470d644",
+        "standalone_unicode_smoke": "PASS (1754 files verified, system CPython 3.12, basalt --version v1.0.0 (66d9d57e68), HTTP 200 on /v1/models, /library, /)"
+      },
+      "linux_x64": {
+        "archive": "Basalt-Ampere-Next-v1.0.0-linux-x64.zip",
+        "bytes": 533406752,
+        "members": 1737,
+        "sha256": "a71105a1f2b0996ac84c5726f9c4cb4eb0669ba2e91eb24cfbe4c0501809dacc",
+        "standalone_unicode_smoke": "PASS (1736 files verified, system CPython 3.12.3 in WSL2, basalt --version v1.0.0, HTTP 200 on /v1/models, /library, /)"
+      }
+    }
+  },
+  "untested_hardware_gaps": [
+    "Dual RTX 3090 24 GiB multi-GPU peer/split end-to-end throughput (awaiting @Sugoi-TI retest on Issue #10 after release)",
+    "Physical Ada Lovelace sm_89 execution (Windows SM89 binary compile-gated only)",
+    "Bare-metal Linux x64 execution (verified under WSL2 Ubuntu 24.04)",
+    "6 GiB laptop GPU VRAM envelopes"
+  ],
+  "excluded": [
+    "FITQ: conflicts with STQ IDs",
+    "Ada #387 and key-chunk wave alignment: numerical changes",
+    "Approximate acceptance"
+  ]
+}

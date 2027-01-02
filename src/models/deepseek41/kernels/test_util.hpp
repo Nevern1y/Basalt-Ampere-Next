@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -28,14 +29,17 @@ inline void check(cudaError_t e, const char* what) {
     }
 }
 
-// A frozen hash for the current card. `frozen` holds the bits as upstream froze them (compute capability 9.0 and up);
-// `ada` holds the same check's bits on an Ada card (compute capability 8.9, CUDA 13.4), which rounds differently. On
-// either card a kernel meant to keep the bits must match its own card's value.
-inline uint64_t frozen_for_device(uint64_t frozen, uint64_t ada) {
-    int dev = 0, major = 0;
-    check(cudaGetDevice(&dev), "cudaGetDevice");
-    check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "compute capability");
-    return major >= 9 ? frozen : ada;
+// The peer card runs cuBLAS on its own architecture's kernels: two cards of one model give the reference's bits, two
+// different models (say a 32 GB and a 16 GB card) pick other GEMM algorithms and differ in the last digits of values
+// that reach 1e5. The bound is absolute for equal cards and a small share of the reference's largest value otherwise.
+inline double peer_tol(const std::vector<float>& ref) {
+    cudaDeviceProp a{}, b{};
+    if (cudaGetDeviceProperties(&a, 0) != cudaSuccess || cudaGetDeviceProperties(&b, 1) != cudaSuccess ||
+        std::strcmp(a.name, b.name) == 0)
+        return 1e-4;
+    double mx = 0;
+    for (float f : ref) mx = std::max(mx, (double) std::fabs(f));
+    return std::max(1e-4, 2e-4 * mx);
 }
 
 template <class T>
@@ -61,13 +65,19 @@ struct Err {
     size_t worst = 0;
 };
 
+/// |got - ref|, infinity when that is not finite: a comparison with NaN is false, so a maximum would skip it.
+inline double abs_diff(double got, double ref) {
+    const double d = std::fabs(got - ref);
+    return std::isfinite(d) ? d : std::numeric_limits<double>::infinity();
+}
+
 /// Compares `got` with `ref`: max abs error, max error relative to max(|ref|, floor), and sqrt(sum err^2 / sum ref^2).
 template <class A, class B>
 Err compare(const std::vector<A>& got, const std::vector<B>& ref, double floor = 1e-3) {
     Err r;
     double se = 0, sr = 0;
     for (size_t i = 0; i < ref.size(); ++i) {
-        const double d = std::fabs((double) got[i] - (double) ref[i]);
+        const double d = abs_diff((double) got[i], (double) ref[i]);
         const double rel = d / std::fmax(std::fabs((double) ref[i]), floor);
         if (d > r.max_abs) { r.max_abs = d; r.worst = i; }
         r.max_rel = std::fmax(r.max_rel, rel);

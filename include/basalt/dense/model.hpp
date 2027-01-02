@@ -9,11 +9,14 @@
 // through llama.cpp's MMQ on int8 tensor cores.  An NVFP4 matrix's fp32 tensor scale is applied after its product.
 #pragma once
 
-#include "basalt/core/dense_weight_streamer.hpp"
+#include "basalt/model/batch_rows.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/model/adapter.hpp"
 
 #include <cstdint>
@@ -21,11 +24,20 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core { class DenseWeightStreamer; }
+
 namespace basalt::dense {
 
-// rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so many sessions'
-// windows share one read of the weights
+// the most rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so
+// many sessions' windows share one read of the weights; a start holds window_rows(sessions) of them
 constexpr int kBatch = 128;
+constexpr int kWindow = 32;   // rows one session's decode window holds
+/// The rows a batch window of `sessions` sessions holds (model::batch_window_rows): every session's window side by side, at
+/// most kBatch, in whole groups of the window products.
+constexpr int window_rows(int sessions) {
+    return (model::batch_window_rows(sessions, kWindow, kBatch) + kernels::wgemm::kRows - 1) / kernels::wgemm::kRows *
+           kernels::wgemm::kRows;
+}
 
 enum class Mixer { Gdn, Attention };
 
@@ -36,11 +48,10 @@ enum class Mixer { Gdn, Attention };
 struct Linear {
     int type = -1;
     const void* w = nullptr;
-    uint32_t stream_id = core::kNoStreamId;
     int64_t rows = 0, cols = 0;
     const float* scale = nullptr;
     const float* row_scales = nullptr;
-    bool present() const noexcept { return w != nullptr || stream_id != core::kNoStreamId; }
+    uint32_t stream_id = ~0u;
 };
 
 struct Layer {
@@ -112,34 +123,36 @@ struct Geometry {
 };
 
 struct Weights {
+    core::DenseWeightStreamer* streamer = nullptr;
     std::vector<Layer> layers;
     const uint16_t* embd = nullptr;     ///< bf16 [n_vocab][n_embd], device-visible (may be mapped host memory)
     const float* out_norm = nullptr;
     Linear head;
     Mtp mtp;
     BlockDrafter dflash;
-    std::shared_ptr<core::DenseWeightStreamer> streamer;   ///< Optional async DMA staging ring for streamed projections.
 };
 
 /// Which drafter a model's sessions run.
 enum class Drafter { None, Mtp, Block };
 
 struct Options {
+    std::string lptune_file;
+    float lptune_strength = 0.f;
     int64_t max_context = 0;            ///< cells each session holds
     int sessions = 1;
     int spec = 0;                       ///< rows a decode window may hold (0 or 1: one)
     bool draft = false;                 ///< run the pack's drafter
     Drafter drafter = Drafter::None;    ///< which one
     uint64_t host_embedding_bytes = 0;  ///< the token embedding the adapter keeps in page-locked RAM (a row lookup per token)
-    uint64_t host_weight_bytes = 0;     ///< dense layer weights kept in pinned host RAM and streamed over async DMA
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
+    std::vector<uint64_t> layer_bytes;  ///< each layer's weight bytes in the pack (the server's weight map; empty: none)
     bool vision = false;                ///< requests may carry images
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
     bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
     bool kv_k8v5 = false;               ///< rotated Q8_0 K + rotated Q5_1 V blocks (kernels::KvInt8::k8v5)
-    enum class Rotated { Off, Full, Sparse, KVarN4, KVarN7V6 };
+    enum class Rotated { Off, Full, Sparse, KVarN4, KVarN4LSA, KVarN7V6 };
     Rotated rotated = Rotated::Off;
-    bool hybrid() const { return rotated == Rotated::KVarN4 || rotated == Rotated::KVarN7V6; }
+    bool hybrid() const { return rotated == Rotated::KVarN4 || rotated == Rotated::KVarN4LSA || rotated == Rotated::KVarN7V6; }
     bool turned_values() const { return kv_k8v5 || rotated != Rotated::Off; }
     bool kv_quantized() const { return kv_int8 || turned_values(); }
     /// The cache format the size helpers take: 0 fp16, 1 int8, 2 NVFP4, 3 K8V5, 4 rotated, 5 KVarN4, 6 K7/V6.
@@ -154,6 +167,8 @@ struct Options {
     /// pool on the card as its conversation grows (core::ElasticArray over the whole context, core::KvPool), so a session
     /// costs its recurrent state and small buffers alone until it holds cells. One card, every cell on it.
     bool kv_pool = false;
+    /// With the KV pool: --kv-pool full|N, the KV held from start as a floor (core/kv_floor.hpp; 0: none, the pool is elastic).
+    int64_t kv_floor = 0;
     uint64_t vram_reserve = 0;           ///< Dense primary GPU: free bytes required after prompt and KV growth.
     /// The layers this card holds and runs, [layer_begin, layer_end) (layer_end 0: to the last); its sessions keep the cells
     /// and recurrent state of those layers only.
@@ -178,12 +193,26 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 bool attach_drafter(Model& m, std::string& err);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
 /// With the KV pool, once every session is made: the prompt workspaces placed, then the pool sized from the device memory
-/// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context or
-/// fails. Without it nothing.
+/// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context and the
+/// floor --kv-pool asks for the slots asked (kv_floor_shape) beside their graphs, or fails (core::kv_pool_context_refusal,
+/// core::check_kv_floors: the floor's refusal names the largest count this start holds). Without it nothing.
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err);
-/// With the KV pool: whether one more session (its device memory outside the pool) still leaves the pool one conversation
-/// of the whole context (true without). Sessions cost the pool nothing idle: running ones are admitted by its pages, and the
-/// newest give way to a conversation the pool cannot otherwise hold (preemption).
+/// With the KV pool: the device memory a slot's own window graphs take while it runs (one per window length it runs
+/// alone, a few MiB each), counted in the pool's budget beside its pages (core::PooledKv::set_unmapped).
+constexpr uint64_t kSessionGraphs = 32ull << 20;
+/// With the KV pool: the per-position caches of a session on the card that holds layers [o.layer_begin, o.layer_end), each
+/// one's bytes a position in the order the session lays them side by side (core::PooledKv::add_cells): every attention
+/// layer's K and V (and their scales), then the MTP drafter's on the card that holds layer 0.
+std::vector<uint64_t> pool_cells(const Geometry& g, const Options& o);
+/// With the KV pool: the KV floor (--kv-pool full|N, core::KvFloorShape) from the geometry and the options alone, the one
+/// size_kv_pool holds and --gpu-plan lays out. A conversation maps the first session's own region (its recurrent state with
+/// the second GDN buffer, logits, drafters' state) and its cells, in whole granules of `gran`; the floor is held last.
+core::KvFloorShape kv_floor_shape(const Geometry& g, const Options& o, const BlockDrafter& bd, uint64_t gran);
+/// With the KV pool: whether one more session (its device memory outside the pool) still leaves the pool one conversation of
+/// the whole context (true without). A floor (--kv-pool full|N) is not counted: it is sized for
+/// the slots asked and refused in size_kv_pool, so a refused start and one with the count it names make the same slots. Sessions
+/// cost the pool nothing idle: running ones are admitted by its pages, and the newest give way to a conversation the pool
+/// cannot otherwise hold (preemption).
 bool room_for_session(Model& m, uint64_t reserve);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;
@@ -217,12 +246,46 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv 
                        int le = 0);
 /// Device bytes one session's cells and recurrent state take in layer `il`.
 uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int kv, int64_t kv_resident);
+/// One cell of an attention layer in cache format `kv` (0 fp16, 1 int8, 2 NVFP4, 3 K8V5): K and V, the codes and their
+/// scales.  A cell a card copies to another is exactly these bytes, so what sizes a cell and what moves one take it here.
+struct KvCellParts {
+    uint64_t k = 0, v = 0, ks = 0, vs = 0;   ///< K's codes, V's, then K's and V's scales (0 in a format without them)
+    uint64_t bytes() const { return k + v + ks + vs; }
+};
+// K8V5's blocks are rounded per head (its kernel packs one head's row), the codes and scales over the cell's values; at the
+// packs' 256-wide heads the two count the same bytes.
+inline KvCellParts kv_cell_parts(const Geometry& g, int kv) {
+    const uint64_t hd = (uint64_t) g.head_dim, heads = (uint64_t) g.n_kv, values = heads * hd;
+    if (kv == 4) return {values, values, 0, 0};
+    if (kv == 5 || kv == 6) return {2 * values, 2 * values, 0, 0};   // FP16 sink, not the sealed-body stride
+    if (kv == 3) return {heads * kernels::kv8_key_bytes(hd), heads * kernels::kv8_value_bytes(hd), 0, 0};
+    if (kv == 0) return {values * 2, values * 2, 0, 0};
+    const bool fp4 = kv == 2;
+    const uint64_t codes = kernels::kv_code_bytes((size_t) values, fp4), scales = kernels::kv_scale_bytes((size_t) values, fp4);
+    return {codes, codes, scales, scales};
+}
+inline uint64_t kv_cell_bytes(const Geometry& g, int kv) { return kv_cell_parts(g, kv).bytes(); }
 /// Page-locked host bytes one session's streamed K/V takes (0 without streaming).
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
-/// Device bytes the model's shared scratch takes (with streaming, the VRAM copy a prompt chunk reads one layer's far cells from).
-uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv = 0, int64_t kv_resident = 0);
+/// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads
+/// one layer's far cells from).
+uint64_t shared_bytes(const Geometry& g, const Options& o, bool multi_gpu = false);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
+/// Device bytes one position of context takes from the KV pool: every attention layer's cell on the card, and the MTP
+/// drafter's.
+uint64_t position_bytes(const Geometry& g, const Options& o);
+/// What the KV pool leaves free beside the reserve for what the engine allocates later (the batch windows' graphs, the image
+/// encoder's per-request buffers).
+uint64_t pool_spare_bytes(const Options& o);
+/// The bytes of the Q8_0 planes copy the decode windows read of a matrix of `type` (decode_planes, decode_drafter): a
+/// Q8_0 matrix whose rows are whole 256-value groups; 0 for any other, which they read as it is.
+uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols);
+/// The rows of the MTP drafter's head (mtp_vocab): the first 65536 tokens of an F8 or NVFP4-planes head, else every row.
+int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab);
+/// Device bytes a one-card start of `o` holds beside its weights and its sessions: the decode windows' arena, the prompt
+/// workspaces of a full chunk, the routed experts' scratch, and the prompt copies of streamed or NVFP4 cells.
+uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
 /// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing

@@ -1,7 +1,10 @@
 // src/models/inkling2/model.cpp - loads an Inkling 2 pack: every weight to the main card (with the layer split the later
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
+#include "models/inkling2/model_internal.hpp"
+#include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/clock.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/on_device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
 #include "models/inkling2/caches.hpp"
@@ -10,6 +13,10 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/start_refusal.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/ggml/ggml.h"
@@ -18,7 +25,7 @@
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
-#include "basalt/core/ram_load.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/platform/system.hpp"
@@ -30,14 +37,15 @@
 #include "models/inkling2/loan_layout.hpp"
 #include "models/inkling2/plan_charge.hpp"
 #include "models/inkling2/prompt.hpp"
+#include "models/inkling2/sizing.hpp"
 #include "models/inkling2/walk.hpp"
 #include "models/inkling2/wide_chunk.hpp"
 #include "models/inkling2/peer_prefill_arena.hpp"
 
+#include <array>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -49,37 +57,12 @@ namespace basalt::models::inkling2 {
 // the plan's batch width and a lone slot's window follow the kernels' widths (plan_charge.hpp is CUDA-free for its test)
 static_assert(kPlanBatchRows == kBatchRows && kPlanSlotRows == kDecodeRows, "plan_charge.hpp follows kernels.hpp");
 namespace {
-constexpr uint64_t kGiB = 1ull << 30;
-constexpr uint64_t kMiB = 1ull << 20;
-// The loan's uploads queued after one decode window: well under a window's time on the bus, so they overlap decode.
-constexpr uint64_t kLoanBytesPerWindow = 192 * kMiB;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
-constexpr int kTypeBF16 = 30;
-constexpr uint64_t kQ8Row = (uint64_t) kWidth / 32 * 34;   // bytes of a Q8_0 row of the hidden width
 // what each session needs beside its caches (its logits, its windows' graphs) and what the card keeps free for the
 // kernels' modules and the driver; what the sessions share once is charged by shared_bytes, whose fixed part and
 // batch-width slab come from plan_charge.hpp
 constexpr uint64_t kSessionMargin = 12 * kMiB;   // a session's small buffers and the allocator's rounding
-constexpr uint64_t kCardSpare = 1024 * kMiB;
-// a batch window's graph on the main card (its kernel nodes): a batch of slots keeps up to BatchShared::kGraphs of them,
-// instantiated as compositions come, so the plan holds them beside the KV pool
-constexpr uint64_t kBatchGraphBytes = kBatchGraphMiB * kMiB;
-uint64_t batch_graphs_bytes(int n_sess) { return n_sess > 1 ? kBatchGraphBytes * model::BatchShared::kGraphs : 0; }
-// with --vram-reserve-mib: what loads after the copies are placed (kernels at their first launch, the windows' graphs),
-// kept free beside the reserve until that much has loaded
-constexpr uint64_t kLateRoom = 256 * kMiB;
-// free VRAM below which the driver pages GPU memory
-uint64_t driver_floor() { return (platform::gpu_memory_pages() ? 256 : 128) * kMiB; }
-
-// A log line that cannot be written (out of host memory) is left out: the placement step it reports stands.
-template <class F>
-void quiet(F&& f) noexcept {
-    try {
-        f();
-    } catch (...) {
-    }
-}
 
 // The fused projection rows of a layer: tensor suffix, first row, rows, needed on a full layer only.
 struct ProjPart {
@@ -94,25 +77,6 @@ constexpr ProjPart kProjParts[] = {
     {"attn_v.weight", kRowV, 1024, false},       {"attn_v_conv_proj.weight", kRowV + kOffTaps, 32, true},
 };
 const char* const kStreamNames[kStreams] = {"q", "k", "v", "ffn"};
-// A blob's stride on the card: whole blocks of its gate/up type and of its down type, and 16 bytes, so a kernel can read
-// each expert's blocks in place (a layer's two types may differ: IQ gate/up over Q2_0 or IQ4_NL down).
-uint64_t expert_stride(int gu_type, int d_type, uint64_t blob) {
-    uint64_t unit = 16;
-    for (int t : {gu_type, d_type}) unit = std::lcm(unit, (uint64_t) ggml_type_size((ggml_type) t));
-    return (blob + unit - 1) / unit * unit;
-}
-}  // namespace
-
-namespace {
-// The cached keys and values of one visit of layer `layer` for `context` positions (a sliding-window layer: its ring).
-// Under --kv nvfp4, the fixed-size sliding-window rings stay in FP8 while the context-scaling full visits use NVFP4.
-uint64_t visit_cache_bytes(const Geometry& g, int layer, int64_t context, bool fp8, bool int8, bool nvfp4 = false) {
-    const bool swa = g.swa[(size_t) layer];
-    const bool use_fp8 = fp8 || (nvfp4 && swa);
-    const bool use_nvfp4 = nvfp4 && !swa;
-    const uint64_t per_pos = 2ull * kKvHeads * kv_cache_row_bytes(use_fp8, int8, use_nvfp4);
-    return per_pos * (uint64_t) visit_cells(swa, (int64_t) g.window, context);
-}
 }  // namespace
 
 uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4, int cut, int card) {
@@ -139,11 +103,29 @@ uint64_t session_ring_bytes(const Geometry& g, int64_t context, bool fp8, bool i
 }
 
 uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut, int card) {
-    const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) positions;
+    const uint64_t cells = (uint64_t) positions * (g.hierarchical ? zha::summary_step(kKvHeads) : kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4));
     uint64_t n = 0;
     for (const Visit& v : g.visits)
         if (!g.swa[(size_t) v.layer] && (cut > 0 && v.layer >= cut ? 1 : 0) == card) n += 2 * ((cells + gran - 1) / gran * gran);
     return n;
+}
+
+core::KvFloorShape kv_floor_shape(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut, int card,
+                                  int slots, const std::string& label) {
+    const uint64_t ring = session_ring_bytes(g, context, fp8, int8, nvfp4, cut, card);
+    core::KvFloorShape s;
+    s.label = label;
+    s.plan.slots = std::max(slots, 1);
+    s.plan.context = context;
+    s.plan.conv = [=](int64_t positions) { return pool_bytes(g, positions, fp8, int8, nvfp4, gran, cut, card) + ring; };
+    return s;
+}
+
+std::string floor_fit_refusal(int64_t floor, const core::KvFloorShape& shape, int64_t fit) {
+    if (fit < 0)
+        return core::refuse_settings("--max-running " + std::to_string(shape.plan.slots) + " with --max-context " + std::to_string(shape.plan.context) +
+                                     " does not fit even without a KV floor; lower --max-running or --max-context");
+    return core::kv_floor_refusal(floor, {{shape.label, shape.plan, shape.plan.bytes(fit)}});
 }
 
 uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, int sessions) {
@@ -167,10 +149,7 @@ InklingModel::~InklingModel() {
         cudaFree(p);
     }
     if (!peer_bufs_.empty()) cudaSetDevice(device_);
-    for (const auto& [d, p] : dev_) {
-        core::OnDevice on(d);
-        cudaFree(p);
-    }
+    for (void* p : dev_) cudaFree(p);
     for (size_t g = 0; g < copy_maps_.size(); ++g) core::vmm::unmap(copies_va_ + g * copy_lay_.gran, copy_lay_.gran, copy_maps_[g]);
     if (copies_va_) core::vmm::release_range(copies_va_, copy_reserved_);
     if (loan_stage_) {
@@ -178,24 +157,11 @@ InklingModel::~InklingModel() {
         core::vmm::release_range(loan_stage_, loan_stage_bytes_);
     }
     if (loan_addr_) cudaFreeHost(loan_addr_);
-    release_expert_pages();
+    release_expert_ranges();
+    for (unsigned long long h : staging_) core::vmm::release(h);
+    if (spill_host_) (void) free_spill_host(spill_host_, spill_host_pinned_);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
-}
-
-void InklingModel::release_expert_pages() {
-    for (const Range& r : ranges_) {
-        if (r.handle) core::vmm::unmap(r.va, r.own, r.handle);
-        core::vmm::unmap_only(r.va + r.own, r.bytes - r.own);
-        core::vmm::release_range(r.va, r.bytes);
-    }
-    for (unsigned long long h : staging_) core::vmm::release(h);
-    if (spill_mapping_) core::vmm::free_host(spill_host_, spill_mapping_);
-    else if (spill_host_) cudaFreeHost(spill_host_);
-    ranges_.clear();
-    staging_.clear();
-    spill_host_ = nullptr;
-    spill_mapping_ = 0;
 }
 
 float* InklingModel::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
@@ -211,9 +177,7 @@ float* InklingModel::small(const std::string& name, uint64_t floats, core::LoadP
             err = "out of device memory loading " + name;
             return nullptr;
         }
-        int cur_d = ldev_;
-        (void) cudaGetDevice(&cur_d);
-        dev_.emplace_back(cur_d, p);
+        dev_.push_back(p);
     }
     core::LoadItem it;
     it.file = file;
@@ -238,9 +202,7 @@ uint16_t* InklingModel::small_bf16(const std::string& name, uint64_t values, cor
             err = "out of device memory loading " + name;
             return nullptr;
         }
-        int cur_d = ldev_;
-        (void) cudaGetDevice(&cur_d);
-        dev_.emplace_back(cur_d, p);
+        dev_.push_back(p);
     }
     core::LoadItem it;
     it.file = file;
@@ -261,18 +223,37 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     flags_ = req;
     // one slot's window graphs: a slot beside it counts its own as it takes a conversation (Session::ensure_positions)
     elastic_keep_ = inkling2::elastic_keep(1, batch_graphs_bytes(std::max(req.sessions, 1)), driver_floor());
-    if (req.vram_reserve_mib > 0) {
-        const int floor = (int) (driver_floor() / kMiB);
-        if (req.vram_reserve_mib < floor)
-            return {model::Status::Error, "inkling2: --vram-reserve-mib " + std::to_string(req.vram_reserve_mib) + " is below " +
-                                              std::to_string(floor) + " MiB"};
-        spare_ = (uint64_t) req.vram_reserve_mib * kMiB;
+    {
+        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
+                                                                           models::kInkling2Reserve.mib, (int) (driver_floor() / kMiB));
+        program::log_vram_reserve("basalt inkling2", reserve);
+        spare_ = reserve.how == program::VramReserve::How::Default ? 0 : (uint64_t) reserve.mib * kMiB;   // (0: each step's own default)
     }
     cudaGetDevice(&device_);
     ldev_ = device_;
     fp8_ = req.kv == "fp8";
     nvfp4_ = req.kv == "nvfp4";
+    pack_.geo.hierarchical = req.kv == "zha";
     const Geometry& g = pack_.geo;
+    if (g.hierarchical) {
+        if (req.sessions > 1 || req.gpus.cards.size() > 1 || req.spec > 0 || req.draft)
+            return {model::Status::Error, "--kv zha needs one session, one GPU and --spec 0"};
+        const int64_t length = req.max_context > 0 ? req.max_context : kDefaultContext;
+        int slots = 0, layers = 0;
+        for (const auto& v : g.visits) {
+            slots = std::max(slots, v.slot + 1);
+            if (!g.swa[v.layer]) ++layers;
+        }
+        if (length > g.context_length && g.context_length > 0)
+            return {model::Status::Error, "--kv zha: requested context exceeds the pack limit"};
+        bool known = false;
+        const uint64_t available = platform::ram_budget(&known);
+        const uint64_t budget = known ? available : UINT64_MAX;
+        if (!hierarchy_.init(true, kKvHeads, slots, layers, length, budget, err))
+            return {model::Status::Error, "inkling2: " + err};
+        basalt::log::info("basalt inkling2", "experimental ZHA: %llu MiB mapped INT8 leaves, %d global layers, approximate attention",
+                          (unsigned long long) ((2ull * layers * length * zha::row_bytes(true, kKvHeads)) >> 20), layers);
+    }
     desc_.arch = "inkling2";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
@@ -292,25 +273,26 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     auto device_buf = [&](uint64_t bytes) -> uint8_t* {
         void* p = nullptr;
         if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
-        int cur_d = device_;
-        (void) cudaGetDevice(&cur_d);
-        dev_.emplace_back(cur_d, p);
+        dev_.push_back(p);
         return static_cast<uint8_t*>(p);
     };
     const uint64_t n_embd = (uint64_t) g.n_embd, n_vocab = (uint64_t) g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card
+    // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
+    // e.g. under WSL2's ~1 GiB pinned budget)
     {
         const TensorRef* t = pack_.find("token_embd.weight");
         if (!t || t->type != kTypeBF16 || t->bytes != n_vocab * n_embd * 2) return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
-        if (cudaHostAlloc((void**) &embd_host_, t->bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
-            return fail("cannot pin the token embedding's host memory");
-        if (cudaHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != cudaSuccess) return fail("cannot map the token embedding");
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
         it.bytes = t->bytes;
-        it.host = reinterpret_cast<uint8_t*>(embd_host_);
+        core::MappedTable embd;
+        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt inkling2", "the token embedding",
+                                        [&](uint64_t b) { return device_buf(b); }, embd, err))
+            return fail(err);
+        embd_host_ = static_cast<uint16_t*>(embd.host);
+        embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
     }
     // the head: the pack's BF16 rows rounded to Q8_0 as they load
@@ -349,9 +331,9 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             return fail("out of device memory loading the loop's message queries");
     }
     // A pack converted with --trunk bf16 carries the fused projections in BF16. The pack says so itself — the probe is
-    // the first layer's q rows — and decode may then read them as they are (session.cpp), while every other path keeps
+    // the first layer's q rows — and decode may then read them as they are (session_forward.cpp), while every other path keeps
     // the Q8_0 copy the loader rounds from the same tensor.
-    trunk_bf16_ = pack_trunk_bf16();
+    trunk_bf16_ = trunk_bf16(pack_);
     if (trunk_bf16_) log::info("basalt inkling2", "trunk: BF16 in the pack, decode reads it as BF16");
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];
@@ -457,6 +439,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         }
         // the experts' layout; they load once the context has said how many stay on the card
         const ExpertLayer& el = pack_.experts[(size_t) l];
+        const bool iq_gu = el.gu_type == GGML_TYPE_IQ1_S || el.gu_type == GGML_TYPE_IQ2_XXS ||
+                           el.gu_type == GGML_TYPE_IQ2_XS || el.gu_type == GGML_TYPE_IQ2_S;
+        if ((el.gu_type == GGML_TYPE_NVFP4) != (el.d_type == GGML_TYPE_NVFP4) &&
+            !(iq_gu && el.d_type == GGML_TYPE_NVFP4))
+            return fail("layer " + std::to_string(l) + ": prefill requires NVFP4 on all three projections, "
+                        "or an IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S gate/up with NVFP4 down");
         if (!basalt::kernels::native_expert_supported(el.gu_type, el.d_type, g.n_embd, g.n_ff_exp))
             return fail("layer " + std::to_string(l) + ": no grouped expert kernels for gate/up type " +
                         std::to_string(el.gu_type) + ", down type " + std::to_string(el.d_type));
@@ -468,7 +456,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     ldev_ = device_;
     cudaSetDevice(device_);
     fp8_ = req.kv == "fp8";
-    int8_ = req.kv == "int8";
+    int8_ = req.kv == "int8" || g.hierarchical;
     nvfp4_ = req.kv == "nvfp4";
     // DSPARK HOOK: the drafter's weights (none with --spec 1), before the context is sized from what the weights leave
     if (req.spec >= 2)
@@ -503,37 +491,57 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // less what the image encoder staged on the card (its kernels' modules, capped at a quarter of the card's spare)
         const uint64_t spare_base = spare_ ? spare_ : kCardSpare;
         const uint64_t spare = spare_base > vision_modules ? spare_base - vision_modules : 0;   // [vision]
-        const int n_sess = std::max(req.sessions, 1);
+        // the slots: --max-running's count, fewer when the card cannot hold them beside one conversation of the whole context
+        int n_sess = std::max(req.sessions, 1);
         if (!core::vmm::supported()) return fail("the KV pool needs virtual memory management, which this card does not offer");
         const uint64_t gran = core::vmm::granularity();
         // DSPARK HOOK: a session's drafter beside its own buffers, its full layers' cells in the main card's pool
         // with the pool a session's rings are a fixed region of it (ring_on), mapped while it holds a conversation
-        const auto ring_on = [&](int c) { return req.kv_pool ? session_ring_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) : 0; };
+        const auto ring_on = [&](int c) { return session_ring_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c); };
         const auto own_on = [&](int c) {
             return session_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) - ring_on(c) + (c == 0 && dspark_ ? dspark_session_bytes(pack_) : 0);
         };
         // a pool of `positions` positions of one session (its granules rounded as `round` says)
         const auto one_on = [&](int c, int64_t positions, uint64_t round) {
-            return pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c) + (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, int8_) : 0);
+            return pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c) + (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, drafter_int8()) : 0);
         };
         // the least pool: one session at the whole context with its rings (the pool takes what is left after the experts, and
         // the card's idle room holds expert copies that give way as caches grow; a conversation beyond the pool waits for room
-        // or is refused); with --kv-pool off every session holds the whole context
-        const auto pool_at = [&](int c, int64_t positions) {
-            return req.kv_pool ? one_on(c, positions, gran) + ring_on(c) : (uint64_t) n_sess * one_on(c, positions, gran);
+        // or is refused)
+        const auto pool_at = [&](int c, int64_t positions) { return one_on(c, positions, gran) + ring_on(c); };
+        // --kv-pool full|N: the floor held from start (card c's pages, kv_floor_shape), which the pool is at least; it is
+        // sized for the slots asked
+        const auto held_shape = [&](int c) {
+            return kv_floor_shape(g, want, fp8_, int8_, nvfp4_, gran, cut_, c, std::max(req.sessions, 1),
+                                  cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string());
         };
-        const auto pool_on = [&](int c) { return pool_at(c, want); };
+        // The drafter backs its own pages, but charges the same pool as the target.
+        // Budget both for every promised slot. Only target pages belong in the reservoir.
+        const auto floor_shape = [&](int c) {
+            auto shape = held_shape(c);
+            shape.plan.conv = [&, c](int64_t positions) { return pool_at(c, positions); };
+            return shape;
+        };
+        int64_t floor_tok = req.kv_floor;   // the floor the placement is sized for (floor_fit below tries smaller ones)
+        const auto floor_on = [&](int c) { return core::kv_floor_size(floor_tok, n_sess, want, floor_shape(c).plan.conv); };
+        const auto pool_on = [&](int c) { return std::max(pool_at(c, want), floor_on(c)); };
+        // Q8 block buffers the drafter holds until attach() -> finish() folds them to NVFP4 planes. Counted only without a KV
+        // floor (floor_tok == 0): plan() then maps no pool pages before finish().
+        const auto reclaim_on = [&](int c) -> uint64_t {
+            return c == 0 && dspark_ && floor_tok == 0 ? dspark_->fold_reclaim_bytes() : 0;
+        };
         // a position's bytes in card c's pool, granules aside
         const auto per_on = [&](int c) { return one_on(c, 2, 1) - one_on(c, 1, 1); };
-        const uint64_t shared = shared_bytes(g, dspark_ != nullptr, true, n_sess);
         // what card c keeps beside its pool: the sessions' own buffers, what they share and the spare
         const auto kept_on = [&](int c) {
             return own_on(c) * (uint64_t) n_sess +
-                   (c == 0 ? shared + batch_graphs_bytes(n_sess) + spare : shared_bytes(g, false, false, n_sess) + kCardSpare);
+                   (c == 0 ? shared_bytes(g, dspark_ != nullptr, true, n_sess) + batch_graphs_bytes(n_sess) + spare
+                           : shared_bytes(g, false, false, n_sess) + kCardSpare);
         };
+        // the pool's least is one conversation of the whole context; a floor past what is left is hold_kv_floor's refusal
         const auto size_pool = [&](int c, uint64_t free_b) -> model::Result {
             const uint64_t kept = kept_on(c);
-            const uint64_t least = pool_on(c);
+            const uint64_t least = pool_at(c, want);
             if (free_b < kept + least) {
                 const uint64_t per = per_on(c);
                 const uint64_t room = free_b > kept ? free_b - kept : 0;
@@ -545,16 +553,39 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                                   (fp8_ || int8_ || nvfp4_ ? ")" : "; --kv fp8 halves a position's bytes)")};
             }
             kv_pool_[c].pool.set_budget(free_b - kept);
+            if (floor_tok != 0) {
+                core::OnDevice here(card_device(c));
+                std::string e;
+                if (floor_on(c) > free_b - kept) {
+                    auto shape = floor_shape(c);
+                    shape.plan.slots = n_sess;
+                    return {model::Status::Error, core::kv_floor_refusal(floor_tok, {{shape.label, shape.plan, free_b - kept}})};
+                }
+                if (!core::hold_kv_floor(kv_pool_[c], floor_tok, held_shape(c), kv_pool_[c].pool.budget(), e)) return {model::Status::Error, e};
+            }
             return {};
         };
         if (cut_ > 0) {   // the layer split: each card holds its layers' experts (no spill), checked once they are placed
             if (req.expert_cache > 0) return fail("--expert-cache takes one card; the layer split keeps every expert on its card");
             if (model::Result r = load_experts(reads, file, experts); !r.ok()) return r;
+            std::array<uint64_t, 2> fb{};
             for (int c = 0; c < 2; ++c) {
                 cudaSetDevice(card_device(c));
-                size_t fb = 0, tb = 0;
-                basalt::core::gpu_spendable_mem_info(&fb, &tb);
-                if (model::Result r = size_pool(c, fb); !r.ok()) {
+                size_t f = 0, tb = 0;
+                basalt::core::gpu_mem_info(&f, &tb);
+                fb[(size_t) c] = f;
+            }
+            cudaSetDevice(device_);
+            // a floor past either card's room is refused with the count both cards hold, once the context itself fits
+            if (req.kv_floor != 0 && fb[0] >= kept_on(0) + pool_at(0, want) && fb[1] >= kept_on(1) + pool_at(1, want)) {
+                std::vector<model::KvFloorAt> rooms;
+                for (int c = 0; c < 2; ++c) rooms.push_back({floor_shape(c), fb[(size_t) c] - kept_on(c)});
+                std::vector<model::KvFloorLaid> laid;
+                if (const std::string e = model::plan_kv_floor(req.kv_floor, rooms, laid); !e.empty()) return {model::Status::Error, e};
+            }
+            for (int c = 0; c < 2; ++c) {
+                cudaSetDevice(card_device(c));
+                if (model::Result r = size_pool(c, fb[(size_t) c] + reclaim_on(c)); !r.ok()) {
                     cudaSetDevice(device_);
                     return r;
                 }
@@ -566,7 +597,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // go to RAM, just enough (spill.hpp). --expert-cache N keeps at most N on the card (a diagnostic).
         {
             size_t free_b = 0, total_b = 0;
-            basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
+            if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
+                return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
             std::vector<uint64_t> stride;
             for (const LayerWeights& w : layers_) stride.push_back(w.expert_stride);
             const bool vmm = core::vmm::supported();
@@ -583,20 +615,145 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 resident.push_back(vg ? (eb + past + vg - 1) / vg * vg : eb + past);
                 full += resident.back();
             }
-            const uint64_t required = kept_on(0) + pool_on(0);
-            const uint64_t want_b = full + required + (vmm ? vmm_margin(pool_on(0)) : 0);
-            uint64_t short_b = want_b > free_b ? want_b - free_b : 0;
-            basalt::log::info("basalt inkling2", "card plan: %.2f GiB free; experts %.2f GiB, the slots' own %.2f GiB (%.1f MiB each), "
-                              "shared and spare %.2f GiB, the least pool %.2f GiB",
-                              (double) free_b / (double) kGiB, (double) full / (double) kGiB,
-                              (double) (own_on(0) * (uint64_t) n_sess) / (double) kGiB, (double) own_on(0) / (double) kMiB,
-                              (double) (kept_on(0) - own_on(0) * (uint64_t) n_sess) / (double) kGiB, (double) pool_on(0) / (double) kGiB);
+            // include the margin for tables, maps and driver rounding before deciding whether anything must spill: it
+            // follows the bytes the pool backs, so a small run is not charged a big card's figure
+            const auto short_now = [&] {
+                const uint64_t want_b = full + kept_on(0) + pool_on(0) + (vmm ? vmm_margin(pool_on(0)) : 0);
+                const uint64_t avail_b = free_b + reclaim_on(0);
+                return want_b > avail_b ? want_b - avail_b : 0;
+            };
             const int64_t keep = req.expert_cache > 0 ? req.expert_cache : -1;
             std::vector<std::pair<int32_t, int32_t>> rank;
             std::vector<int> visits((size_t) g.n_layers, 0);
             for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
-            const auto place = [&]() -> model::Result {
-                if (!vmm) return fail("the experts do not fit beside the context and this card has no virtual memory management");
+            if (vmm && (short_now() > 0 || keep >= 0) && !req.expert_profile.empty()) {
+                uint64_t pb = 0;
+                int64_t slots = 0;
+                if (!platform::file_size(req.expert_profile, pb) ||
+                    !core::read_expert_profile(core::FileRange{req.expert_profile, 0, pb}, g.n_layers, g.n_expert, rank, slots, err))
+                    return fail("expert profile " + req.expert_profile + ": " + err);
+            }
+            // one conversation of the whole context comes first and the slots past it take what is left, as vLLM admits by
+            // free blocks under max_num_seqs: the most slots, up to the asked count, whose own buffers and shared batch
+            // buffers fit beside it with the experts that must leave in RAM. A start that fits one slot never fails for more.
+            const auto fits = [&](int n) {
+                n_sess = n;
+                const uint64_t need = short_now();
+                if (need == 0) return true;
+                SpillPlan probe;
+                std::string probe_err;
+                return vmm && plan_spill(g.n_layers, g.n_expert, stride, vg, rank, need, keep, probe, probe_err, visits, resident);
+            };
+            const int asked = n_sess;
+            // the floor's refusal beside `slots` slots: the largest count of tokens whose floor fits them, the experts spilled
+            // as far as they go (floor_fit); the floor asked is put back
+            const auto floor_refusal = [&](int slots) -> model::Result {
+                const int64_t kept_floor = floor_tok;
+                core::KvFloorShape shape = floor_shape(0);
+                shape.plan.slots = slots;
+                const int64_t fit = floor_fit(shape, [&](int64_t count) { return floor_tok = count, fits(slots); });
+                floor_tok = kept_floor;
+                n_sess = slots;
+                return {model::Status::Error, floor_fit_refusal(req.kv_floor, shape, fit)};
+            };
+            if (asked > 1 && !fits(asked)) {
+                int lo = 1, hi = asked - 1;   // the most that fit; 1 when none past the first does (that start's own error)
+                while (lo < hi) {
+                    const int mid = lo + (hi - lo + 1) / 2;
+                    if (fits(mid)) lo = mid;
+                    else hi = mid - 1;
+                }
+                // a floor is never cut with the slots: one that would hold less on fewer slots (full, or more tokens than
+                // they hold) is refused with the numbers for the slots asked
+                if (req.kv_floor != 0 && core::kv_floor_size(req.kv_floor, lo, want, floor_shape(0).plan.conv) <
+                                             core::kv_floor_size(req.kv_floor, asked, want, floor_shape(0).plan.conv))
+                    return floor_refusal(asked);
+                if (fits(lo))
+                    basalt::log::warn("basalt inkling2", "slots: %d of the %d --max-running allows fit beside one conversation of "
+                                      "--max-context %lld on CUDA%d; the rest are not made",
+                                      lo, asked, (long long) want, device_);
+                n_sess = lo;
+            }
+            n_sess = std::max(n_sess, 1);
+            flags_.sessions = n_sess;   // sessions(): the slots made
+            elastic_keep_ = inkling2::elastic_keep(1, batch_graphs_bytes(n_sess), driver_floor());
+            const bool adaptive = keep < 0 && req.gpus.mode == program::GpuMode::One && req.gpus.cards.size() <= 1 && vmm;
+            uint64_t short_b = short_now();
+            const size_t first_buffer = dev_.size();
+            for (int attempt = 0;; ++attempt) {
+                basalt::log::info("basalt inkling2", "card plan: %.2f GiB free; experts %.2f GiB, the slots' own %.2f GiB (%.1f MiB each), "
+                                  "shared and spare %.2f GiB, the least pool %.2f GiB",
+                                  (double) free_b / (double) kGiB, (double) full / (double) kGiB,
+                                  (double) (own_on(0) * (uint64_t) n_sess) / (double) kGiB, (double) own_on(0) / (double) kMiB,
+                                  (double) (kept_on(0) - own_on(0) * (uint64_t) n_sess) / (double) kGiB, (double) pool_on(0) / (double) kGiB);
+                if (short_b > 0 || keep >= 0) {
+                    if (!vmm) return fail("the experts do not fit beside the context and this card has no virtual memory management");
+                    if (!plan_spill(g.n_layers, g.n_expert, stride, vg, rank, short_b, keep, spill_, err, visits, resident)) {
+                        // a floor that the context alone does not need: its own refusal
+                        if (req.kv_floor != 0 && floor_on(0) > pool_at(0, want)) return floor_refusal(n_sess);
+                        // say what would fit: with every expert in RAM the card keeps the staging and the slots, and the pool
+                        // and its margin must fit what is left
+                        const uint64_t kept = kept_on(0);
+                        const uint64_t avail_b = free_b + reclaim_on(0);
+                        const uint64_t room = avail_b > kept + spill_.device ? avail_b - kept - spill_.device : 0;
+                        const int64_t step = 1024;
+                        const int64_t fits = fit_context(want, room, step, [&](int64_t positions) { return pool_at(0, positions); });
+                        std::string hint = " (--max-context " + std::to_string(want) + ")";
+                        if (fits >= step && fits < want) hint += "; --max-context " + std::to_string(fits) + " fits";
+                        return fail(err + hint);
+                    }
+                    has_spill_ = spill_.any();
+                    if (has_spill_) {
+                        heat_.start((size_t) g.n_layers * g.n_expert, g.n_expert, spill_.ram, visits);
+                        uint64_t ram = 0;
+                        for (int l = 0; l < g.n_layers; ++l) ram += (uint64_t) spill_.n_spill[(size_t) l] * stride[(size_t) l];
+                        basalt::log::info("basalt inkling2",
+                                          "experts: %lld of %lld in RAM (%.2f GiB, the least routed%s), %.2f GiB on the card with %.0f MiB of "
+                                          "prompt staging, so --max-context %lld fits",
+                                          (long long) spill_.spilled, (long long) g.n_layers * g.n_expert, (double) ram / (double) kGiB,
+                                          rank.empty() ? ", no profile" : " by the profile", (double) spill_.device / (double) kGiB,
+                                          (double) spill_.staging / (double) kMiB, (long long) want);
+                    }
+                }
+                if (req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() > 1) {   // the second card takes the hottest of what spilled
+                    if (!peer_open(req.gpus, err)) return {model::Status::Error, err};
+                    int64_t held = 0;
+                    for (int n : peer_n_) held += n;
+                    basalt::log::info("basalt inkling2", "gpu-mode peer: %lld of the %lld experts in RAM are on CUDA%d (%.2f GiB), %lld stay on the CPU",
+                                      (long long) held, (long long) spill_.spilled, peer_->device(), (double) peer_bytes_ / (double) kGiB,
+                                      (long long) (spill_.spilled - held));
+                }
+                compute_prefill_arena_();
+                if (!adaptive) {
+                    if (model::Result r = load_experts(reads, file, experts); !r.ok()) return r;
+                    if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
+                        return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
+                    if (model::Result r = size_pool(0, free_b + reclaim_on(0)); !r.ok()) return r;
+                    break;
+                }
+                core::LoadPlan expert_reads;
+                const int expert_file = expert_reads.file_fd(fd_);
+                if (model::Result r = load_experts(expert_reads, expert_file, experts); !r.ok()) return r;
+                if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
+                    return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
+                const model::Result budget = size_pool(0, free_b + reclaim_on(0));
+                if (budget.ok()) {
+                    reads.append(expert_reads);
+                    break;
+                }
+                if (attempt == 3) return budget;
+                const uint64_t need_b = kept_on(0) + pool_on(0), avail_b = free_b + reclaim_on(0);
+                const uint64_t shortfall = need_b > avail_b ? need_b - avail_b : 0;
+                short_b = retry_spill_need(full, has_spill_ ? spill_.device : full, shortfall, pool_on(0));
+                basalt::log::warn("basalt inkling2",
+                                  "startup placement: %llu MiB short beside the requested context; replanning fixed experts (%d/3)",
+                                  (unsigned long long) ((shortfall + kMiB - 1) / kMiB), attempt + 1);
+                expert_reads = {};
+                if (model::Result r = discard_start_experts(first_buffer); !r.ok()) return r;
+                experts = 0;
+                if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
+                    return fail(std::string("cannot read the card's memory after cleanup: ") + cudaGetErrorString(e));
+                short_b = std::max(short_b, short_now());
                 if (rank.empty() && !req.expert_profile.empty()) {
                     uint64_t pb = 0;
                     int64_t slots = 0;
@@ -604,73 +761,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                         !core::read_expert_profile(core::FileRange{req.expert_profile, 0, pb}, g.n_layers, g.n_expert, rank, slots, err))
                         return fail("expert profile " + req.expert_profile + ": " + err);
                 }
-                if (!plan_spill(g.n_layers, g.n_expert, stride, vg, rank, short_b, keep, spill_, err, visits, resident)) {
-                    // say what would fit: with every expert in RAM the card keeps the staging and the slots, and the pool
-                    // and its margin must fit what is left
-                    const uint64_t kept = kept_on(0);
-                    const uint64_t room = free_b > kept + spill_.device ? free_b - kept - spill_.device : 0;
-                    const int64_t step = 1024;
-                    const int64_t fits = fit_context(want, room, step, [&](int64_t positions) { return pool_at(0, positions); });
-                    std::string hint = " (--max-context " + std::to_string(want) + ")";
-                    if (fits >= step && fits < want) hint += "; --max-context " + std::to_string(fits) + " fits";
-                    return fail(err + hint);
-                }
-                has_spill_ = spill_.any();
-                if (has_spill_) {
-                    uint64_t ram = 0;
-                    for (int l = 0; l < g.n_layers; ++l) ram += (uint64_t) spill_.n_spill[(size_t) l] * stride[(size_t) l];
-                    basalt::log::info("basalt inkling2",
-                                      "experts: %lld of %lld in RAM (%.2f GiB, the least routed%s), %.2f GiB on the card with %.0f MiB of "
-                                      "prompt staging, targeting --max-context %lld",
-                                      (long long) spill_.spilled, (long long) g.n_layers * g.n_expert, (double) ram / (double) kGiB,
-                                      rank.empty() ? ", no profile" : " by the profile", (double) spill_.device / (double) kGiB,
-                                      (double) spill_.staging / (double) kMiB, (long long) want);
-                }
-                return {};
-            };
-            if (short_b > 0 || keep >= 0) {
-                if (auto r = place(); !r.ok()) return r;
             }
-            if (req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() > 1) {   // the second card takes the hottest of what spilled
-                if (!peer_open(req.gpus, err)) return {model::Status::Error, err};
-                int64_t held = 0;
-                for (int n : peer_n_) held += n;
-                basalt::log::info("basalt inkling2", "gpu-mode peer: %lld of the %lld experts in RAM are on CUDA%d (%.2f GiB), %lld stay on the CPU",
-                                  (long long) held, (long long) spill_.spilled, peer_->device(), (double) peer_bytes_ / (double) kGiB,
-                                  (long long) (spill_.spilled - held));
-            }
-            // The driver may debit more than the requested backing (notably WDDM VMM mappings).
-            // Measure before publishing any read destinations. Only an unshared tier may be resized here.
-            const size_t fixed_buffers = dev_.size();
-            for (int pass = 0; ; ++pass) {
-                core::LoadPlan tier;
-                const int tier_file = tier.file_fd(fd_);
-                experts = 0;
-                if (auto r = load_experts(tier, tier_file, experts); !r.ok()) return r;
-                size_t left = 0;
-                if (core::gpu_spendable_mem_info(&left, &total_b) != cudaSuccess) return fail("cannot size the KV pool after expert mapping");
-                if (left >= required || pass || peer_ || !vmm) {
-                    if (auto r = size_pool(0, left); !r.ok()) return r;
-                    reads.append(tier);
-                    break;
-                }
-                const uint64_t paid = has_spill_ ? spill_.device : full;
-                const uint64_t deficit = required - left;
-                short_b = full - std::min(full, paid) + deficit + vmm_margin(paid) + core::pin_mapping_bytes(full);
-                basalt::log::info("basalt inkling2", "expert mapping left %llu MiB less than required; replanning RAM spill before reads",
-                                  (unsigned long long) (deficit >> 20));
-                if (cudaDeviceSynchronize() != cudaSuccess) return fail("cannot settle expert mappings");
-                while (dev_.size() > fixed_buffers) {
-                    const auto [d, p] = dev_.back();
-                    dev_.pop_back();
-                    core::OnDevice on(d);
-                    cudaFree(p);
-                }
-                release_expert_pages();
-                if (auto r = place(); !r.ok()) return r;
-            }
-            if (has_spill_) heat_.start((size_t) g.n_layers * g.n_expert, g.n_expert, spill_.ram, visits);
-            compute_prefill_arena_();
         }
         ctx_ = want;
         }
@@ -680,11 +771,6 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             return fail("out of device memory for the sampler's list (" + std::to_string(kernels::sampler_wide_bytes((int) g.n_vocab) >> 20) +
                         " MiB)");
         for (int c = 0; c < cards(); ++c)
-            if (!req.kv_pool)
-                basalt::log::info("basalt inkling2", "KV%s: each of the %d slot%s holds its own %lld positions (--kv-pool off)",
-                                  cards() > 1 ? (" on CUDA" + std::to_string(card_device(c))).c_str() : "", n_sess, n_sess == 1 ? "" : "s",
-                                  (long long) want);
-            else
             {
                 // the positions a slot backs when `slots` slots back as many and the rest one granule each, the caches'
                 // granules counted whole (each grow maps a granule of every cache, the drafter's rings too)
@@ -706,848 +792,17 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                   reach(1));
             }
     }
-    basalt::log::info("basalt inkling2", "weights on the GPU: dense %.2f GiB, experts %.2f GiB; the embedding in host memory (%.2f GiB)",
+    basalt::log::info("basalt inkling2", "weights on the GPU: dense %.2f GiB, experts %.2f GiB; the embedding in %s (%.2f GiB)",
                       (double) dense / (double) kGiB, (double) experts / (double) kGiB,
+                      embd_host_ ? "host memory" : "VRAM",
                       (double) (n_vocab * n_embd * 2) / (double) kGiB);
     model::Result r;
-    for (int i = 0; r.ok() && i < std::max(req.sessions, 1); ++i) {
+    for (int i = 0; r.ok() && i < this->sessions(); ++i) {
         std::unique_ptr<model::ModelSession> s = make_session(*this, err);
         if (!s) r = {model::Status::Error, "inkling2: " + err};
         else sessions.push_back(std::move(s));
     }
     return r;
-}
-
-model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64_t& experts) {
-    const core::OnDevice restore(device_);
-    const Geometry& g = pack_.geo;
-    auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
-    auto device_buf = [&](uint64_t bytes) -> uint8_t* {
-        void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
-        int cur_d = device_;
-        (void) cudaGetDevice(&cur_d);
-        dev_.emplace_back(cur_d, p);
-        return static_cast<uint8_t*>(p);
-    };
-    const uint64_t gran = spill_.any() ? core::vmm::granularity() : 0;
-    if (spill_.any()) {
-        copy_.assign((size_t) g.n_layers * g.n_expert, nullptr);
-        layer_copies_.assign((size_t) g.n_layers, 0);
-    }
-    // the RAM copies, every spilled layer's in slot order, and the staging their ranges share
-    std::vector<uint64_t> host_at((size_t) g.n_layers, 0);
-    spill_arena_.assign((size_t) g.n_layers, nullptr);
-    if (spill_.any()) {
-        uint64_t host = 0;
-        for (int l = 0; l < g.n_layers; ++l) {
-            host_at[(size_t) l] = host;
-            host += (uint64_t) spill_.n_spill[(size_t) l] * layers_[(size_t) l].expert_stride;
-        }
-        // WDDM can charge portable host allocations against the card's working set. Prefer the same
-        // explicitly system-backed pages as the resident expert tier when only one device reads them.
-        if constexpr (platform::kPreferHostVmm) {
-            if (!peer_) spill_host_ = core::vmm::alloc_host(host, spill_mapping_);
-        }
-        if (!spill_host_ && cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable) != cudaSuccess)
-            return fail("cannot pin " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card");
-        std::memset(spill_host_, 0, host);
-        size_t free_after_pin = 0, total = 0;
-        if (core::gpu_mem_info(&free_after_pin, &total) == cudaSuccess)
-            basalt::log::info("basalt inkling2", "expert RAM via %s, %llu MiB free on the card before staging",
-                              spill_mapping_ ? "host VMM" : "portable pin", (unsigned long long) (free_after_pin >> 20));
-        for (uint64_t at = 0; at < spill_.staging; at += gran) {
-            const unsigned long long h = core::vmm::create(gran);
-            if (!h) return fail("out of device memory for the experts' prompt staging");
-            staging_.push_back(h);
-        }
-    }
-    const std::vector<int32_t> no_slots;
-    for (int l = 0; l < g.n_layers; ++l) {
-        LayerWeights& w = layers_[(size_t) l];
-        const ExpertLayer& el = pack_.experts[(size_t) l];
-        const uint64_t eb = (uint64_t) g.n_expert * w.expert_stride;
-        std::vector<unsigned long long> table((size_t) g.n_expert);
-        const auto& slot = spill_.slot.empty() ? no_slots : spill_.slot[(size_t) l];
-        const int dev = card_device(card_of(l));   // the layer's card (a spill runs on one card only)
-        cudaSetDevice(dev);
-        if (slot.empty()) {
-            // the prompt path reads the last expert's down rows (n_ff 1152 columns) on to a multiple of 256 values: zeros there
-            const uint64_t past = std::max<uint64_t>(
-                16, std::max(prefill::mmq::read_past_bytes(el.gu_type, g.n_embd),
-                             prefill::mmq::read_past_bytes(el.d_type, g.n_ff_exp)));
-            if (core::vmm::supported() && card_of(l) == 0) {   // a range of its own, so that a picture can borrow its memory (lend_room)
-                const uint64_t vg = core::vmm::granularity();
-                Range r;
-                r.bytes = r.own = (eb + past + vg - 1) / vg * vg;
-                if (!(r.va = core::vmm::reserve(r.bytes))) return fail("cannot reserve the address range of layer " + std::to_string(l) + "'s experts");
-                if (!(r.handle = core::vmm::map(r.va, r.own))) {
-                    core::vmm::release_range(r.va, r.bytes);
-                    return fail("out of device memory loading layer " + std::to_string(l) + "'s experts");
-                }
-                ranges_.push_back(r);
-                w.experts = r.va;
-            } else if (!(w.experts = device_buf(eb + past))) {
-                return fail("out of device memory loading layer " + std::to_string(l) + "'s experts");
-            }
-            if (past) cudaMemset(w.experts + eb, 0, past);
-            if (w.expert_stride == el.blob_bytes) {
-                core::LoadItem it;
-                it.file = file;
-                it.off = pack_.experts_range.offset + el.offset;
-                it.bytes = eb;
-                it.dev = w.experts;
-                it.device = dev;
-                reads.add(it);
-            } else {
-                cudaMemset(w.experts, 0, eb);
-                for (int e = 0; e < g.n_expert; ++e) {
-                    core::LoadItem it;
-                    it.file = file;
-                    it.off = pack_.experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                    it.bytes = el.blob_bytes;
-                    it.dev = w.experts + (uint64_t) e * w.expert_stride;
-                    it.device = dev;
-                    reads.add(it);
-                }
-            }
-            experts += eb;
-            // the experts' addresses, for the plan
-            for (int e = 0; e < g.n_expert; ++e) table[(size_t) e] = (unsigned long long) (w.experts + (uint64_t) e * w.expert_stride);
-        } else {
-            // the kept experts in their own backing, the RAM ones' slots over the shared staging; their blobs in pinned RAM
-            const int keep = g.n_expert - spill_.n_spill[(size_t) l];
-            Range r;
-            r.bytes = (eb + kSlotGuard + gran - 1) / gran * gran;
-            r.own = ((uint64_t) keep * w.expert_stride + gran - 1) / gran * gran;
-            if (!(r.va = core::vmm::reserve(r.bytes))) return fail("cannot reserve the address range of layer " + std::to_string(l) + "'s experts");
-            if (r.own && !(r.handle = core::vmm::map(r.va, r.own))) {
-                core::vmm::release_range(r.va, r.bytes);
-                return fail("out of device memory loading layer " + std::to_string(l) + "'s experts");
-            }
-            for (uint64_t at = r.own; at < r.bytes; at += gran) {
-                if (core::vmm::map_handle(r.va + at, gran, staging_[(size_t) ((at - r.own) / gran)])) continue;
-                core::vmm::unmap_only(r.va + r.own, at - r.own);
-                if (r.handle) core::vmm::unmap(r.va, r.own, r.handle);
-                core::vmm::release_range(r.va, r.bytes);
-                return fail("cannot map the prompt staging under layer " + std::to_string(l) + "'s experts");
-            }
-            ranges_.push_back(r);
-            w.experts = r.va;
-            w.n_spill = spill_.n_spill[(size_t) l];
-            uint8_t* host = spill_host_ + host_at[(size_t) l];
-            w.spill_host = host;
-            spill_arena_[(size_t) l] = host;
-            if (w.expert_stride != el.blob_bytes && r.own) cudaMemset(w.experts, 0, r.own);
-            for (int e = 0; e < g.n_expert; ++e) {
-                const int s = slot[(size_t) e];
-                core::LoadItem it;
-                it.file = file;
-                it.off = pack_.experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                it.bytes = el.blob_bytes;
-                if (s < keep) {
-                    it.dev = w.experts + (uint64_t) s * w.expert_stride;
-                    it.device = device_;
-                    table[(size_t) e] = (unsigned long long) it.dev;
-                } else if (peer_held(l, e)) {   // the second card's slot; the CPU's entry is 0 as for any expert off the card
-                    it.dev = peer_->slot_ptr(peer_slot_[(size_t) l * g.n_expert + e]);
-                    it.device = peer_->device();
-                    table[(size_t) e] = 0;
-                } else {
-                    it.host = host + (uint64_t) (s - keep) * w.expert_stride;
-                    table[(size_t) e] = 0;   // the CPU computes it (cpu_experts.hpp)
-                }
-                reads.add(it);
-            }
-            experts += (uint64_t) keep * w.expert_stride;
-            std::vector<int32_t> by_slot = slot;   // a prompt chunk leaves the second card's experts out (-1)
-            for (int e = 0; e < g.n_expert; ++e)
-                if (peer_held(l, e)) by_slot[(size_t) e] = -1;
-            int32_t* map = reinterpret_cast<int32_t*>(device_buf((uint64_t) g.n_expert * 4));
-            if (!map || basalt::core::device_copy(map, by_slot.data(), (size_t) g.n_expert * 4, cudaMemcpyHostToDevice) != cudaSuccess)
-                return fail("out of device memory loading layer " + std::to_string(l) + "'s expert slots");
-            w.slot_map = map;
-            int32_t* full = reinterpret_cast<int32_t*>(device_buf((uint64_t) g.n_expert * 4));
-            if (!full || basalt::core::device_copy(full, slot.data(), (size_t) g.n_expert * 4, cudaMemcpyHostToDevice) != cudaSuccess)
-                return fail("out of device memory loading layer " + std::to_string(l) + "'s expert slots");
-            w.slot_full = full;
-        }
-        if (!(w.blob_table = reinterpret_cast<unsigned long long*>(device_buf(table.size() * 8))) ||
-            basalt::core::device_copy(w.blob_table, table.data(), table.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess)
-            return fail("out of device memory loading layer " + std::to_string(l) + "'s expert table");
-    }
-    cudaSetDevice(device_);
-    return {};
-}
-
-model::Result InklingModel::plan_cards(const model::LoadRequest& req) {
-    req_ = &req;
-    std::string err;
-    const bool ok = split_open(req.gpus, err);
-    req_ = nullptr;
-    if (!ok) return {model::Status::Error, err};
-    return {};
-}
-
-bool InklingModel::pack_trunk_bf16() const {
-    const TensorRef* probe = pack_.find("blk.0.attn_q.weight");
-    return probe != nullptr && probe->type == kTypeBF16;
-}
-
-model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
-    const model::LoadRequest& req = *req_;
-    const Geometry& g = pack_.geo;
-    // the bytes the share divides: per layer its experts (a split card holds every expert of its layers), its dense rows and
-    // every slot's caches of its visits at the context; per card what it holds whatever its layers (the head is on the main
-    // card already, so its room is what is free now)
-    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
-    const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const bool fp8 = req.kv == "fp8", int8 = req.kv == "int8", nvfp4 = req.kv == "nvfp4";
-    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 1;
-    std::vector<int> visits((size_t) g.n_layers, 0);
-    for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
-    model::SplitSpec s;
-    for (int l = 0; l < g.n_layers; ++l) {
-        const ExpertLayer& el = pack_.experts[(size_t) l];
-        const uint64_t dense = (uint64_t) kProj * kQ8Row + (uint64_t) g.n_embd * (3072 / 32 * 34) +
-                               prefill::q8::scale_plane_bytes(kProjQ, (int64_t) g.n_embd) +
-                               2 * prefill::q8::scale_plane_bytes(kProjKV, (int64_t) g.n_embd) +
-                               prefill::q8::scale_plane_bytes((int64_t) g.n_embd, 3072) +
-                               (pack_trunk_bf16() ? (uint64_t) kProj * (uint64_t) g.n_embd * 2 : 0);   // the trunk's BF16 copy
-        // a sliding-window visit's rings in every slot; a full visit's cells in the card's KV pool, at least one slot at the
-        // whole context or every slot at one granule (with --kv-pool off, every slot at the whole context)
-        const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) want;
-        const uint64_t full = (cells + gran - 1) / gran * gran;
-        const uint64_t kv = g.swa[(size_t) l] ? visit_cache_bytes(g, l, want, fp8, int8, nvfp4) * n_sess
-                                              : 2 * (req.kv_pool ? std::max(full, n_sess * gran) : n_sess * full);
-        s.layer.push_back((uint64_t) g.n_expert * expert_stride(el.gu_type, el.d_type, el.blob_bytes) + dense + (uint64_t) visits[(size_t) l] * kv);
-    }
-    const uint64_t slot_rest = session_bytes(g, want, fp8, int8, nvfp4, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)
-    s.fixed = {kCardSpare + shared_bytes(g, req.spec >= 2, true, n_sess) + batch_graphs_bytes(n_sess) + slot_rest * n_sess +
-                   (req.spec >= 2 ? 1000ull << 20 : 0),
-               kCardSpare + shared_bytes(g, false, false, n_sess) + slot_rest * n_sess};
-    for (const model::GpuCards::Card& card : c.cards) {
-        cudaSetDevice(card.device);
-        size_t free_b = 0, total_b = 0;
-        s.room.push_back(basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0);
-    }
-    cudaSetDevice(device_);
-    return s;
-}
-
-bool InklingModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string&) {
-    const Geometry& g = pack_.geo;
-    cut_ = cut.first[1];
-    second_ = devices[1];
-    split_need_ = cut.need;
-    basalt::log::info("basalt inkling2", "layer split: layers 0..%d on CUDA%d, %d..%d on CUDA%d, %d hand-offs a window", cut_ - 1,
-                      device_, cut_, g.n_layers - 1, second_, split_handoffs(g, cut_));
-    return true;
-}
-
-std::string InklingModel::split_part(size_t card) const {
-    return "with their experts and caches (" + model::gib(split_need_[card]) + ")" + (card == 0 ? ", head" : "");
-}
-
-std::string InklingModel::gpu_report(int card) const {
-    if (card < 0) return {};
-    if (cut_ > 0) return split_report((size_t) card);
-    return peer_ ? peer_report((size_t) card) : std::string();
-}
-
-// ---- gpu-mode peer: the second card holds the hottest of the experts that spilled from the main card, in its VRAM
-
-bool InklingModel::peer_card(size_t, int device, std::string& err) {
-    const Geometry& g = pack_.geo;
-    std::string e;
-    auto p = std::make_unique<core::PeerExperts>();
-    if (!p->open_plain(device, g.n_layers, g.n_expert, g.n_embd, g.n_ff_exp, nullptr, e)) {
-        err = "gpu-mode peer: Inkling-2-Mini cannot open the second card: " + e;
-        return false;
-    }
-    peer_ = std::move(p);
-    return true;
-}
-
-namespace {
-// What the second card keeps beyond the experts: the prompt path's buffers (a lane like the main card's), its kernels'
-// modules and the driver's own rounding.
-constexpr uint64_t kPeerSpare = 1ull << 30;
-}  // namespace
-
-uint64_t InklingModel::peer_room(size_t) const { return peer_->room(); }
-
-prefill::ShareRates InklingModel::peer_rates() const {
-    if (!rates_loaded_) {   // the cards' rates, read once; the cheap arithmetic is per call below
-        const core::DeviceRates r0 = core::device_rates(device_);
-        const core::DeviceRates r1 = peer_ ? core::device_rates(peer_->device()) : core::DeviceRates{};
-        const bool usable = r0.link_bytes > 0 && (!peer_ || r1.link_bytes > 0);
-        if (usable) {
-            main_rates_ = r0;
-            if (peer_) peer_rates_cached_ = r1;
-            rates_loaded_ = true;
-        } else if (!rates_warned_) {   // one line per process; the latch is not set, a later read may retry
-            rates_warned_ = true;
-            basalt::log::warn("basalt inkling2", "the peer prefill arena is disabled: the cards' link rates could not be read");
-        }
-    }
-    const Geometry& g = pack_.geo;
-    return prefill::share_rates(main_rates_.link_bytes, main_rates_.sm_hz,
-                                peer_ ? peer_rates_cached_.link_bytes : 0.0,
-                                peer_ ? peer_rates_cached_.sm_hz : 0.0,
-                                g.n_embd, g.n_ff_exp);
-}
-
-void InklingModel::compute_prefill_arena_() {
-    arena_layer_ = 0;
-    if (!has_spill_) return;
-    const Geometry& g = pack_.geo;
-    const prefill::ShareRates r = peer_rates();
-    const std::vector<int64_t> est = estimated_expert_rows(kPromptChunk, g.n_used, g.n_expert);
-    int64_t pairs = 0;
-    int declined = 0;
-    for (const int64_t row : est) pairs += row;
-    for (int l = 0; l < g.n_layers; ++l) {
-        if (spill_.n_spill[(size_t) l] == 0) continue;   // no spill: the arena holds nothing for this layer
-        if (peer_n(l) == 0) continue;                   // no second-card experts: nothing to fill
-        std::vector<uint8_t> held((size_t) g.n_expert, 0);
-        for (int e = 0; e < g.n_expert; ++e) held[(size_t) e] = peer_held(l, e) ? 1 : 0;
-        std::vector<int64_t> ram_rows;
-        for (const int e : peer_run_order(held)) ram_rows.push_back(est[(size_t) e]);
-        const LayerArgs args = build_layer_args(ram_rows, pairs, ram_n(l), layers_[(size_t) l].expert_stride,
-                                               g.n_embd, g.n_used);
-        if (::basalt::models::inkling2::layer_arena(args, r).arena) arena_layer_ |= 1ull << l;   // the price took it: the arena holds the run
-        else ++declined;
-    }
-    if (declined > 0)
-        basalt::log::info("basalt inkling2", "gpu-mode peer arena: %d layers declined by the price (the crossing is not the bottleneck or the win is under the margin)", declined);
-}
-
-void InklingModel::fill_prefill_arena() {
-    if (!has_spill_ || !peer_ || arena_filled_) return;
-    arena_filled_ = true;
-    const Geometry& g = pack_.geo;
-    const int peer_dev = peer_->device();
-    cudaSetDevice(peer_dev);
-    int64_t filled = 0, peer_total = 0;
-    double filled_bytes = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
-        const int held = peer_n(l);
-        if (held == 0) continue;
-        peer_total += held;
-        if (!layer_arena(l))
-            continue;   // the layout gate took none: the layer stays on the second card as it is today
-        const LayerWeights& w = layers_[(size_t) l];
-        const int keep = g.n_expert - spill_.n_spill[(size_t) l];
-        const uint64_t stride = w.expert_stride;
-        const uint64_t pstride = peer_stride(l);
-        uint8_t* arena = spill_arena_[(size_t) l];
-        uint8_t* base = peer_base(l);
-        if (arena == nullptr || base == nullptr) {
-            basalt::log::warn("basalt inkling2", "gpu-mode peer arena: layer %d is not filled (its arena is unavailable) - prompts cross to the second card as they do today", l);
-            arena_layer_ &= ~(1ull << l);
-            continue;
-        }
-        std::vector<int32_t> hold_slots;   // the spill slots of the layer's second-card experts, in expert order
-        std::vector<int> held_ids;
-        for (int e = 0; e < g.n_expert; ++e)
-            if (peer_held(l, e)) {
-                hold_slots.push_back(spill_.slot[(size_t) l][(size_t) e]);
-                held_ids.push_back(e);
-            }
-        const auto plan = fill_plan(true, hold_slots, keep, stride, pstride);   // the load-time copy's list
-        std::string missing;   // the experts this layer failed to fill: one line names them
-        std::vector<int> missing_ids;
-        for (size_t j = 0; j < plan.size(); ++j) {
-            const int e = held_ids[j];
-            if (hold_slots[j] < keep || hold_slots[j] >= g.n_expert) {
-                missing_ids.push_back(e);
-                continue;   // out of the spill window: the layer cannot hold it whole
-            }
-            uint8_t* dst = arena + plan[j].dst_offset;
-            const uint8_t* src = base + plan[j].src_offset;
-            const cudaError_t err = cudaMemcpy(dst, src, static_cast<size_t>(plan[j].bytes), cudaMemcpyDeviceToHost);
-            if (err != cudaSuccess) {
-                missing_ids.push_back(e);
-                (void) cudaGetLastError();
-                continue;
-            }
-        }
-        if (!missing_ids.empty()) {
-            for (size_t i = 0; i < missing_ids.size(); ++i) {
-                if (i) missing += ", ";
-                missing += std::to_string(missing_ids[i]);
-            }
-            basalt::log::warn("basalt inkling2", "gpu-mode peer arena: layer %d experts %s not filled - prompts cross to the second card as they do today", l, missing.c_str());
-            arena_layer_ &= ~(1ull << l);   // the arena must not stand in for a layer it cannot hold whole
-            continue;
-        }
-        // every expert of the layer filled: count them
-        for (int e = 0; e < g.n_expert; ++e)
-            if (peer_held(l, e)) {
-                ++filled;
-                filled_bytes += (double) stride;
-            }
-    }
-    cudaSetDevice(device_);
-    if (filled > 0) {
-        basalt::log::info("basalt inkling2", "gpu-mode peer arena: %lld of the second card's %lld experts filled into %.2f GiB of arena; prompts run part of each arena-filled layer's rows on the main card",
-                          (long long) filled, (long long) peer_total, filled_bytes / (double) kGiB);
-    }
-}
-
-model::PeerSpec InklingModel::peer_spec() const {
-    model::PeerSpec s;
-    s.deal = model::PeerDeal::Experts;
-    for (const auto& [l, e] : spill_.ram) s.unit.push_back((layers_[(size_t) l].expert_stride + 255) / 256 * 256);
-    s.reserve = prompt_bytes(pack_.geo) + kPeerSpare;
-    return s;
-}
-
-bool InklingModel::peer_place(const model::PeerPlacement& p, std::string& err) {
-    const Geometry& g = pack_.geo;
-    const int ne = g.n_expert;
-    std::vector<uint8_t> mine((size_t) g.n_layers * ne, 0);
-    peer_n_.assign((size_t) g.n_layers, 0);
-    for (size_t i = 0; i < spill_.ram.size(); ++i)
-        if (p.owner[i] >= 1) {
-            mine[(size_t) spill_.ram[i].first * ne + spill_.ram[i].second] = 1;
-            ++peer_n_[(size_t) spill_.ram[i].first];
-        }
-    // the slots: layer by layer, the layer's experts in expert order, then a zeroed guard (the products read past the last
-    // expert's down rows, as kSlotGuard says)
-    peer_slot_.assign((size_t) g.n_layers * ne, -1);
-    peer_first_.assign((size_t) g.n_layers, 0);
-    std::vector<int64_t> sizes;
-    for (int l = 0; l < g.n_layers; ++l) {
-        peer_first_[(size_t) l] = (int32_t) sizes.size();
-        for (int e = 0; e < ne; ++e)
-            if (mine[(size_t) l * ne + e]) {
-                peer_slot_[(size_t) l * ne + e] = (int32_t) sizes.size();
-                sizes.push_back((int64_t) peer_stride(l));
-            }
-    }
-    sizes.push_back((int64_t) kSlotGuard);
-    if (!peer_->open_slots(sizes, err)) {
-        err = "gpu-mode peer: " + err;
-        return false;
-    }
-    uint64_t bytes = 0;
-    for (int64_t b : sizes) bytes += (uint64_t) (b + 255) / 256 * 256;
-    peer_bytes_ = bytes - (uint64_t) ((int64_t) kSlotGuard);
-    cudaSetDevice(peer_->device());
-    cudaMemset(peer_->slot_ptr(0), 0, bytes);   // the padding after each blob and the guard
-    peer_map_.assign((size_t) g.n_layers, nullptr);
-    for (int l = 0; l < g.n_layers; ++l) {
-        if (peer_n_[(size_t) l] == 0) continue;
-        std::vector<int32_t> map((size_t) ne, -1);
-        int j = 0;
-        for (int e = 0; e < ne; ++e)
-            if (mine[(size_t) l * ne + e]) {
-                map[(size_t) e] = j++;
-                peer_->admit(l, e, peer_slot_[(size_t) l * ne + e]);
-            }
-        peer_n_[(size_t) l] = j;   // the count is the map's own: the held run it numbered
-        void* d = nullptr;
-        if (cudaMalloc(&d, (size_t) ne * 4) != cudaSuccess || basalt::core::device_copy(d, map.data(), (size_t) ne * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-            if (d) cudaFree(d);
-            cudaSetDevice(device_);
-            err = "gpu-mode peer: out of device memory for the expert maps";
-            return false;
-        }
-        peer_bufs_.emplace_back(peer_->device(), d);
-        peer_map_[(size_t) l] = static_cast<int32_t*>(d);
-    }
-    cudaSetDevice(device_);
-    // the main card's slots: a layer's RAM experts first, the second card's last (a chunk stages the first run only)
-    for (int l = 0; l < g.n_layers; ++l) {
-        if (peer_n_[(size_t) l] == 0) continue;
-        std::vector<int32_t>& slot = spill_.slot[(size_t) l];
-        const int keep = ne - spill_.n_spill[(size_t) l];
-        int ram = keep, held = ne - peer_n_[(size_t) l];
-        for (int e = 0; e < ne; ++e)
-            if (slot[(size_t) e] >= keep) slot[(size_t) e] = mine[(size_t) l * ne + e] ? held++ : ram++;
-    }
-    return true;
-}
-
-std::string InklingModel::peer_main() const {
-    const int64_t all = (int64_t) pack_.geo.n_layers * pack_.geo.n_expert;
-    return "dense, KV, " + std::to_string(all - spill_.spilled) + " of " + std::to_string(all) + " experts (" +
-           model::gib(spill_.device) + ")";
-}
-
-model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
-    fill_prefill_arena();   // once, after the reads landed: the peer prefill arena holds the second card's experts
-    {   // Convert loaded Q8_0 w.proj and w.out blocks in-place to wgemm::q8_planes + coalesced prefill scale planes.
-        const int64_t E = pack_.geo.n_embd;
-        const size_t proj_b = (size_t) kProj * (size_t) (E / 32 * 34);
-        const size_t out_b = (size_t) E * (size_t) (3072 / 32 * 34);
-        const int64_t nb_e = E / 32;
-        for (int c = 0; c < cards(); ++c) {
-            if (const auto error = cudaSetDevice(card_device(c)); error != cudaSuccess) {
-                cudaSetDevice(device_);
-                return {model::Status::Error, std::string("inkling2: cannot select the layer's device: ") + cudaGetErrorString(error)};
-            }
-            if (int8_) {
-                try {
-                    attention_decode_int8_init();
-                } catch (const std::runtime_error& error) {
-                    cudaSetDevice(device_);
-                    return {model::Status::Error, error.what()};
-                }
-            }
-            void* tmp = nullptr;
-            if (cudaMalloc(&tmp, std::max(proj_b, out_b)) != cudaSuccess) {
-                cudaSetDevice(device_);
-                return {model::Status::Error, "inkling2: out of device memory converting Q8_0 projections to planes"};
-            }
-            for (int l = 0; l < pack_.geo.n_layers; ++l) {
-                if (card_of(l) != c) continue;
-                LayerWeights& w = layers_[(size_t) l];
-                kernels::wgemm::q8_planes(w.proj, kProj, E, tmp, nullptr);
-                basalt::core::device_copy(w.proj, tmp, proj_b, cudaMemcpyDeviceToDevice);
-                kernels::wgemm::q8_planes(w.out, E, 3072, tmp, nullptr);
-                basalt::core::device_copy(w.out, tmp, out_b, cudaMemcpyDeviceToDevice);
-                const uint16_t* proj_sc = reinterpret_cast<const uint16_t*>(w.proj + (size_t) kProj * (size_t) E);
-                prefill::q8::transpose_scales(proj_sc, kProjQ, E, w.proj_q_sc_t, nullptr);
-                prefill::q8::transpose_scales(proj_sc + (size_t) kRowK * nb_e, kProjKV, E, w.proj_k_sc_t, nullptr);
-                prefill::q8::transpose_scales(proj_sc + (size_t) kRowV * nb_e, kProjKV, E, w.proj_v_sc_t, nullptr);
-                const uint16_t* out_sc = reinterpret_cast<const uint16_t*>(w.out + (size_t) E * 3072);
-                prefill::q8::transpose_scales(out_sc, E, 3072, w.out_sc_t, nullptr);
-            }
-            cudaDeviceSynchronize();
-            cudaFree(tmp);
-        }
-        cudaSetDevice(device_);
-    }
-    if (dspark_)   // DSPARK HOOK: the drafter's head folds, once the reads have landed
-        if (model::Result r = dspark_->finish(head_, embd_dev_, embed_norm_, nullptr); !r.ok()) return r;
-    {   // Repack lm_head from Q8_0 blocks to aligned q8_planes in-place (zero extra persistent VRAM).
-        const int64_t V = pack_.geo.n_vocab, E = pack_.geo.n_embd;
-        const size_t head_b = (size_t) V * (size_t) (E / 32 * 34);
-        cudaSetDevice(device_);
-        void* tmp = nullptr;
-        if (cudaMalloc(&tmp, head_b) != cudaSuccess)
-            return {model::Status::Error, "inkling2: out of device memory converting lm_head to q8_planes"};
-        kernels::wgemm::q8_planes(head_, V, E, tmp, nullptr);
-        basalt::core::device_copy(head_, tmp, head_b, cudaMemcpyDeviceToDevice);
-        cudaDeviceSynchronize();
-        cudaFree(tmp);
-    }
-    for (auto& s : sessions)
-        if (model::Result r = s->prepare(); !r.ok()) return r;
-    // the asked reserve, after the whole load (the planes converted, the drafter folded, the sessions prepared): a load
-    // that leaves less than the flag asks is refused rather than served at a smaller reserve, so a --vram-reserve-mib
-    // that cannot be met is never silently served
-    if (spare_) {
-        size_t room = 0, total_b = 0;
-        if (basalt::core::gpu_spendable_mem_info(&room, &total_b) == cudaSuccess) {
-            if (room < spare_) {
-                return {model::Status::Error,
-                        "inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) + " MiB cannot be met after loading: only " +
-                            std::to_string(room / kMiB) + " MiB free; lower --max-context or --spec, or use a bigger card"};
-            }
-        }
-    }
-    if (copies()) {   // the sessions' buffers are in place (their caches back only what the pool gave them): the RAM experts
-                      // come back while the card has room beyond its spare
-        size_t was_b = 0, free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&was_b, &total_b);
-        sync_room();
-        const int64_t before = card_copies();
-        const uint64_t moved = promote(held_free(kCardSpare));
-        note_shortage("start");
-        if (wedged()) {
-            log_copy_change("startup failed", before);
-            return {model::Status::Error, "inkling2: expert copy placement failed"};
-        }
-        basalt::core::gpu_mem_info(&free_b, &total_b);
-        basalt::log::info("basalt inkling2", "elastic spill: %lld of %lld RAM experts copied back to the card (%.2f GiB), %.0f -> %.0f MiB "
-                          "free; they go back to RAM, the least routed first, as a conversation's caches grow",
-                          (long long) promoted(), (long long) spill_.spilled, (double) moved / (double) kGiB, (double) was_b / (double) kMiB,
-                          (double) free_b / (double) kMiB);
-        log_copy_change("startup", before);
-    }
-    loaded_ = true;
-    return {};
-}
-
-// Elastic copy-reserve, lending, and rollback methods live in copy_reserve.cpp.
-
-const uint8_t* InklingModel::ram_blob(int l, int e) const {
-    const LayerWeights& w = layers_[(size_t) l];
-    if (w.n_spill == 0 || copy_[(size_t) l * geo().n_expert + e] || peer_held(l, e)) return nullptr;
-    const int slot = spill_.slot[(size_t) l][(size_t) e] - (geo().n_expert - w.n_spill);
-    return slot < 0 ? nullptr : w.spill_host + (uint64_t) slot * w.expert_stride;
-}
-
-uint64_t InklingModel::cpu_layers() const {
-    uint64_t mask = 0;
-    for (size_t l = 0; l < layers_.size(); ++l)
-        if (layers_[l].n_spill > (layer_copies_.empty() ? 0 : layer_copies_[l])) mask |= 1ull << l;
-    return mask;
-}
-
-bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_peer, bool from_copies) const {
-    const LayerWeights& w = layers_[(size_t) l];
-    if (wedged() || loaned() > 0) return false;   // a loan lives in the staging: a read takes it back first
-    if (w.n_spill == 0) return true;
-    const int ne = geo().n_expert, keep = ne - w.n_spill;
-    const int n = with_peer ? w.n_spill : ram_n(l);   // the RAM experts' slots come first, the second card's last
-    std::vector<const void*> card((size_t) w.n_spill, nullptr);   // [RAM slot] the expert's card copy, null: none
-    std::vector<uint8_t> has((size_t) w.n_spill, 0);
-    if (from_copies && layer_copies_[(size_t) l] > 0)
-        for (int e = 0; e < ne; ++e)
-            if (const int s = spill_.slot[(size_t) l][(size_t) e]; s >= keep) {
-                card[(size_t) (s - keep)] = copy_[(size_t) l * ne + e];
-                has[(size_t) (s - keep)] = card[(size_t) (s - keep)] != nullptr;
-            }
-    const cudaStream_t st = (cudaStream_t) stream;
-    for (const StageOp& op : stage_plan(n, has.data(), want ? want + keep : nullptr, keep > 0)) {
-        uint8_t* dst = w.experts + (uint64_t) (keep + op.slot) * w.expert_stride;
-        const cudaError_t e =
-            op.kind == StageOp::Guard ? cudaMemsetAsync(dst, 0, kSlotGuard, st)
-            : op.kind == StageOp::Card
-                ? cudaMemcpyAsync(dst, card[(size_t) op.slot], w.expert_stride, cudaMemcpyDeviceToDevice, st)
-                : cudaMemcpyAsync(dst, w.spill_host + (uint64_t) op.slot * w.expert_stride, (size_t) op.n * w.expert_stride,
-                                  cudaMemcpyHostToDevice, st);
-        if (e != cudaSuccess) return false;
-    }
-    return true;
-}
-
-bool InklingModel::set_prompt_arena(uint8_t* base, uint64_t bytes) {
-    if (!base) {
-        // freed only once no upload writes it and no reader of a loaned copy can still run
-        if (!drain_loan_upload() || !recall_loan(nullptr))
-            basalt::log::error("basalt inkling2", "the prompt arena goes while expert copies are still loaned in it");
-        if (loan_stuck_) return false;
-        loan_arena_ = nullptr;
-        loan_arena_bytes_ = 0;
-        return true;
-    }
-    loan_arena_ = base;
-    loan_arena_bytes_ = bytes;
-    loan_due_ = loan_ready();
-    return true;
-}
-
-// The shared staging's granules mapped a second time, at an address range of their own: the layers' ranges (the prompt
-// path's view of the staging) stay as they are.
-bool InklingModel::loan_ready() {
-    if (loan_state_ != 0) return loan_state_ > 0;
-    if (!copies() || sessions() != 1 || cards() != 1 || !loan_arena_ || spill_.ram.empty() || !core::vmm::supported()) return false;
-    loan_state_ = -1;
-    if (cudaHostAlloc((void**) &loan_addr_, spill_.ram.size() * sizeof(unsigned long long), cudaHostAllocPortable) != cudaSuccess) {
-        cudaGetLastError();
-        loan_addr_ = nullptr;
-        return false;
-    }
-    cudaStream_t copy = nullptr;
-    cudaEvent_t uploaded = nullptr;
-    if (cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&uploaded, cudaEventDisableTiming) != cudaSuccess) {
-        if (copy) cudaStreamDestroy(copy);
-        cudaFreeHost(loan_addr_);
-        loan_addr_ = nullptr;
-        cudaGetLastError();
-        return false;
-    }
-    loan_stream_ = copy;
-    loan_event_ = uploaded;
-    const uint64_t gran = core::vmm::granularity();
-    if (!staging_.empty() && gran) {
-        const uint64_t bytes = (uint64_t) staging_.size() * gran;
-        if (uint8_t* va = core::vmm::reserve(bytes)) {
-            size_t done = 0;
-            while (done < staging_.size() && core::vmm::map_handle(va + done * gran, gran, staging_[done])) ++done;
-            if (done == staging_.size()) {
-                loan_stage_ = va;
-                loan_stage_bytes_ = bytes;
-            } else {
-                core::vmm::unmap_only(va, done * gran);
-                core::vmm::release_range(va, bytes);
-            }
-        }
-    }
-    loan_flag_.assign(copy_.size(), 0);
-    loan_state_ = 1;
-    return true;
-}
-
-
-// Queues the plan's next uploads on the copy stream, `budget` bytes of them (at least one). An upload is queued whether or
-// not its expert has a paid copy by then: which ones publish is decided at publication, from the placement there.
-bool InklingModel::queue_loan(uint64_t budget) {
-    const cudaStream_t copy = (cudaStream_t) loan_stream_;
-    uint64_t bytes = 0;
-    while (loan_next_ < loan_plan_.size()) {
-        const auto& [pair, ptr] = loan_plan_[loan_next_];
-        const uint64_t stride = copy_stride(pair);
-        if (bytes && (bytes >= budget || stride > budget - bytes)) break;
-        loan_inflight_ = true;
-        if (cudaMemcpyAsync(ptr, copy_source(pair), stride, cudaMemcpyDefault, copy) != cudaSuccess) {
-            wedge();
-            basalt::log::error("basalt inkling2", "a prompt loan upload could not be queued; restart the engine");
-            return false;
-        }
-        ++loan_next_;
-        bytes += stride;
-    }
-    if (bytes > 0 && cudaEventRecord((cudaEvent_t) loan_event_, copy) != cudaSuccess) {
-        wedge();
-        basalt::log::error("basalt inkling2", "a prompt loan completion event could not be queued; restart the engine");
-        return false;
-    }
-    return true;
-}
-
-bool InklingModel::submit_loan(int64_t publish_at) {
-    if (wedged()) return false;
-    if (lent_) return true;
-    if (loan_due_) {   // the plan: the highest-ranked RAM experts without a copy now, packed into the regions in rank order
-        loan_due_ = false;
-        if (loan_state_ != 1 || !loan_arena_) return true;
-        const std::array regions{loan_arena_bytes_, loan_stage_bytes_};
-        std::array<uint64_t, 2> at{};
-        loan_plan_.clear();
-        loan_next_ = 0;
-        for (const size_t pair : by_score_desc(heat_, copy_candidates())) {
-            const auto slot = next_loan_slot(copy_stride(pair), regions, at);
-            if (!slot) break;
-            loan_plan_.push_back({pair, (slot->region == 0 ? loan_arena_ : loan_stage_) + slot->offset});
-        }
-        loan_list_.reserve(loan_plan_.size());
-        if (!loan_plan_.empty()) loan_publish_at_ = publish_at;
-    }
-    return !loan_pending() || queue_loan(kLoanBytesPerWindow);
-}
-
-bool InklingModel::publish_loan(void* stream, int64_t at) {
-    if (wedged()) return false;
-    if (!loan_pending()) return true;
-    loan_publish_at_ = -1;
-    if (!queue_loan(~0ull)) return false;
-    // the whole plan becomes visible here, at a position the token stream fixes, however long its uploads took
-    if (loan_inflight_ && basalt::core::window_sync::host_sync((cudaEvent_t) loan_event_) != cudaSuccess) {
-        wedge();
-        basalt::log::error("basalt inkling2", "a prompt loan upload failed; restart the engine");
-        return false;
-    }
-    loan_inflight_ = false;
-    const int64_t before = card_copies();
-    const size_t ne = geo().n_expert;
-    for (const auto& [pair, ptr] : loan_plan_) {
-        if (copy_[pair]) continue;   // a paid copy came after the plan: its place stays unused
-        const size_t l = pair / ne, e = pair % ne;
-        auto& addr = loan_addr_[loan_list_.size()];
-        addr = (unsigned long long) ptr;
-        // every reader of the tables runs on the decode stream or forks from it
-        if (cudaMemcpyAsync(layers_[l].blob_table + e, &addr, sizeof(addr), cudaMemcpyHostToDevice,
-                            (cudaStream_t) stream) != cudaSuccess) {
-            wedge();
-            log_copy_change("prompt loan failed", before);
-            return false;
-        }
-        copy_[pair] = ptr;
-        loan_flag_[pair] = 1;
-        loan_list_.push_back(pair);
-        ++layer_copies_[l];
-    }
-    loan_plan_.clear();
-    if (before != card_copies()) ++epoch_;
-    log_copy_change(("prompt loan at " + std::to_string(at)).c_str(), before);
-    return true;
-}
-
-// The copy stream is idle again, or the uploads stay on record as running: their source and destination are then never
-// released (the engine ends without the CUDA teardown).
-bool InklingModel::drain_loan_upload() {
-    if (loan_stuck_) return false;
-    if (!loan_inflight_) return true;
-    if (cudaStreamSynchronize((cudaStream_t) loan_stream_) == cudaSuccess) {
-        loan_inflight_ = false;
-        return true;
-    }
-    loan_stuck_ = true;
-    core::gpu_left_running().store(true);
-    wedge();
-    basalt::log::error("basalt inkling2", "a prompt loan upload could not be drained; restart the engine");
-    return false;
-}
-
-bool InklingModel::recall_loan(void* stream, const std::string& event) {
-    if (wedged()) {   // nothing confirms a reader of a published loan finished: its memory is kept
-        if (loaned() > 0 || loan_inflight_) loan_stuck_ = true;
-        return false;
-    }
-    if (!drain_loan_upload()) return false;
-    loan_plan_.clear();
-    loan_next_ = 0;
-    loan_publish_at_ = -1;
-    loan_due_ = true;
-    if (loaned() == 0) return true;
-    const int64_t before = card_copies();
-    const int ne = geo().n_expert;
-    cudaStream_t st = (cudaStream_t) stream;
-    if (!join_placement()) {   // a reader of the loaned copies may still run
-        loan_stuck_ = true;
-        return false;
-    }
-    // the entries go back to 0 (the CPU computes them again) before any loaned byte can be overwritten
-    size_t queued = 0;
-    for (auto it = loan_list_.rbegin(); it != loan_list_.rend(); ++it, ++queued) {
-        const size_t i = *it;
-        if (cudaMemsetAsync(layers_[i / (size_t) ne].blob_table + i % (size_t) ne, 0, 8, st) != cudaSuccess) {
-            cudaGetLastError();
-            break;
-        }
-    }
-    if (cudaStreamSynchronize(st) != cudaSuccess) {   // the cleared entries are not confirmed: a reader may still run
-        loan_stuck_ = true;
-        wedge();
-        basalt::log::error("basalt inkling2", "the prompt loan's copies could not be recalled");
-        log_copy_change((event + " failed").c_str(), before);
-        return false;
-    }
-    for (size_t k = 0; k < queued; ++k) {
-        const size_t i = loan_list_.back();
-        loan_list_.pop_back();
-        copy_[i] = nullptr;
-        loan_flag_[i] = 0;
-        --layer_copies_[i / (size_t) ne];
-    }
-    if (queued > 0) ++epoch_;
-    if (loaned() > 0) {
-        wedge();
-        basalt::log::error("basalt inkling2", "%lld prompt loan copies could not be recalled", (long long) loaned());
-        log_copy_change((event + " failed").c_str(), before);
-        return false;
-    }
-    log_copy_change(event.c_str(), before);
-    return true;
-}
-
-Take InklingModel::take_room(uint64_t bytes) {
-    wide_out_.clear();
-    if (!copies() || lent_ || wedged() || loaned() > 0) return Take::Refused;
-    const uint64_t paid = (uint64_t) copy_maps_.size() * copy_lay_.gran;
-    if (paid < bytes) return Take::Refused;
-    // the bookkeeping first, in rank order (the order the copies come back in): nothing allocates once a copy moves
-    const std::vector<size_t> held = by_score_desc(heat_, copy_slots_);
-    std::vector<uint8_t> kept(copy_.size(), 0);
-    wide_out_.reserve(held.size());
-    const int64_t before = card_copies();
-    const uint64_t room0 = room();
-    uint64_t freed = 0;
-    if (!demote(bytes, freed)) return Take::Failed;
-    left_out(held, copy_slots_, kept, wide_out_);
-    quiet([&] { log_copy_change("prompt wide chunk", before, bytes); });
-    if (room() < room0 + bytes)   // short of the count: the copies come back as they were
-        return give_room(0) ? Take::Refused : Take::Failed;
-    room_ -= (int64_t) bytes;
-    return Take::Taken;
 }
 
 }  // namespace basalt::models::inkling2

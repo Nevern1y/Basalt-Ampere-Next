@@ -6,8 +6,13 @@
     w.add_chunks("dense", chunk_iterator)             # streamed
     w.close()
 
-    m = ModelFile(path)                               # version 2 only; versions=(1,) for the migration's input
+    m = ModelFile(path)                               # versions 2 and 3; versions=(1,) for the migration's input
     m.names(); m.section("meta") -> (offset, bytes); m.read("meta") -> bytes; m.verify("dense") -> bool
+    m.at("dense") -> (file, offset, bytes)            # the file of the part that holds the section
+
+A pack too large for one file comes in parts, NAME-01.basalt, NAME-02.basalt, ...; ModelFile takes part 1 and finds the
+others beside it. `offset` is inside the section's own part file. plan_parts / split_in_place / resplit cut a pack into
+parts at section boundaries (tools/resplit.py is their command).
 
     append_section(path, "name", "/path/source", new_meta, undo_dir)   # no other section moves or changes
     undo_append(path, undo_dir)
@@ -17,23 +22,24 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
+import stat
 import struct
+from pathlib import PureWindowsPath
 
 MAGIC = b"BASALTMF"
-VERSION = 2
-VERSION_V3 = 3
-V3_FLAG_PARTS_MANIFEST = 1
+VERSION = 3                                    # what a writer writes for a pack in parts
+LEGACY_VERSION = 2                             # what a writer writes for a pack of one file
 MIGRATION = "tools/migrations/basalt_v1_to_v2.py"
 SECTION_ALIGN = 2 << 20
 HEADER_BYTES = 64 << 10
 TENSOR_ALIGN = 4096                            # inside the `gguf` section
-HEADER = struct.Struct("<8sIIQII16sI12s")      # 64 bytes (v2 leaves trailing 40 bytes zero)
-ENTRY = struct.Struct("<64sQQ32sII8s")         # 128 bytes (v2 leaves trailing 16 bytes zero)
+HEADER = struct.Struct("<8sIIQBB6s32s")       # 64 bytes: magic, version, n_sections, file_bytes, part, extra_parts, -, pack_id
+ENTRY = struct.Struct("<64sQQ32sB15s")        # 128 bytes: name, offset, bytes, sha256, part, -
+PART = struct.Struct("<Q32s")                 # 40 bytes, part 1 only, after the section table: a later part's size and pack_id
 MAX_SECTIONS = (HEADER_BYTES - HEADER.size) // ENTRY.size
+MAX_PARTS = 99                                 # two digits in the file names
+FIRST_SUFFIX = "-01.basalt"
 COPY_CHUNK = 64 << 20
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_PART1_RE = re.compile(r"^(.*-)(0+1)(\.basalt)$", re.IGNORECASE)
 
 
 def _align(n: int) -> int:
@@ -47,72 +53,51 @@ class Stream:
         self.size, self.chunks = size, chunks
 
 
-def _pack_header(version: int, n_sections: int, file_bytes: int, part_index: int = 0, part_count: int = 0,
-                 pack_id: bytes = b"\0" * 16, flags: int = 0) -> bytes:
-    if len(pack_id) != 16:
-        raise ValueError("pack_id must be 16 bytes")
-    return HEADER.pack(MAGIC, version, n_sections, file_bytes, part_index, part_count, pack_id, flags, b"\0" * 12)
+def part_path(first: str, index: int) -> str:
+    """The file of part `index` (from 0) of the pack whose first part is `first`: its trailing -01 becomes -02, -03, ..."""
+    if not first.endswith(FIRST_SUFFIX):
+        raise ValueError(f"{os.path.basename(first)}: not named -01")
+    return f"{first[:-len(FIRST_SUFFIX)]}-{index + 1:02d}.basalt"
 
 
-def _pack_entry(name: str, off: int, size: int, digest: bytes, part_index: int = 0) -> bytes:
-    return ENTRY.pack(name.encode(), off, size, digest, part_index, 0, b"\0" * 8)
+def pack_id_of(table: list[tuple[str, int, int, int, bytes]]) -> bytes:
+    """The identity of a pack across its parts: the SHA-256 of its section table (name, part, offset, bytes, sha256)."""
+    h = hashlib.sha256()
+    for name, part, off, size, digest in table:
+        h.update(name.encode() + b"\0" + struct.pack("<BQQ", part, off, size) + digest)
+    return h.digest()
 
 
-def _read_header(path: str) -> tuple[int, bytes]:
-    with open(path, "rb") as f:
-        actual = os.fstat(f.fileno()).st_size
-        head = f.read(HEADER_BYTES)
-    if len(head) != HEADER_BYTES:
-        raise ValueError(f"{path}: truncated .basalt header")
-    return actual, head
-
-
-def _within_dir(child: str, base_dir: str) -> bool:
-    try:
-        return os.path.commonpath([os.path.realpath(base_dir), os.path.realpath(child)]) == os.path.realpath(base_dir)
-    except ValueError:
-        return False
-
-
-def _unique_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key: {key}")
-        result[key] = value
-    return result
+def build_header(part: int, extra_parts: int, pack_id: bytes, file_bytes: int,
+                 table: list[tuple[str, int, int, int, bytes]], later: list[int] = (), version: int | None = None) -> bytes:
+    """The 64 KiB header of one file: `table` is (name, part, offset, bytes, sha256) of the sections it lists (every one
+    in part 1, its own in a later part); `later` the sizes of parts 2.. (part 1 only). A pack of one file is version 2,
+    byte for byte as before parts existed, so older engines read it; a pack in parts is version 3 in every file."""
+    if len(table) > MAX_SECTIONS or HEADER.size + len(table) * ENTRY.size + len(later) * PART.size > HEADER_BYTES:
+        raise ValueError("too many sections")
+    head = HEADER.pack(MAGIC, (VERSION if extra_parts else LEGACY_VERSION) if version is None else version, len(table), file_bytes, part, extra_parts, b"\0" * 6, pack_id)
+    head += b"".join(ENTRY.pack(n.encode(), o, b, d, pt, b"\0" * 15) for n, pt, o, b, d in table)
+    head += b"".join(PART.pack(n, pack_id) for n in later)
+    return head + b"\0" * (HEADER_BYTES - len(head))
 
 
 class ModelWriter:
-    """Sections are appended in order; the header and table are written by close()."""
+    """Sections are appended in order; the header and table are written by close().
+    `section_limit` (bytes, class attribute) refuses a section larger than one part may hold, naming it."""
 
-    def __init__(self, path: str, *, exclusive: bool = False, version: int | None = None,
-                 part_index: int = 0, part_count: int = 0, pack_id: bytes | None = None, flags: int = 0):
-        if version is None:
-            version = VERSION
-        if version not in (1, VERSION, VERSION_V3):
-            raise ValueError(f"unsupported writer version: {version}")
+    section_limit: int | None = None
+
+    def __init__(self, path: str, *, exclusive: bool = False):
         self.path = path
-        self.version = version
-        self.part_index = part_index if version == VERSION_V3 else 0
-        self.part_count = part_count if version == VERSION_V3 else 0
-        self.pack_id = (os.urandom(16) if pack_id is None else pack_id) if version == VERSION_V3 else (b"\0" * 16)
-        self.flags = flags if version == VERSION_V3 else 0
-        if version == VERSION_V3 and self.part_index == 0:
-            self.part_index = 1
-        if version == VERSION_V3 and self.part_count == 0:
-            self.part_count = 1
         self.f = open(path, "xb" if exclusive else "wb")
         try:
             self.f.write(b"\0" * HEADER_BYTES)
         except BaseException:
             self.f.close()
             raise
-        self.entries: list[tuple[str, int, int, bytes, int]] = []
+        self.entries: list[tuple[str, int, int, bytes]] = []
 
     def _start(self, name: str) -> int:
-        if not name or "\0" in name:
-            raise ValueError("invalid section name")
         if len(name.encode()) >= 64:
             raise ValueError(f"section name too long: {name}")
         if any(e[0] == name for e in self.entries):
@@ -123,40 +108,22 @@ class ModelWriter:
         self.f.write(b"\0" * (off - self.f.tell()))
         return off
 
-    def add_external_section(self, name: str, part_index: int, offset: int, size: int, digest: bytes) -> None:
-        if self.version != VERSION_V3:
-            raise ValueError("external sections require Basalt v3")
-        if not name or "\0" in name or len(name.encode()) >= 64:
-            raise ValueError(f"invalid section name: {name}")
-        if any(e[0] == name for e in self.entries):
-            raise ValueError(f"duplicate section: {name}")
-        if len(self.entries) >= MAX_SECTIONS:
-            raise ValueError("too many sections")
-        if part_index < 2 or part_index > self.part_count:
-            raise ValueError(f"external part index out of range: {part_index}")
-        if offset < HEADER_BYTES or offset % SECTION_ALIGN or size < 0 or len(digest) != 32:
-            raise ValueError(f"invalid external section descriptor: {name}")
-        self.entries.append((name, offset, size, digest, part_index))
-
-    def set_parts_manifest(self, parts: list[dict]) -> None:
-        if self.version != VERSION_V3:
-            raise ValueError("parts manifest requires Basalt v3")
-        self.flags |= V3_FLAG_PARTS_MANIFEST
-        raw = json.dumps({"version": 1, "parts": parts}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        if len(raw) > (1 << 20):
-            raise ValueError("parts manifest exceeds 1 MiB")
-        self.add_bytes("parts", raw)
-
     def add_bytes(self, name: str, data: bytes) -> None:
         off = self._start(name)
         self.f.write(data)
-        self.entries.append((name, off, len(data), hashlib.sha256(data).digest(), 1 if self.version == VERSION_V3 else 0))
+        self._check(name, len(data))
+        self.entries.append((name, off, len(data), hashlib.sha256(data).digest()))
+
+    def _check(self, name: str, size: int) -> None:
+        if self.section_limit is not None and _align(HEADER_BYTES) + size > self.section_limit:
+            raise ValueError(f"section {name}: {size} bytes, more than a part may hold")
 
     def add_file(self, name: str, src: str, offset: int = 0, size: int | None = None) -> None:
         """Copy `size` bytes of `src` from `offset` (the whole rest of the file by default)."""
         off = self._start(name)
         h = hashlib.sha256()
         left = (os.path.getsize(src) - offset) if size is None else size
+        self._check(name, left)
         n = 0
         with open(src, "rb") as s:
             s.seek(offset)
@@ -168,7 +135,7 @@ class ModelWriter:
                 self.f.write(b)
                 left -= len(b)
                 n += len(b)
-        self.entries.append((name, off, n, h.digest(), 1 if self.version == VERSION_V3 else 0))
+        self.entries.append((name, off, n, h.digest()))
 
     def add_chunks(self, name: str, chunks) -> int:
         """One section from an iterator of byte chunks (streamed, hashed as written).  Returns its size."""
@@ -179,7 +146,8 @@ class ModelWriter:
             h.update(b)
             self.f.write(b)
             n += len(b)
-        self.entries.append((name, off, n, h.digest(), 1 if self.version == VERSION_V3 else 0))
+        self._check(name, n)
+        self.entries.append((name, off, n, h.digest()))
         return n
 
     def add_parts(self, name: str, parts, align: int = TENSOR_ALIGN) -> list[int]:
@@ -220,190 +188,15 @@ class ModelWriter:
                         raise IOError(f"{src}: short read")
                     put(b)
                     left -= len(b)
-        self.entries.append((name, off, pos, h.digest(), 1 if self.version == VERSION_V3 else 0))
+        self._check(name, pos)
+        self.entries.append((name, off, pos, h.digest()))
         return offsets
 
     def close(self) -> None:
         end = self.f.tell()
         self.f.seek(0)
-        self.f.write(_pack_header(self.version, len(self.entries), end, self.part_index, self.part_count,
-                                  self.pack_id, self.flags))
-        for entry in self.entries:
-            name, off, n, digest = entry[:4]
-            pidx = entry[4] if len(entry) >= 5 else 0
-            self.f.write(_pack_entry(name, off, n, digest, pidx))
+        self.f.write(build_header(0, 0, b"\0" * 32, end, [(n, 0, o, b, d) for n, o, b, d in self.entries]))
         self.f.close()
-
-
-class MultiPartModelWriter:
-    """Writes a sibling multi-part Basalt v3 pack (`NAME-01.basalt`, `NAME-02.basalt`, ...)."""
-
-    def __init__(self, part1_path: str, max_part_bytes: int, *, exclusive: bool = False):
-        m = _PART1_RE.match(os.path.basename(part1_path))
-        if not m:
-            raise ValueError(f"{part1_path}: multi-part part 1 filename must end in -01.basalt (or -001.basalt, ...)")
-        if max_part_bytes < HEADER_BYTES + SECTION_ALIGN:
-            raise ValueError("max_part_bytes must be at least HEADER_BYTES + SECTION_ALIGN")
-        self.dir = os.path.dirname(os.path.abspath(part1_path))
-        self.prefix, digits, self.ext = m.group(1), m.group(2), m.group(3)
-        self.width = len(digits)
-        self.max_part_bytes = max_part_bytes
-        self.exclusive = exclusive
-        self.pack_id = os.urandom(16)
-        self.part_paths: list[str] = []
-        self.part_files = []
-        self.part_entries: list[list[tuple[str, int, int, bytes, int]]] = []
-        self.all_entries: list[tuple[str, int, int, bytes, int]] = []
-        self._open_next_part()
-
-    def _part_path(self, index: int) -> str:
-        return os.path.join(self.dir, f"{self.prefix}{index:0{self.width}d}{self.ext}")
-
-    def _open_next_part(self) -> None:
-        idx = len(self.part_files) + 1
-        p = self._part_path(idx)
-        f = open(p, "xb" if self.exclusive else "wb")
-        f.write(b"\0" * HEADER_BYTES)
-        self.part_paths.append(p)
-        self.part_files.append(f)
-        self.part_entries.append([])
-
-    @property
-    def f(self):
-        return self.part_files[0]
-
-    @property
-    def path(self) -> str:
-        return self.part_paths[0]
-
-    @property
-    def entries(self):
-        return self.all_entries
-
-    def _pick_part(self, name: str, est_size: int) -> int:
-        if not name or "\0" in name or len(name.encode()) >= 64:
-            raise ValueError(f"invalid section name: {name}")
-        if any(e[0] == name for e in self.all_entries):
-            raise ValueError(f"duplicate section: {name}")
-        if len(self.all_entries) >= MAX_SECTIONS:
-            raise ValueError("too many sections")
-        cur = len(self.part_files) - 1
-        cur_off = _align(self.part_files[cur].tell())
-        if self.part_entries[cur] and est_size > 0 and cur_off + est_size > self.max_part_bytes:
-            self._open_next_part()
-            cur = len(self.part_files) - 1
-        return cur
-
-    def _start_on(self, cur: int) -> int:
-        f = self.part_files[cur]
-        off = _align(f.tell())
-        f.write(b"\0" * (off - f.tell()))
-        return off
-
-    def add_bytes(self, name: str, data: bytes) -> None:
-        cur = self._pick_part(name, len(data))
-        off = self._start_on(cur)
-        self.part_files[cur].write(data)
-        rec = (name, off, len(data), hashlib.sha256(data).digest(), cur + 1)
-        self.part_entries[cur].append(rec)
-        self.all_entries.append(rec)
-
-    def add_file(self, name: str, src: str, offset: int = 0, size: int | None = None) -> None:
-        left = (os.path.getsize(src) - offset) if size is None else size
-        cur = self._pick_part(name, left)
-        off = self._start_on(cur)
-        h = hashlib.sha256()
-        n = 0
-        with open(src, "rb") as s:
-            s.seek(offset)
-            while left > 0:
-                b = s.read(min(COPY_CHUNK, left))
-                if not b:
-                    raise IOError(f"{src}: short read")
-                h.update(b)
-                self.part_files[cur].write(b)
-                left -= len(b)
-                n += len(b)
-        rec = (name, off, n, h.digest(), cur + 1)
-        self.part_entries[cur].append(rec)
-        self.all_entries.append(rec)
-
-    def add_chunks(self, name: str, chunks, size_hint: int = 0) -> int:
-        cur = self._pick_part(name, size_hint)
-        off = self._start_on(cur)
-        h = hashlib.sha256()
-        n = 0
-        for b in chunks:
-            h.update(b)
-            self.part_files[cur].write(b)
-            n += len(b)
-        rec = (name, off, n, h.digest(), cur + 1)
-        self.part_entries[cur].append(rec)
-        self.all_entries.append(rec)
-        return n
-
-    def add_parts(self, name: str, parts, align: int = TENSOR_ALIGN) -> list[int]:
-        parts = list(parts)
-        est = 0
-        for part in parts:
-            est = (est + align - 1) // align * align
-            if isinstance(part, (bytes, bytearray)):
-                est += len(part)
-            elif isinstance(part, Stream):
-                est += part.size
-            else:
-                est += part[2]
-        cur = self._pick_part(name, est)
-        off = self._start_on(cur)
-        h = hashlib.sha256()
-        pos, offsets = 0, []
-
-        def put(b: bytes) -> None:
-            nonlocal pos
-            h.update(b)
-            self.part_files[cur].write(b)
-            pos += len(b)
-
-        for part in parts:
-            pad = (-pos) % align
-            if pad:
-                put(b"\0" * pad)
-            offsets.append(pos)
-            if isinstance(part, (bytes, bytearray)):
-                put(bytes(part))
-                continue
-            if isinstance(part, Stream):
-                n0 = pos
-                for b in part.chunks:
-                    put(b)
-                if pos - n0 != part.size:
-                    raise IOError(f"stream part: {pos - n0} bytes, expected {part.size}")
-                continue
-            src, o, size = part
-            left = size
-            with open(src, "rb") as s:
-                s.seek(o)
-                while left > 0:
-                    b = s.read(min(COPY_CHUNK, left))
-                    if not b:
-                        raise IOError(f"{src}: short read")
-                    put(b)
-                    left -= len(b)
-        rec = (name, off, pos, h.digest(), cur + 1)
-        self.part_entries[cur].append(rec)
-        self.all_entries.append(rec)
-        return offsets
-
-    def close(self) -> None:
-        part_count = len(self.part_files)
-        for i, f in enumerate(self.part_files):
-            end = f.tell()
-            f.seek(0)
-            entries = self.all_entries if i == 0 else self.part_entries[i]
-            f.write(_pack_header(VERSION_V3, len(entries), end, i + 1, part_count, self.pack_id, 0))
-            for name, off, n, digest, pidx in entries:
-                f.write(_pack_entry(name, off, n, digest, pidx))
-            f.close()
 
 
 def _sync(f) -> None:
@@ -423,17 +216,17 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
     then one write replaces the header and table, then the old meta's bytes, now a gap, are zeroed. Until that one write the
     file reads as it did. `undo_dir` (new) keeps what undo_append restores."""
     m = ModelFile(path)
+    if len(m.parts) > 1:
+        raise ValueError(f"{path}: a pack of several parts takes no new section; join it first (tools/resplit.py)")
     if name in m.sections or len(name.encode()) >= 64:
         raise ValueError(f"{path}: cannot add a section named {name}")
     if not os.path.isfile(src):
         raise FileNotFoundError(src)
     with open(path, "r+b") as f:
         head = f.read(HEADER_BYTES)
-        magic, version, n, file_bytes, part_index, part_count, pack_id, flags, reserved = HEADER.unpack_from(head, 0)
+        magic, version, n, file_bytes, _part, _extra, _, _pid = HEADER.unpack_from(head, 0)
         if n + 1 > MAX_SECTIONS:
             raise ValueError(f"{path}: the section table is full")
-        if version != VERSION:
-            raise ValueError(f"{path}: append_section only supports single-file version {VERSION}")
         if os.path.getsize(path) != file_bytes:
             raise ValueError(f"{path}: {os.path.getsize(path)} bytes, its table says {file_bytes}")
         if not m.verify("meta"):
@@ -466,13 +259,13 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             end = meta_off + len(new_meta)
             _sync(f)
 
-            table = [(k, v[0], v[1], v[2]) for k, v in m.sections.items() if k != "meta"]
-            table += [(name, off, size, h.digest()), ("meta", meta_off, len(new_meta), hashlib.sha256(new_meta).digest())]
-            new_head = HEADER.pack(magic, version, len(table), end, part_index, part_count, pack_id, flags, reserved)
-            new_head += b"".join(_pack_entry(k, o, b, d, 0) for k, o, b, d in table)
+            table = [(k, 0, v[0], v[1], v[2]) for k, v in m.sections.items() if k != "meta"]
+            table += [(name, 0, off, size, h.digest()),
+                      ("meta", 0, meta_off, len(new_meta), hashlib.sha256(new_meta).digest())]
+            new_head = build_header(0, 0, b"\0" * 32, end, table, version=version)
             header_touched = True
             f.seek(0)
-            f.write(new_head + b"\0" * (HEADER_BYTES - len(new_head)))
+            f.write(new_head)
             _sync(f)
             committed = True
         except BaseException:
@@ -492,26 +285,40 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
         _sync(f)
 
 
-def undo_append(path: str, undo_dir: str) -> None:
-    """Restores the file append_section changed, bit for bit."""
+def undo_state(undo_dir: str) -> tuple[bytes, bytes, int, dict[str, tuple[int, int, bytes]]]:
+    """What append_section kept, checked: the header, the meta, the file's bytes and its sections."""
     with open(os.path.join(undo_dir, "header.bin"), "rb") as u:
         head = u.read()
     with open(os.path.join(undo_dir, "meta.bin"), "rb") as u:
         old_meta = u.read()
     if len(head) != HEADER_BYTES:
         raise ValueError(f"{undo_dir}: not what append_section kept")
-    magic, version, n, file_bytes, *_ = HEADER.unpack_from(head, 0)
-    if magic != MAGIC or version != VERSION or n > MAX_SECTIONS:
+    magic, version, n, file_bytes, part, extra, *_rest = HEADER.unpack_from(head, 0)
+    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS or part or extra:
         raise ValueError(f"{undo_dir}: not what append_section kept")
-    old_sections: dict[str, tuple[int, int, bytes]] = {}
+    sections: dict[str, tuple[int, int, bytes]] = {}
     for i in range(n):
-        raw_name, off, size, digest, *_ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
-        old_sections[raw_name.rstrip(b"\0").decode()] = (off, size, digest)
-    if "meta" not in old_sections:
+        raw_name, off, size, digest, pt, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+        if pt:
+            raise ValueError(f"{undo_dir}: not what append_section kept")
+        sections[raw_name.rstrip(b"\0").decode()] = (off, size, digest)
+    if "meta" not in sections:
         raise ValueError(f"{undo_dir}: not what append_section kept")
-    old_off, old_size, old_digest = old_sections["meta"]
-    if old_off + old_size > file_bytes or len(old_meta) != old_size or hashlib.sha256(old_meta).digest() != old_digest:
+    off, size, digest = sections["meta"]
+    if off + size > file_bytes or len(old_meta) != size or hashlib.sha256(old_meta).digest() != digest:
         raise ValueError(f"{undo_dir}: meta.bin does not match header.bin")
+    at = HEADER_BYTES
+    for o, s, _ in sorted(sections.values()):   # the restored meta lands on no other section, and the cut takes none
+        if o < at or o + s > file_bytes:
+            raise ValueError(f"{undo_dir}: header.bin has overlapping sections")
+        at = o + s
+    return head, old_meta, file_bytes, sections
+
+
+def undo_append(path: str, undo_dir: str) -> None:
+    """Restores the file append_section changed, bit for bit."""
+    head, old_meta, file_bytes, old_sections = undo_state(undo_dir)
+    old_off = old_sections["meta"][0]
     cur = ModelFile(path)
     for k, v in old_sections.items():
         if k != "meta" and cur.sections.get(k) != v:
@@ -532,197 +339,193 @@ def undo_append(path: str, undo_dir: str) -> None:
         _sync(f)
 
 
-class ModelFile:
-    def __init__(self, path: str, versions: tuple[int, ...] = (VERSION, VERSION_V3)):
+def _read_head(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read(HEADER_BYTES)
+
+
+class ModelHeader:
+    """Resolve part names without opening siblings. Only legacy companions need a second bounded read."""
+
+    def __init__(self, path, head, actual, read, versions=(LEGACY_VERSION, VERSION), one_file=False):
         self.path = path
-        actual, head = _read_header(path)
-        magic, version, n, file_bytes, part_index, part_count, pack_id, flags, reserved = HEADER.unpack_from(head, 0)
+        self.base_sha256 = None
+        label = os.path.basename(path)
+        if len(head) != HEADER_BYTES:
+            raise ValueError(f"{label}: truncated header")
+        magic, version, n, file_bytes, part, extra, _, pack_id = HEADER.unpack_from(head, 0)
         if magic != MAGIC:
             raise ValueError(f"{path}: not a .basalt model file")
         if version not in versions:
-            hint = f"; upgrade it with {MIGRATION}" if version < VERSION else ""
-            raise ValueError(f"{path}: .basalt version {version}, this build reads version {VERSION} or {VERSION_V3}{hint}")
-        self.version = version
-        self.file_bytes = file_bytes
-        if actual < file_bytes:
-            raise ValueError(f"{path}: truncated ({actual} of {file_bytes} bytes)")
-        if n > MAX_SECTIONS or file_bytes < HEADER_BYTES:
-            raise ValueError(f"{path}: invalid .basalt section table")
-
-        raw_entries = [ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size) for i in range(n)]
-        self.sections: dict[str, tuple[int, int, bytes]] = {}
-        self.section_paths: dict[str, str] = {}
-        self.section_parts: dict[str, int] = {}
-
-        if version < VERSION_V3:
-            self.part_paths = [os.path.abspath(path)]
-            self.part_count = 1
-            self.total_bytes = file_bytes
-            self.is_manifest = False
-            for name, off, size, digest, _pidx, _eflags, _eres in raw_entries:
-                key = name.rstrip(b"\0").decode()
-                if not key or not name.endswith(b"\0") or "\0" in key or key in self.sections:
-                    raise ValueError(f"{path}: invalid or duplicate section name")
-                if off < HEADER_BYTES or off % SECTION_ALIGN or off + size > file_bytes:
-                    raise ValueError(f"{path}: section {key} outside file or misaligned")
-                if key == "meta" and (not size or size > 64 << 20):
-                    raise ValueError(f"{path}: invalid metadata size")
-                self.sections[key] = (off, size, digest)
-                self.section_paths[key] = self.path
-                self.section_parts[key] = 1
-            end = HEADER_BYTES
-            for off, size, _ in sorted(self.sections.values()):
-                if size and off < end:
-                    raise ValueError(f"{path}: overlapping .basalt sections")
-                end = max(end, off + size)
+            hint = f"; upgrade it with {MIGRATION}" if version < LEGACY_VERSION else ""
+            raise ValueError(f"{path}: .basalt version {version}, this build reads versions {LEGACY_VERSION} and {VERSION}{hint}")
+        if version == VERSION and part == 1 and not extra and head[28] == 2 and head[48] == 1 and not one_file:
+            self._companion(head, n, file_bytes, actual, read)
             return
+        if part != 0:
+            raise ValueError(f"{label}: not part 1")
+        if version == LEGACY_VERSION and extra:
+            raise ValueError(f"{path}: version {version} has no parts")
+        self.version = version
+        if one_file and extra:
+            raise ValueError(f"{label}: this tool reads one file, not parts; join it first (tools/resplit.py)")
+        if extra >= MAX_PARTS or HEADER.size + n * ENTRY.size + extra * PART.size > HEADER_BYTES:
+            raise ValueError(f"{label}: invalid part or section count")
+        if file_bytes < HEADER_BYTES or actual < file_bytes:
+            raise ValueError(f"{path}: truncated ({actual} of {file_bytes} bytes)")
+        self.parts = [path]
+        self.part_bytes = [file_bytes]
+        for i in range(1, extra + 1):
+            size, pid = PART.unpack_from(head, HEADER.size + n * ENTRY.size + (i - 1) * PART.size)
+            where = part_path(path, i)
+            if size < HEADER_BYTES or pid != pack_id:
+                raise ValueError(f"{os.path.basename(where)}: not this pack")
+            self.parts.append(where)
+            self.part_bytes.append(size)
+        self.pack_id = pack_id
+        self.sections: dict[str, tuple[int, int, bytes]] = {}
+        self.part_of: dict[str, int] = {}
+        for i in range(n):
+            raw, off, size, digest, pt, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+            name = raw.rstrip(b"\0").decode()
+            if pt > extra:
+                raise ValueError(f"{path}: section {name} names a part the pack does not have")
+            if not name or b'\0' not in raw or '\0' in name or name in self.sections:
+                raise ValueError(f"{label}: invalid or duplicate section name")
+            self.sections[name] = (off, size, digest)
+            self.part_of[name] = pt
+        if extra and pack_id_of(self._table()) != pack_id:
+            raise ValueError(f"{label}: invalid pack id")
 
-        # ---- Basalt v3: composite manifest sidecar or sibling multi-part pack
-        if not 1 <= part_index <= part_count <= MAX_SECTIONS:
-            raise ValueError(f"{path}: invalid v3 part_index/part_count ({part_index}/{part_count})")
-        if part_index != 1:
-            raise ValueError(f"{path}: part {part_index} of {part_count}; open part 1")
-        if (flags & ~V3_FLAG_PARTS_MANIFEST) or any(reserved):
-            raise ValueError(f"{path}: unsupported v3 header flags or non-zero reserved bytes")
+    def _table(self):
+        return [(name, self.part_of[name], *entry) for name, entry in self.sections.items()]
 
-        self.is_manifest = bool(flags & V3_FLAG_PARTS_MANIFEST)
-        self.part_count = part_count
-        self.part_paths = [""] * part_count
-        self.part_paths[0] = self.path
-        part_sizes = [0] * part_count
-        part_sizes[0] = file_bytes
-        ext_tables: list[list[tuple[str, int, int, bytes]]] = [[] for _ in range(part_count)]
+    def check_layout(self):
+        """Check the ranges of an untrusted snapshot before any section I/O."""
+        end = [HEADER_BYTES] * len(self.parts)
+        for name, pt, off, size, _ in sorted(self._table(), key=lambda e: (e[1], e[2], e[3])):
+            if off < end[pt] or off % SECTION_ALIGN or off + size > self.part_bytes[pt]:
+                raise ValueError(f"{self.path}: invalid section range: {name}")
+            end[pt] = off + size
 
-        if self.is_manifest:
-            parts_entry = None
-            for entry in raw_entries:
-                key = entry[0].rstrip(b"\0").decode()
-                if key == "parts":
-                    if parts_entry is not None:
-                        raise ValueError(f"{path}: duplicate 'parts' manifest section")
-                    parts_entry = entry
-            if (parts_entry is None or parts_entry[4] > 1 or parts_entry[1] < HEADER_BYTES
-                    or parts_entry[1] % SECTION_ALIGN or not 0 < parts_entry[2] <= (1 << 20)
-                    or parts_entry[1] + parts_entry[2] > file_bytes):
-                raise ValueError(f"{path}: missing or invalid local 'parts' manifest section")
-            with open(path, "rb") as f:
-                f.seek(parts_entry[1])
-                raw_manifest = f.read(parts_entry[2])
-            if len(raw_manifest) != parts_entry[2] or hashlib.sha256(raw_manifest).digest() != parts_entry[3]:
-                raise ValueError(f"{path}: 'parts' manifest SHA-256 mismatch")
-            mj = json.loads(raw_manifest, object_pairs_hook=_unique_keys)
-            if (not isinstance(mj, dict) or type(mj.get("version")) is not int or mj["version"] != 1
-                    or not isinstance(mj.get("parts"), list) or len(mj["parts"]) != part_count - 1):
-                raise ValueError(f"{path}: unsupported 'parts' manifest schema")
-            base_dir = os.path.realpath(os.path.dirname(os.path.abspath(path)))
-            for item in mj["parts"]:
-                if not isinstance(item, dict):
-                    raise ValueError(f"{path}: invalid entry in 'parts' manifest")
-                pnum = item.get("part")
-                rpath = item.get("path")
-                tbytes = item.get("file_bytes")
-                tsha = item.get("header_sha256")
-                if (type(pnum) is not int or not 2 <= pnum <= part_count or self.part_paths[pnum - 1]
-                        or not isinstance(rpath, str) or not rpath or "\0" in rpath
-                        or type(tbytes) is not int or tbytes < HEADER_BYTES
-                        or not isinstance(tsha, str) or not _HEX64.fullmatch(tsha)):
-                    raise ValueError(f"{path}: malformed part descriptor in 'parts' manifest")
-                if ".." in rpath.replace("\\", "/").split("/"):
-                    raise ValueError(f"{path}: path traversal rejected in 'parts' manifest")
-                candidate = os.path.join(base_dir, rpath)
-                resolved = os.path.realpath(candidate)
-                if not os.path.isabs(rpath) and not _within_dir(resolved, base_dir):
-                    raise ValueError(f"{path}: relative part path escapes directory: {rpath}")
-                if os.path.normcase(os.path.abspath(candidate)) != os.path.normcase(resolved):
-                    raise ValueError(f"{path}: symlink in 'parts' manifest: {rpath}")
-                if not os.path.isfile(resolved):
-                    raise ValueError(f"{path}: missing or invalid referenced part: {rpath}")
-                t_actual, t_head = _read_header(resolved)
-                if t_actual < tbytes:
-                    raise ValueError(f"{resolved}: truncated referenced part")
-                if hashlib.sha256(t_head).hexdigest() != tsha:
-                    raise ValueError(f"{resolved}: referenced source header SHA-256 mismatch (source changed)")
-                t_magic, t_ver, t_n, t_fbytes, *_ = HEADER.unpack_from(t_head, 0)
-                if (t_magic != MAGIC or t_ver not in (VERSION, VERSION_V3) or t_n > MAX_SECTIONS
-                        or t_fbytes < HEADER_BYTES or t_actual < t_fbytes or t_fbytes != tbytes):
-                    raise ValueError(f"{resolved}: invalid or mismatched referenced .basalt header")
-                for j in range(t_n):
-                    ename, eoff, esize, edigest, ep, *_ = ENTRY.unpack_from(t_head, HEADER.size + j * ENTRY.size)
-                    if t_ver == VERSION_V3 and ep > 1:
-                        continue  # Only local bytes can be referenced through this header.
-                    ekey = ename.rstrip(b"\0").decode()
-                    if not ekey or not ename.endswith(b"\0") or "\0" in ekey:
-                        raise ValueError(f"{resolved}: invalid section name in referenced .basalt")
-                    ext_tables[pnum - 1].append((ekey, eoff, esize, edigest))
-                self.part_paths[pnum - 1] = resolved
-                part_sizes[pnum - 1] = t_fbytes
-            self.total_bytes = file_bytes
-        elif part_count > 1:
-            m = _PART1_RE.match(os.path.basename(path))
-            if not m:
-                raise ValueError(f"{path}: multi-part v3 part 1 filename must end in -01.basalt (or -001.basalt, ...)")
-            base_dir = os.path.dirname(os.path.abspath(path))
-            prefix, digits, ext = m.group(1), m.group(2), m.group(3)
-            width = len(digits)
-            total = file_bytes
-            for p in range(2, part_count + 1):
-                sib = os.path.join(base_dir, f"{prefix}{p:0{width}d}{ext}")
-                if not os.path.isfile(sib):
-                    raise ValueError(f"{sib}: missing")
-                s_actual, s_head = _read_header(sib)
-                s_magic, s_ver, s_n, s_fbytes, s_pidx, s_pcnt, s_pid, s_flags, s_res = HEADER.unpack_from(s_head, 0)
-                if (s_magic != MAGIC or s_ver != VERSION_V3 or s_pidx != p
-                        or s_pcnt != part_count or s_pid != pack_id or s_flags != 0 or any(s_res)):
-                    raise ValueError(f"{sib}: not this pack")
-                if s_fbytes < HEADER_BYTES or s_actual < s_fbytes:
-                    raise ValueError(f"{sib}: truncated")
-                if s_n > MAX_SECTIONS:
-                    raise ValueError(f"{sib}: invalid section table in part {p}")
-                for j in range(s_n):
-                    ename, eoff, esize, edigest, *_ = ENTRY.unpack_from(s_head, HEADER.size + j * ENTRY.size)
-                    ekey = ename.rstrip(b"\0").decode()
-                    ext_tables[p - 1].append((ekey, eoff, esize, edigest))
-                self.part_paths[p - 1] = sib
-                part_sizes[p - 1] = s_fbytes
-                total += s_fbytes
-            self.total_bytes = total
-        else:
-            self.total_bytes = file_bytes
+    def _companion(self, head, n, file_bytes, actual, read):
+        # The ATX/DFlash manifest predates the v3 sibling table. The only
+        # external range is a verified descriptor for the base's gguf.
+        def require(ok):
+            if not ok:
+                raise ValueError(f'{self.path}: invalid DFlash companion')
 
-        per_part_spans: dict[int, list[tuple[int, int]]] = {}
-        for name, off, size, digest, pidx, eflags, eres in raw_entries:
-            key = name.rstrip(b"\0").decode()
-            if not key or not name.endswith(b"\0") or "\0" in key or key in self.sections:
-                raise ValueError(f"{path}: invalid or duplicate section name")
-            if eflags or any(eres):
-                raise ValueError(f"{path}: unsupported flags or non-zero reserved bytes in section {key}")
-            sec_part = 1 if pidx == 0 else pidx
-            if not 1 <= sec_part <= part_count or not self.part_paths[sec_part - 1]:
-                raise ValueError(f"{path}: section {key} references undeclared part {sec_part}")
-            pbytes = part_sizes[sec_part - 1]
-            if off < HEADER_BYTES or off % SECTION_ALIGN or off + size > pbytes:
-                raise ValueError(f"{path}: section {key} outside part {sec_part} or misaligned")
-            if sec_part >= 2:
-                table = ext_tables[sec_part - 1]
-                if self.is_manifest:
-                    if (key, off, size, digest) not in table:
-                        raise ValueError(f"{path}: external section {key} does not match any section in {self.part_paths[sec_part - 1]}")
-                else:
-                    if not any(tn == key and to == off and ts == size and td == digest for tn, to, ts, td in table):
-                        raise ValueError(f"{path}: section {key} disagrees with part {sec_part}")
-            if key == "meta" and (not size or size > 64 << 20):
-                raise ValueError(f"{path}: invalid metadata size")
-            self.sections[key] = (off, size, digest)
-            self.section_paths[key] = self.part_paths[sec_part - 1]
-            self.section_parts[key] = sec_part
-            if size:
-                per_part_spans.setdefault(sec_part, []).append((off, off + size))
-        for sp, spans in per_part_spans.items():
-            end = HEADER_BYTES
-            for start, stop in sorted(spans):
-                if start < end:
-                    raise ValueError(f"{path}: overlapping .basalt sections in part {sp}")
-                end = max(end, stop)
+        require(n <= MAX_SECTIONS and file_bytes == actual and not any(head[25:28])
+                and head[28:32] == b'\x02\0\0\0' and head[48:64] == b'\x01' + bytes(15))
+        self.version = VERSION
+        self.parts, self.part_bytes = [self.path], [file_bytes]
+        self.pack_id = hashlib.sha256(head).digest()
+        self.sections, self.part_of = {}, {}
+        spans = []
+        for i in range(n):
+            raw, off, size, digest, pt, reserved = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+            name = raw.rstrip(b'\0').decode()
+            external = pt == 2
+            require(name and len(name) < 64 and '\0' not in name and name not in self.sections and not any(reserved)
+                    and pt <= 2 and (name == 'gguf') == external and size and off >= HEADER_BYTES
+                    and off % SECTION_ALIGN == 0 and (external or off + size <= file_bytes))
+            if not external:
+                require(all(end <= off or start >= off + size for start, end in spans))
+                spans.append((off, off + size))
+            self.sections[name] = off, size, digest
+            self.part_of[name] = int(external)
+        require({'meta', 'gguf', 'dflash', 'parts'} <= self.sections.keys())
+        off, size, digest = self.sections['parts']
+        require(size <= 1 << 20)
+        data = read(off, size)
+        require(len(data) == size and hashlib.sha256(data).digest() == digest)
+
+        def unique(pairs):
+            result = dict(pairs)
+            require(len(result) == len(pairs))
+            return result
+
+        manifest = json.loads(data.decode('utf-8'), object_pairs_hook=unique)
+        require(isinstance(manifest, dict) and type(manifest.get('version')) is int
+                and manifest['version'] == 1 and isinstance(manifest.get('parts'), list)
+                and len(manifest['parts']) == 1 and isinstance(manifest['parts'][0], dict))
+        row = manifest['parts'][0]
+        name = row.get('path')
+        size = row.get('file_bytes')
+        self.base_sha256 = row.get('header_sha256')
+        require(type(row.get('part')) is int and row['part'] == 2 and isinstance(name, str) and name.endswith('.basalt')
+                and not any(c in name for c in '/\\:\0') and not PureWindowsPath(name).is_reserved()
+                and name.casefold() != os.path.basename(self.path).casefold()
+                and type(size) is int and HEADER_BYTES <= size < 1 << 63
+                and isinstance(self.base_sha256, str) and len(self.base_sha256) == 64
+                and all(c in '0123456789abcdef' for c in self.base_sha256))
+        self.parts.append(os.path.join(os.path.dirname(self.path), name))
+        self.part_bytes.append(size)
+        require(sum(self.sections['gguf'][:2]) <= size)
+
+
+class ModelFile(ModelHeader):
+    """A pack: `path` is its file, or its part 1 (NAME-01.basalt) when it comes in parts. `sections` maps each name to
+    (offset inside its part's file, bytes, sha256); `parts` lists the files, `part_of` the index of each section's."""
+
+    def __init__(self, path: str, versions: tuple[int, ...] = (LEGACY_VERSION, VERSION), one_file: bool = False,
+                 *, snapshot: dict[str, int] | None = None, check=None):
+        """`snapshot`: require exactly these sibling names and sizes, and verify all sections before publication."""
+        with open(path, 'rb') as source:
+            def read(off, size):
+                source.seek(off)
+                return source.read(size)
+
+            super().__init__(path, source.read(HEADER_BYTES), os.fstat(source.fileno()).st_size, read, versions, one_file)
+        if snapshot is not None:
+            if {os.path.basename(p): size for p, size in zip(self.parts, self.part_bytes)} != snapshot:
+                raise ValueError(f'{path}: unexpected snapshot contents')
+            self.check_layout()
+            tables = [[] for _ in self.parts]
+            for row in self._table():
+                tables[row[1]].append(row)
+        for i, where in enumerate(self.parts[1:], 1):
+            name = os.path.basename(where)
+            try:
+                st = os.lstat(where)
+            except FileNotFoundError:
+                raise ValueError(f'{name}: missing') from None
+            if not stat.S_ISREG(st.st_mode) or getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError(f'{name}: unsafe part file')
+            if st.st_size < self.part_bytes[i]:
+                raise ValueError(f'{name}: truncated')
+            head = _read_head(where)
+            if self.base_sha256 is not None:
+                if st.st_size != self.part_bytes[i] or hashlib.sha256(head).hexdigest() != self.base_sha256:
+                    raise ValueError(f'{path}: invalid DFlash companion (base header)')
+                base = ModelFile(where, versions=(LEGACY_VERSION,), one_file=True)
+                base.check_layout()
+                if base.total_bytes != st.st_size or base.sections.get('gguf') != self.sections['gguf'] \
+                        or not base.verify('gguf', check=check):
+                    raise ValueError(f'{path}: invalid DFlash companion (base gguf)')
+                if snapshot is not None:
+                    base._verify_snapshot(check, {'gguf'})
+                continue
+            h = HEADER.unpack_from(head)
+            if h[0] != MAGIC or h[1] != VERSION or h[4] != i or h[5] != len(self.parts) - 1 \
+                    or h[7] != self.pack_id or h[3] != self.part_bytes[i]:
+                raise ValueError(f'{name}: not this pack')
+            if snapshot is not None:
+                tables[i].sort(key=lambda e: e[2])
+                if head != build_header(i, len(self.parts) - 1, self.pack_id, h[3], tables[i]):
+                    raise ValueError(f'{name}: inconsistent section table')
+        if snapshot is not None:
+            self._verify_snapshot(check, {'gguf', 'parts'} if self.base_sha256 is not None else set())
+
+    def _verify_snapshot(self, check, verified):
+        for name in self.sections:
+            if name not in verified and not self.verify(name, check=check):
+                raise ValueError(f'{self.path}: SHA-256 mismatch for {name}')
+
+    @property
+    def total_bytes(self) -> int:
+        """The size of every part together."""
+        return sum(self.part_bytes)
 
     def names(self) -> list[str]:
         return list(self.sections)
@@ -731,30 +534,335 @@ class ModelFile:
         off, size, _ = self.sections[name]
         return off, size
 
-    def section_location(self, name: str) -> tuple[str, int, int]:
+    def at(self, name: str) -> tuple[str, int, int]:
+        """(the part file that holds the section, its offset in that file, its bytes)."""
         off, size, _ = self.sections[name]
-        return self.section_paths[name], off, size
+        return self.parts[self.part_of[name]], off, size
 
     def read(self, name: str) -> bytes:
-        fpath, off, size = self.section_location(name)
-        with open(fpath, "rb") as f:
+        path, off, size = self.at(name)
+        with open(path, "rb") as f:
             f.seek(off)
-            data = f.read(size)
-            if len(data) != size:
-                raise ValueError(f"{fpath}: truncated section {name}")
-            return data
+            return f.read(size)
 
-    def verify(self, name: str) -> bool:
-        off, size, digest = self.sections[name]
-        fpath = self.section_paths[name]
+    def verify(self, name: str, chunk_bytes: int = COPY_CHUNK, *, check=None) -> bool:
+        digest = self.sections[name][2]
+        path, off, size = self.at(name)
         h = hashlib.sha256()
-        with open(fpath, "rb") as f:
+        with open(path, "rb") as f:
             f.seek(off)
             left = size
             while left > 0:
-                b = f.read(min(COPY_CHUNK, left))
+                if check is not None:
+                    check()
+                b = f.read(min(chunk_bytes, left))
                 if not b:
                     return False
                 h.update(b)
                 left -= len(b)
         return h.digest() == digest
+
+
+# ---------------------------------------------------------------------------------------------------------------- parts
+
+def stem_of(path: str) -> str:
+    """The pack's name without its part number and extension: DeepSeek-V4.1-Flash-1214-01.basalt -> DeepSeek-V4.1-Flash-1214."""
+    name = os.path.basename(path)
+    if name.endswith(FIRST_SUFFIX):
+        return name[:-len(FIRST_SUFFIX)]
+    if name.endswith(".basalt"):
+        return name[:-len(".basalt")]
+    return name
+
+
+def glue_names(meta: bytes, names) -> set[str]:
+    """The sections that must share a part: `gguf` and every section a tensor of meta.tensors lives in (the engine reads
+    them through one GGUF view of one file)."""
+    tensors = json.loads(meta).get("tensors") or {}
+    group = {"gguf"} | {t["section"] for t in tensors.values() if isinstance(t, dict) and isinstance(t.get("section"), str)}
+    group &= set(names)
+    return group if len(group) > 1 else set()
+
+
+def _end_after(pos: int, sizes) -> int:
+    for size in sizes:
+        pos = _align(pos) + size
+    return pos
+
+
+def plan_parts(sections: list[tuple[str, int]], limit: int, glue=frozenset()) -> list[list[str]]:
+    """Packs `sections` ((name, bytes) in file order) greedily into parts of at most `limit` bytes each (a part is its
+    header and its sections at 2 MiB multiples). The sections of `glue` count as one. One that cannot fit a part alone
+    is an error naming it. Returns the section names of each part."""
+    atoms: list[list[tuple[str, int]]] = []
+    glued = None
+    for name, size in sections:
+        if name in glue:
+            if glued is not None:
+                atoms[glued].append((name, size))
+                continue
+            glued = len(atoms)
+        atoms.append([(name, size)])
+    parts: list[list[str]] = []
+    cur: list[str] = []
+    pos = HEADER_BYTES
+    for atom in atoms:
+        sizes = [s for _, s in atom]
+        label = " + ".join(n for n, _ in atom)
+        if _end_after(HEADER_BYTES, sizes) > limit:
+            raise ValueError(f"section {label}: {sum(sizes)} bytes, more than a part of {limit} bytes may hold")
+        if cur and _end_after(pos, sizes) > limit:
+            parts.append(cur)
+            cur, pos = [], HEADER_BYTES
+        cur += [n for n, _ in atom]
+        pos = _end_after(pos, sizes)
+    parts.append(cur)
+    if len(parts) > MAX_PARTS:
+        raise ValueError(f"{len(parts)} parts, at most {MAX_PARTS}: raise the part size")
+    return parts
+
+
+class PartPlan:
+    """Where each section goes when a pack with sections `info` ({name: (bytes, sha256)}, in table order) is cut as
+    `plan` says: `where[name]` = (part, offset), `sizes` = each part's file size, and the headers."""
+
+    def __init__(self, info: dict[str, tuple[int, bytes]], plan: list[list[str]]):
+        self.plan = plan
+        self.where: dict[str, tuple[int, int]] = {}
+        self.sizes: list[int] = []
+        for k, names in enumerate(plan):
+            pos = HEADER_BYTES
+            for n in names:
+                off = _align(pos)
+                self.where[n] = (k, off)
+                pos = off + info[n][0]
+            self.sizes.append(pos)
+        self.table = [(n, self.where[n][0], self.where[n][1], info[n][0], info[n][1]) for n in info]
+        self.pack_id = pack_id_of(self.table) if len(plan) > 1 else b"\0" * 32
+
+    def header(self, k: int) -> bytes:
+        own = [e for e in self.table if e[1] == k]
+        own.sort(key=lambda e: e[2])
+        if k == 0:
+            return build_header(0, len(self.plan) - 1, self.pack_id, self.sizes[0], self.table, self.sizes[1:])
+        return build_header(k, len(self.plan) - 1, self.pack_id, self.sizes[k], own)
+
+    def paths(self, folder: str, stem: str) -> list[str]:
+        if len(self.plan) == 1:
+            return [os.path.join(folder, stem + ".basalt")]
+        first = os.path.join(folder, stem + FIRST_SUFFIX)
+        return [first] + [part_path(first, k) for k in range(1, len(self.plan))]
+
+
+def _info_of(m: "ModelFile") -> dict[str, tuple[int, bytes]]:
+    return {n: (v[1], v[2]) for n, v in m.sections.items()}
+
+
+def resplit(src: str, out_dir: str, limit: int) -> list[str]:
+    """Writes the pack at `src` (one file or part 1) as a pack of parts of at most `limit` bytes in `out_dir`, a plain
+    NAME.basalt when it fits one file. Every section arrives byte for byte and is checked against its hash on the way.
+    Nothing existing is overwritten; what a failure wrote is removed. Returns the files."""
+    m = ModelFile(src)
+    plan = PartPlan(_info_of(m), plan_parts([(n, v[1]) for n, v in m.sections.items()], limit,
+                                            glue_names(m.read("meta"), m.sections) if "meta" in m.sections else frozenset()))
+    paths = plan.paths(out_dir, stem_of(src))
+    for p in paths:
+        if os.path.exists(p):
+            raise FileExistsError(p)
+    made: list[str] = []
+    try:
+        for k, p in enumerate(paths):
+            with open(p, "xb") as f:
+                made.append(p)
+                f.write(b"\0" * HEADER_BYTES)
+                for n in plan.plan[k]:
+                    path, off, size = m.at(n)
+                    f.seek(plan.where[n][1])
+                    h = hashlib.sha256()
+                    with open(path, "rb") as s:
+                        s.seek(off)
+                        left = size
+                        while left > 0:
+                            b = s.read(min(COPY_CHUNK, left))
+                            if not b:
+                                raise IOError(f"{path}: short read in {n}")
+                            h.update(b)
+                            f.write(b)
+                            left -= len(b)
+                    if h.digest() != m.sections[n][2]:
+                        raise ValueError(f"{os.path.basename(src)}: section {n} does not match its hash")
+                f.truncate(plan.sizes[k])
+                f.seek(0)
+                f.write(plan.header(k))
+                _sync(f)
+    except BaseException:
+        for p in made:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        raise
+    return paths
+
+
+def _read_at(f, off: int, n: int) -> bytes:
+    """`n` bytes at `off` of the unbuffered binary file `f` (it is used by one thread)."""
+    f.seek(off)
+    out = bytearray()
+    while len(out) < n:
+        b = f.read(n - len(out))
+        if not b:
+            break
+        out += b
+    return bytes(out)
+
+
+def _chunk_read_back(path: str, off: int, n: int, buf) -> bytes:
+    """`n` bytes at `off` (a multiple of 4096) of `path`, which the caller has already fsynced, read through a fresh
+    handle. The guarantee that they come from the disk and not the page cache depends on the platform. Where the OS has
+    O_DIRECT (Linux) the read bypasses the cache and `buf` (page-aligned, a multiple of 4096 bytes) receives it.
+    Elsewhere (Windows, macOS) Python has no uncached open: the fsync (FlushFileBuffers, F_FULLFSYNC) has made the
+    data durable, and the read is served by the OS cache, which holds what the write put there and so catches a
+    wrong write but not a disk that returns other bytes than it stored."""
+    flag = getattr(os, "O_DIRECT", 0)
+    if not flag:
+        with open(path, "rb", buffering=0) as f:
+            return _read_at(f, off, n)
+    fd = os.open(path, os.O_RDONLY | flag)
+    with os.fdopen(fd, "rb", buffering=0) as f:
+        f.seek(off)
+        want = (n + 4095) // 4096 * 4096
+        got = f.readinto(memoryview(buf)[:want])
+        return bytes(memoryview(buf)[:min(got or 0, n)])
+
+
+def _sync_dir(folder: str) -> None:
+    """Makes a rename in `folder` durable. Windows has no directory handle to fsync; NTFS journals the rename."""
+    if os.name == "nt":
+        return
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
+    """Cuts the one-file pack at `path` into parts of at most `limit` bytes without a second copy of it: the sections
+    of the later parts move out of the file's tail into their new files, chunk by chunk, and each chunk is read back
+    from the disk and compared before the file is shortened past it. The head of the file stays where it is as part 1.
+    A crash loses nothing: the journal NAME.split keeps what resumes the work (run it again), and a chunk is in the old
+    file or in a verified new one. Returns the files. Sections in part 1 must stay at their original offsets."""
+    folder = os.path.dirname(os.path.abspath(path))
+    stem = stem_of(path)
+    first = os.path.join(folder, stem + FIRST_SUFFIX)
+    journal = os.path.join(folder, stem + ".split")
+    head = _read_head(path)
+    magic, version, n, file_bytes, part, extra, _, _pid = HEADER.unpack_from(head, 0)
+    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or part != 0:
+        raise ValueError(f"{path}: not part 1 of a version {VERSION} pack")
+    entries = []
+    for i in range(n):
+        raw, off, size, digest, pt, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+        entries.append((raw.rstrip(b"\0").decode(), off, size, digest, pt))
+    info = {e[0]: (e[2], e[3]) for e in entries}
+    src_off = {e[0]: e[1] for e in entries}
+    if extra > 0:                                # the new header is in: only the rename and the journal are left
+        if not os.path.exists(journal):
+            raise ValueError(f"{path}: already in parts")
+        if path != first:
+            os.rename(path, first)
+        os.remove(journal)
+        return [first] + [part_path(first, k) for k in range(1, extra + 1)]
+    if os.path.exists(journal):
+        with open(journal) as j:
+            state = json.load(j)
+        if state["limit"] != limit or state["header"] != head.hex():
+            raise ValueError(f"{journal}: belongs to another split of this file")
+        glue = set(state["glue"])
+    else:
+        if os.path.getsize(path) != file_bytes:
+            raise ValueError(f"{path}: {os.path.getsize(path)} bytes, its table says {file_bytes}")
+        glue = glue_names(ModelFile(path).read("meta"), info) if "meta" in info else set()
+    plan = PartPlan(info, plan_parts([(e[0], e[2]) for e in entries], limit, glue))
+    if len(plan.plan) == 1:
+        if file_bytes > limit:
+            raise ValueError(f"{path}: pack is {file_bytes} bytes, above the {limit}-byte limit. Use tools/resplit.py --out")
+        return [path]
+    paths = plan.paths(folder, stem)
+    head_end = max((src_off[n_] + info[n_][0] for n_ in plan.plan[0]), default=HEADER_BYTES)
+    moved = [n_ for names in plan.plan[1:] for n_ in names]
+    if any(src_off[n_] < head_end for n_ in moved):
+        raise ValueError(f"{path}: part 1's sections are not all before the others in the file; use tools/resplit.py --out")
+    for name in plan.plan[0]:
+        if plan.where[name][1] != src_off[name]:
+            raise ValueError(f"{path}: part 1 would move section {name}. Use tools/resplit.py --out")
+    if not os.path.exists(journal):
+        for p in paths[1:] + ([first] if first != path else []):
+            if os.path.exists(p):
+                raise FileExistsError(p)
+        with open(journal + ".tmp", "w") as j:
+            json.dump({"limit": limit, "header": head.hex(), "glue": sorted(glue)}, j)
+            _sync(j)
+        os.replace(journal + ".tmp", journal)
+    for k in range(1, len(paths)):
+        if not os.path.exists(paths[k]):
+            with open(paths[k], "xb") as f:
+                f.write(plan.header(k))
+                _sync(f)
+        elif _read_head(paths[k]) != plan.header(k):
+            raise ValueError(f"{paths[k]}: not what this split wrote")
+    import mmap
+    buf = mmap.mmap(-1, chunk + 4096)
+    src = open(path, "r+b", buffering=0)
+    dsts = {}
+    try:
+        for k in range(1, len(paths)):
+            dsts[k] = open(paths[k], "r+b", buffering=0)
+        src.seek(0, os.SEEK_END)
+        cut = src.tell()
+        for name in sorted(moved, key=lambda x: -src_off[x]):
+            size = info[name][0]
+            k, dst = plan.where[name]
+            end = min(size, max(0, cut - src_off[name]))
+            while end > 0:
+                a = (end - 1) // chunk * chunk
+                data = _read_at(src, src_off[name] + a, end - a)
+                if len(data) != end - a:
+                    raise IOError(f"{path}: short read in {name}")
+                dsts[k].seek(dst + a)
+                dsts[k].write(data)
+                _sync(dsts[k])
+                if _chunk_read_back(paths[k], dst + a, len(data), buf) != data:
+                    raise IOError(f"{paths[k]}: {name} was not written as read; {path} is not shortened")
+                cut = src_off[name] + a
+                src.truncate(cut)
+                _sync(src)
+                end = a
+        for k in range(1, len(paths)):
+            dsts[k].truncate(plan.sizes[k])
+            _sync(dsts[k])
+        src.truncate(plan.sizes[0])
+        _sync(src)
+        src.seek(0)
+        src.write(plan.header(0))
+        _sync(src)
+    finally:
+        buf.close()
+        src.close()
+        for f in dsts.values():
+            f.close()
+    if path != first:
+        os.rename(path, first)
+    _sync_dir(folder)
+    os.remove(journal)
+    return paths
+
+
+def verify_all(path: str, workers: int = 4) -> list[str]:
+    """Reads every section of the pack back against its hash; the names of those that differ."""
+    from concurrent.futures import ThreadPoolExecutor
+    m = ModelFile(path)
+    names = m.names()
+    with ThreadPoolExecutor(workers) as ex:
+        return [n for n, ok in zip(names, ex.map(m.verify, names)) if not ok]

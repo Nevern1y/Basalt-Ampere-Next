@@ -54,6 +54,14 @@ Eight prompts: the first 101 tokens through the prompt path, then the next 601 r
 
 Rounding the attention's projections too moves the rows after the prompt three to four times as far.
 
+On compute capability 8.x the products run W8A8 on the int8 tensor cores: each weight is its NVFP4 value rounded to a step of
+its row's largest magnitude / 127, and the activations (MLP and attention, no static scales) are rounded the same way per token.
+A product's rms error against the exact one is 0.14 to 0.44 times the W4A4 product's. Over quality suite v2, each conversation of
+up to 8,000 tokens read as one prompt up to its last 256 scored rows (349,041 tokens) and those rows scored by decode, 410
+conversations and 96,879 rows, `--kv int8`, `--spec 0`, on compute capability 8.9, against BF16 and paired with the W4A4 products that card ran before:
+mean KLD 0.04061 against 0.04151 (-0.00090, 95% -0.00136 to -0.00044), top-1 94.38% against 94.35% (+0.03 points, -0.07 to
++0.12), NLL -0.0025 (-0.0033 to -0.0017).
+
 ## KV cache
 
 `--kv fp16` (the default) keeps the keys and values in fp16; `int8` keeps signed 8-bit codes with an fp16 scale per 64
@@ -135,8 +143,30 @@ is recommended for serving).
 Reproduce any row against `ref_glimmer15_bf16_assistant.safetensors` with:
 
 ```sh
-basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --kv fp16 --spec 0 --quality --quality-ref ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864 --quality-boot 2000
+basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --kv fp16 --spec 0 --quality ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864 --quality-boot 2000
 ```
+
+### STQ DFlash 2 drafter
+
+Packs may also store any or all of the DFlash 2 drafter's 51 dense projections (`dflash.fc.0..4`, per-layer attention
+and MLP weights, `attn_conv.weight`/`ffn_conv.weight`, and `dflash.selector.hidden.weight`) in `STQ_PAIR1` format
+quantized directly from `meta-models/Muse-Glimmer-1.5-30B-assistant` BF16, while leaving `dflash.selector.pred`,
+`dflash.selector.succ`, drafter norms, and `*_conv.base` kernels in their original formats. This is
+trunk-format-independent (works with NVFP4, MXFP8, and STQ trunks) and leaves the target trunk and speculative
+verification path unchanged:
+
+- **Target quality:** `--spec 16` greedy output matched `--spec 0` bit-for-bit (SHA-256) over 128 generated tokens across
+  all three tested configurations (single-card `STQ-3.50bpw-Attn4.00` with `0.87 GiB` and `0.95 GiB` STQ drafters, and
+  2-GPU split `NVFP4` with the `0.87 GiB` STQ drafter); no separate target-distribution KLD suite was run.
+- **Footprint:** a mixed-bitrate allocation (2.00 bpw FFN, 2.75 bpw attention/FC/conv, 3.00 bpw `selector.hidden`) cuts
+  drafter weights from `1.74 GiB` to `0.87 GiB` (`−50%`), and packing STQ drafter weights into one 4 KiB-aligned slab plus
+  skipping cuBLAS prompt workspace reduces total card footprint by `~1.02–1.27 GiB` (bringing `STQ-3.50bpw-Attn4.00` +
+  32K INT8 KV + DFlash 2 within 16 GB at the default 1024 MiB VRAM reserve).
+- **Acceptance & latency:** because DFlash 2 decode blocks (`T = 16`) are bandwidth-bound, reading half as many weight bytes
+  reduces draft pass latency (`3.13 ms` vs `3.50 ms` per window) while keeping acceptance within ~0.3–0.6 pp of the stock NVFP4
+  drafter across `conv`, `struct`, and `prose`. In those comparisons, only the 51 dense projections were quantized from the
+  BF16 release; the remaining 34 drafter tensors (`dflash.selector.pred`, `dflash.selector.succ`, norms, and `*_conv.base`)
+  were kept byte-identical from the published NVFP4 release pack.
 
 ## 8-bit packs
 

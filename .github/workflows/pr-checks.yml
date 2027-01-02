@@ -1,0 +1,64 @@
+name: pr-checks
+
+on:
+  pull_request:
+    branches: [ampere-sm86]
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Guard against upstream docs/community/runs submissions
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          WRONG=$(git diff --name-only "$BASE_SHA" HEAD -- 'docs/community/runs/' || true)
+          if [ -n "$WRONG" ] && [ "$PR_AUTHOR" != "dunkman" ]; then
+            echo "::error::Ampere community benchmark runs belong under docs/ampere-community/runs/, not docs/community/runs/ (which tracks upstream)."
+            echo "Files found under docs/community/runs/:"
+            echo "$WRONG"
+            echo ""
+            echo "Please move your file(s) to docs/ampere-community/runs/<model-slug>/<id>.json and validate with:"
+            echo "  python3 tools/check_benchmarks.py docs/ampere-community"
+            exit 1
+          fi
+
+      - name: Repo hygiene checks
+        run: |
+          python3 tools/flags/gen.py --check
+          bash tools/check_cu_includes.sh
+          bash tools/check_stderr_logging.sh
+          bash tools/check_platform_boundary.sh
+
+      - name: Validate community benchmark JSONs if touched
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          CHANGED=$(git diff --name-only "$BASE_SHA" HEAD || true)
+          if echo "$CHANGED" | grep -q '^docs/ampere-community/'; then
+            python3 tools/check_benchmarks.py docs/ampere-community
+            python3 tools/build_ampere_bench_index.py --dir docs/ampere-community --dry-run
+            NON_BENCH=$(echo "$CHANGED" | grep -v '^docs/ampere-community/runs/.*\.json$' || true)
+            if [ -z "$NON_BENCH" ]; then
+              echo "### Benchmark-only PR validated" >> "$GITHUB_STEP_SUMMARY"
+              echo "All modified files are valid JSON runs under \`docs/ampere-community/runs/\` and passed schema + dashboard index checks." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi

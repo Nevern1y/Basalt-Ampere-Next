@@ -1,0 +1,39 @@
+{
+  "submitter": "VenimK",
+  "date": "2026-12-29",
+  "commit": "f81bbd5e3f",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3060",
+      "vram_gib": 12,
+      "power_w": 170,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.3,
+      "sm_mhz": 1957,
+      "mem_mhz": 7301
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 9 5900X, 12 cores",
+  "ram_gbps": 51.8,
+  "os": "Linux",
+  "quant": "IQ4_XS",
+  "kv": "int8",
+  "prefill_16k_tps": 2503.9,
+  "prefill_64k_tps": 3477.4,
+  "decode_tps": 183.8,
+  "decode_conv_tps": 124.3,
+  "decode_struct_tps": 226.0,
+  "decode_prose_tps": 106.2,
+  "accept_conv_pct": 66.1,
+  "accept_struct_pct": 93.6,
+  "accept_prose_pct": 61.6,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Heretic-v3 IQ4_XS+MTP finetune, RTX 3060 12GB LXC. Production: --resident-experts --expert-cache 2048 --ple-io ram --drafter dflash2 --spec 8."
+}

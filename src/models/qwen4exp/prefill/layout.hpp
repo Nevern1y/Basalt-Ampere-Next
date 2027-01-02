@@ -53,20 +53,22 @@ constexpr size_t MMQ_TAIL = 4096;
 // tail {s_gate, s_up, s_down, 0}, gathered with it and applied in mmq::swiglu.
 constexpr size_t MMQ_SCALES = (size_t) MMQ_GROUP * 16;
 struct MmqPlan {
-    bool any = false, fallback = true, fitq_any = false;
-    std::vector<char> layer;                   // per layer: 0=FP16, 1=MMQ, 2=FITQ-MMQ
+    bool any = false, fallback = true;
+    std::vector<char> layer;                   // per layer: MMQ
     size_t gu_max = 0, d_max = 0;
+    // MXFP8 experts at N x FF (gate, up and down): the FP8 block-scaled tensor cores at every chunk size (expert_mx8.cpp)
+    bool mx8_any = false;
+    std::vector<char> mx8;                     // per layer
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
 constexpr int64_t FP4_MIN_TOKENS = 1024;
-// The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
-// chunk.
-constexpr int64_t kPeerSlowRows = 2559;
-// An NVFP4 pack on a peer without FP4 tensor cores (sm_89): the peer computes its experts with MMQ's integer
-// per-16-scale dot, and past this size its share binds the chunk.  On an RTX 5090 with an RTX 4080 peer the share is
-// x1.26 at 256 tokens, x1.13 at 512, x1.00 at 768 and x0.85 at 1,000 against the main card alone.
-constexpr int64_t kPeerNoFp4Rows = 767;
+// Launch row cap for PeerShare's intermediate buffers on the peer card: capping per-launch rows bounds peer scratch
+// VRAM even when T_max spans all routed-only chunk sizes up to kStreamAllMinPeer - 1.
+constexpr int64_t kPeerLaunchRowsMax = 1024;
+// Longest chunk size for which prompt-split defers to CUDA0 + PeerShare instead of splitting layers across cards
+// (kept below kSplitMinChunk so layer-split prompt pipelining is unchanged).
+constexpr int64_t kPeerSplitDeferMax = 2559;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
 
 struct Fp4Ptrs {
@@ -78,33 +80,41 @@ struct Fp4FusedPtrs {
     uint8_t *a4x, *a4h;
     float *gsx, *gsh;
     void* grp;
-    int32_t *tile_off, *blk_off;
+    int32_t *tile_off = nullptr, *blk_off = nullptr, *blk_gate = nullptr;
+    void* map = nullptr;
 };
 // Where the FP4 path's tables sit in Xq (the layer's token planes) and Hq (a group's H), as moe_bufs sized them.
+
+// The MXFP8 path's buffers (moe_bufs): the tokens' activation planes in Xq, the products' FP32 H [T * K][FF] in H, its
+// activation planes then the blob table and block plan in Hq, the GPU grouping tables in GU.
+struct Mx8Ptrs {
+    void* xa;
+    float* hf;
+    void* ha;
+    unsigned long long* blobs;
+    int32_t* blk_off;
+    void* grp;
+};
+Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T);
 
 const MmqPlan& mmq_plan();
 float* grp_scales(uint8_t* grp_d);
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
                 basalt::kernels::KvHostPools& st, bool& ok);
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table);
-uint64_t gdn_qkv_bytes(size_t T);
 uint64_t gdn_set_bytes(size_t T);
-uint64_t hc_set_bytes(size_t T);
+uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes);
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s);
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = false);
 bool fused_layout(size_t T, bool src);
-/// The FP4 block-scaled tensor cores (mma kind::mxf4nvf4, fp4/moe_fp4.cu, built for 12.0a only) exist on compute
-/// capability 12.x.  On another card (Ada, 8.9) an NVFP4 pack's prompt experts take the MMQ path (int8 tiles from the
-/// pack's NVFP4 blocks, mmq_nvfp4.cu) for every chunk size, and the buffers are sized for it.  True only when every
-/// card the engine uses is 12.x, so a mixed set (a Blackwell main card, an Ada tier card) takes MMQ on all of them.
-bool fp4_tensor_cores();
 bool fp4_fused_layout(size_t T, bool src);
 bool fp4_pack();
 size_t fp4_x_bytes(size_t tokens, int64_t ne);
 size_t fp4_h_bytes(size_t rows);
 bool fp4_every_layer();
 size_t group_rows_cap(size_t T);
+size_t dm_floats(size_t T, bool fp4_fused);
 Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t n_expert);
 Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_expert);
 

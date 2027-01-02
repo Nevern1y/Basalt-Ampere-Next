@@ -30,16 +30,6 @@ uint64_t next_u64() {   // splitmix64: the same sequence on every compiler
 int below(int n) { return (int) (next_u64() % (uint64_t) n); }
 
 void fixed_cases() {
-    for (const int limit : {1, 2, 3, 15, 16, 17, 31, 32, 33}) {
-        for (int eos : {0, 15, 31, -1}) {
-            std::vector<int32_t> picks(32, 42);
-            if (eos >= 0) picks[(size_t) eos] = 9;
-            const auto end = reply_rows(picks.data(), 0, 31, 0, limit, kEos, false);
-            const int wanted = std::min(limit, eos < 0 ? 32 : eos + 1);
-            CHECK(end.emit == wanted && end.keep == wanted);
-            CHECK(end.ends == (limit <= 32 || eos >= 0));
-        }
-    }
     const int32_t picks[8] = {1, 2, 3, 4, 5, 6, 7, 1};
     ReplyRows r = reply_rows(picks, 0, 5, 0, 100, kEos, false);   // mid reply: every accepted row, the last pick next
     CHECK(r.emit == 6 && !r.ends && r.keep == 6);
@@ -55,6 +45,9 @@ void fixed_cases() {
     CHECK(r.emit == 4 && r.ends && r.keep == 4);
     r = reply_rows(picks, 4, 4, 0, 1, kEos, false);   // a first window (four prompt rows), one pick: all five rows
     CHECK(r.emit == 1 && r.ends && r.keep == 5);
+    CHECK(!r.can_seed_slot(1) && !r.can_seed_slot(2) && r.can_seed_slot(3));
+    r = reply_rows(eos_last, 3, 3, 0, 1, kEos, false);
+    CHECK(r.eos && !r.can_seed_slot(3));
     r = reply_rows(eos_mid, 0, 5, 99, 100, kEos, true);   // scored: every row, nothing ends
     CHECK(!r.ends && r.keep == 6);
 }

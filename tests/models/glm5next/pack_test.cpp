@@ -7,7 +7,9 @@
 // layer, 4 routed experts (layers 1,2 + drafter 3), 2 hyper-connection streams off, kpool 2.
 #include "models/glm5next/pack.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -22,9 +24,28 @@ void check(bool ok, const char* what) {
     }
 }
 
+bool file_exists(const std::string& p) {
+    FILE* f = std::fopen(p.c_str(), "rb");
+    if (f) {
+        std::fclose(f);
+        return true;
+    }
+    return false;
+}
+
+std::string scratch_pack(const char* name) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    return (std::filesystem::temp_directory_path() / (std::string(name) + std::to_string(stamp) + ".basalt")).string();
+}
+
 std::string fixture() {
-    const char* path = std::getenv("GLM5NEXT_TINY_PACK");
-    return path ? path : "";
+    if (const char* e = std::getenv("GLM5NEXT_TINY_PACK"); e && *e && file_exists(e)) return e;
+#ifdef GLM_SRC_DIR
+    const std::string out = "/tmp/glm5next_tiny_test.basalt";
+    const std::string cmd = "python3 '" GLM_SRC_DIR "/tools/convert/glm5next_tiny_pack.py' '" + out + "' >/dev/null 2>&1";
+    if (std::system(cmd.c_str()) == 0 && file_exists(out)) return out;
+#endif
+    return "";
 }
 
 /// The two refusal cases in main() rewrite the pack: layout digits here, a geometry key's name there. Both need the
@@ -50,7 +71,7 @@ bool pack_too_big_to_patch(const std::string& path, std::vector<unsigned char>& 
 int main() {
     const std::string path = fixture();
     if (path.empty()) {
-        std::printf("SKIP: no tiny pack; configure a Python interpreter with NumPy or set GLM5NEXT_TINY_PACK\n");
+        std::printf("SKIP: no tiny pack (set GLM5NEXT_TINY_PACK or provide python + the converter)\n");
         return 77;
     }
 
@@ -158,7 +179,7 @@ int main() {
         if (shaped) {
             bytes[line + 2] = '0';   // ggml type 0 (F32) for the gate/up rows
             bytes[line + 3] = ' ';
-            const std::string copy = "glm5next_fp32_experts.basalt";
+            const std::string copy = scratch_pack("glm5next_fp32_experts-");
             bool written = false;
             if (FILE* w = std::fopen(copy.c_str(), "wb")) {
                 written = std::fwrite(bytes.data(), 1, bytes.size(), w) == bytes.size();
@@ -194,7 +215,7 @@ int main() {
             check(at != std::string::npos, "the fixture's meta names block_count");
             if (at != std::string::npos) {
                 bytes[at + 1] = 'x';   // "block_count" -> "xbck_count", same length, so only the name changed
-                const std::string copy = "glm5next_renamed_key.basalt";
+                const std::string copy = scratch_pack("glm5next_renamed_key-");
                 bool written = false;
                 if (FILE* w = std::fopen(copy.c_str(), "wb")) {
                     written = std::fwrite(bytes.data(), 1, bytes.size(), w) == bytes.size();

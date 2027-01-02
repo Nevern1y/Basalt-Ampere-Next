@@ -1,0 +1,995 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Basalt-Ampere benchmarks</title>
+<meta name="description" content="basalt-bench results on NVIDIA Ampere GPUs: the standard community-1 runs in docs/ampere-community, and the older tables of docs/ampere-benchmarks.md marked as legacy.">
+<!-- Benchmark page for docs/ampere-community and docs/ampere-benchmarks.md. Copyright (c) 2026 SVWebo (https://github.com/SVWebo). MIT licence (see README); d3 in vendor/ is ISC. -->
+<script>
+// ---- Settings: the only part to edit. ------------------------------------------------------------
+// community: the basalt-bench --community runs. urls are tried in order; the first that loads is used
+//   (index.json is made by tools/build_ampere_bench_index.py, for example in the Pages workflow).
+//   If none loads, the page lists the run files through the GitHub API (tree) and reads them one by one.
+// legacy: Markdown files in the docs/ampere-benchmarks.md style, shown with a Legacy badge.
+// showLegacy: whether legacy runs are shown when the page opens (the "Show legacy runs" box; ?legacy=0 or 1).
+// gpu: '' shows all GPUs; set it (or open the page with ?gpu=RTX%203060) for a one-GPU page.
+window.BENCH = {
+  title: 'Basalt-Ampere benchmarks',
+  gpu: '',
+  showLegacy: true,
+  community: {
+    label: 'docs/ampere-community',
+    link: 'https://github.com/dunkman/Basalt-Ampere/blob/ampere-sm86/docs/ampere-community/',
+    urls: ['../ampere-community/index.json'],
+    tree: { api: 'https://api.github.com/repos/dunkman/Basalt-Ampere/git/trees/ampere-sm86?recursive=1',
+            prefix: 'docs/ampere-community/', raw: 'https://raw.githubusercontent.com/dunkman/Basalt-Ampere/ampere-sm86/', max: 400 },
+  },
+  legacy: [
+    { label: 'docs/ampere-benchmarks.md',
+      link: 'https://github.com/dunkman/Basalt-Ampere/blob/ampere-sm86/docs/ampere-benchmarks.md',
+      urls: ['../ampere-benchmarks.md', 'https://raw.githubusercontent.com/dunkman/Basalt-Ampere/ampere-sm86/docs/ampere-benchmarks.md'] },
+  ],
+  // Optional next-generation reference sets (off by default; ?ada=1 / ?blackwell=1).
+  references: [
+    { key: 'ada', checkbox: 'ref-ada', label: 'Basalt-Ada (40-series)', badge: 'Basalt-Ada', engine: 'Basalt-Ada', idPrefix: 'ada#',
+      link: 'https://github.com/dunkman/Basalt-Ampere/blob/ampere-sm86/docs/ampere-community/ada-ref/',
+      urls: ['../ampere-community/ada-index.json'],
+      tree: { api: 'https://api.github.com/repos/dunkman/Basalt-Ampere/git/trees/ampere-sm86?recursive=1',
+              prefix: 'docs/ampere-community/ada-ref/', raw: 'https://raw.githubusercontent.com/dunkman/Basalt-Ampere/ampere-sm86/', max: 200 } },
+    { key: 'blackwell', checkbox: 'ref-blackwell', label: 'Basalt Blackwell (50-series)', badge: 'Blackwell', engine: 'Basalt', idPrefix: 'bw#',
+      link: 'https://github.com/jesdga95/basalt/blob/main/docs/community/',
+      urls: ['../ampere-community/blackwell-index.json'] },
+  ],
+};
+</script>
+<style>
+/* The Basalt theme, adopted from the Basalt web console (serve/web/app.css) and basaltllm.com: basalt greys, ember accent, Geist.
+   The console is dark only; the light theme keeps the same family with the deeper ember for contrast on light grounds.
+   The GPU colours of the charts and the reference colours are the page's own. */
+@font-face { font-family: "Geist"; font-weight: 100 900; font-display: swap; src: url(fonts/geist-latin-wght.woff2) format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 100 900; font-display: swap; src: url(fonts/geist-mono-latin-wght.woff2) format("woff2"); }
+:root { --font-sans: "Geist", "Helvetica Neue", Arial, sans-serif; --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+:root, .light { --bg: #fbfaf8; --panel: #f3f2ef; --line: #e2e0db; --fg: #12161a; --muted: #56616c; --acc: #b8401a; --acc-bg: rgba(184,64,26,.08); --acc-ink: #ffffff;
+  --axis: #9aa4ad; --grid: #eceae6; --pop: #ffffff; --shadow: 0 6px 20px rgba(0,0,0,.12); color-scheme: light; }
+:root, .light { --g0: #2f72c9; --g1: #a8690a; --g2: #c2344f; --g3: #23865a; --g4: #7d4fd6; --g5: #167f8f; --g6: #86750f; --g7: #b84a1c; --g8: #4f62d1; --g9: #9a5a2a; } /* the dark hues, dark enough (4:1 or more) for the light background */
+.dark { --g0: #4e9af1; --g1: #f2a93b; --g2: #e8607a; --g3: #4cc38a; --g4: #a983f0; --g5: #46c6d6; --g6: #d9c84a; --g7: #f07c4f; --g8: #8fb3ff; --g9: #c98a5a; }
+.dark { --bg: #090b0d; --panel: #0c0f12; --line: #1a2026; --fg: #e9ecee; --muted: #a7b0b8; --acc: #ff7a3d; --acc-bg: rgba(255,122,61,.12); --acc-ink: #090b0d;
+  --axis: #56616c; --grid: #14191e; --pop: #12161a; --shadow: 0 6px 20px rgba(0,0,0,.6); color-scheme: dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; font: 15px/1.45 var(--font-sans); color: var(--fg); background: var(--bg); }
+main { padding: 20px 24px 32px; }
+/* headings, labels and column heads as on basaltllm.com: a mono capital eyebrow in the accent, a large tight title, mono capital column heads */
+.eyebrow { font: 500 12px/1.4 var(--font-mono); letter-spacing: .1em; text-transform: uppercase; color: var(--acc); margin: 0 0 6px; }
+h1 { font: 700 40px/1.12 var(--font-sans); letter-spacing: -.04em; margin: 0 0 10px; }
+h2 { font-size: 20px; font-weight: 600; letter-spacing: -.02em; margin: 0 0 10px; }
+a { color: var(--acc); }
+.lede { color: var(--muted); margin: 0 0 14px; max-width: 110ch; }
+.top { display: flex; justify-content: space-between; gap: 12px; align-items: start; }
+.btn { white-space: nowrap; padding: 5px 12px; border: 1px solid var(--acc); border-radius: 6px; background: var(--acc-bg); color: var(--fg); font: inherit; font-weight: 500; cursor: pointer; } /* accent ring, text in the text colour */
+.btn:hover, .btn[aria-pressed=true] { background: var(--acc); color: var(--acc-ink); }
+.btn:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+.filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; padding: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 14px; }
+.frow { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; } /* the toggles and Clear filters always on their own line under the selects */
+.frow .chk { padding-bottom: 0; }
+.filters label { display: flex; flex-direction: column; font-size: 13px; color: var(--muted); gap: 3px; }
+select, input[type=search] { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; min-width: 9em; }
+.grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 14px; margin-bottom: 14px; }
+@media (max-width: 1100px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; min-width: 0; position: relative; }
+.note { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; margin: 4px 0 6px; }
+.legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; background: var(--c); vertical-align: -1px; }
+.chart svg { display: block; width: 100%; overflow: visible; }
+.chart text { fill: var(--fg); font-size: 12px; }
+.chart .muted { fill: var(--muted); }
+.chart svg, .chart svg * { cursor: default !important; } /* the normal arrow: a hand cursor hides where the tip points */
+.chart .row:hover .hl, .chart .row.sel .hl { fill: var(--acc-bg); }
+.tip { position: absolute; pointer-events: none; background: var(--pop); border: 1px solid var(--line); box-shadow: var(--shadow); border-radius: 6px; padding: 6px 9px; font-size: 13px; max-width: 34em; z-index: 5; }
+.twrap { overflow: auto; max-height: calc(100vh - 90px); border: 1px solid var(--line); border-radius: 8px; } /* scrolls inside itself: both scroll bars stay in the window */
+th { z-index: 2; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th { position: sticky; top: 0; background: var(--panel); text-align: left; white-space: nowrap; padding: 0; border-bottom: 1px solid var(--line); }
+th button { all: unset; display: block; padding: 8px 9px; cursor: pointer; }
+#tbl thead th { font: 500 12px/1.3 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+th[aria-sort=ascending] button::after { content: " \25B2"; } th[aria-sort=descending] button::after { content: " \25BC"; }
+td { padding: 5px 9px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td.n, th.n { text-align: right; }
+tbody tr { cursor: pointer; } tbody tr:hover td { background: var(--acc-bg); }
+tr.open td { background: var(--acc-bg); }
+tr.detail td { white-space: normal; cursor: default; background: var(--panel); padding: 10px 14px 14px 2.5em; }
+tr.detail dl { display: grid; grid-template-columns: max-content 1fr; gap: 3px 14px; margin: 0; }
+tr.detail dt { color: var(--muted); } tr.detail dd { margin: 0; }
+code { font-family: var(--font-mono); font-size: 13px; overflow-wrap: anywhere; }
+td.n { font-family: var(--font-mono); font-variant-numeric: tabular-nums; } /* numbers in the console's mono, digits in columns */
+.err { color: #ee7a6b; }
+.chk { flex-direction: row !important; align-items: center; gap: 6px !important; color: var(--fg) !important; font-size: 14px !important; padding-bottom: 6px; cursor: pointer; }
+.chk input { width: 16px; height: 16px; accent-color: var(--acc); margin: 0; }
+.badge { display: inline-block; font-size: 12px; line-height: 1.3; padding: 0 7px; border-radius: 9px; border: 1px solid var(--acc); color: var(--fg); background: var(--acc-bg); }
+.badge.legacy { border: 1px dashed var(--muted); color: var(--muted); background: transparent; }
+tbody tr.hist td, tbody tr.hist .badge, tbody tr.leg td { color: var(--muted); } /* an earlier version of a set-up or a legacy run: the badge stays, the text is grey */
+/* the filter menus: each list is a button and a menu in the page's own style; the Version menu groups the releases under their
+   main version, which opens on hover with a mouse and on a tap without one. The hidden select underneath keeps the value. */
+.filters .vwrap { display: flex; flex-direction: column; font-size: 13px; color: var(--muted); gap: 3px; position: relative; }
+.vbtn { padding: 5px 26px 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; min-width: 9em; text-align: left; cursor: pointer; position: relative; white-space: nowrap; }
+.vbtn::after { content: ""; position: absolute; right: 9px; top: 50%; width: 6px; height: 6px; border: solid var(--fg); border-width: 0 1.5px 1.5px 0; transform: translateY(-70%) rotate(45deg); }
+.vbtn:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+.vpop { position: absolute; top: 100%; left: 0; margin-top: 4px; z-index: 20; min-width: 100%; background: var(--pop); border: 1px solid var(--acc); border-radius: 8px; box-shadow: var(--shadow); padding: 4px; font-size: 14px; color: var(--fg); }
+.vpop button { all: unset; box-sizing: border-box; display: flex; justify-content: space-between; gap: 18px; width: 100%; padding: 5px 10px; border-radius: 5px; cursor: pointer; white-space: nowrap; }
+.vpop button:hover, .vpop button:focus-visible, .vgrp.open > button { background: var(--acc-bg); }
+.vpop button[aria-checked=true] { color: var(--acc); font-weight: 600; }
+.vpop.flat { max-height: min(60vh, 32em); overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--acc) 50%, transparent) transparent; } /* a half-strength accent */ /* a long list scrolls; the grouped Version menu does not (its releases open beside it) */
+.vgrp { position: relative; }
+.vgrp > button::after { content: "›"; color: var(--muted); }
+.vsub { display: none; }
+.vgrp.open > .vsub { display: block; padding-left: 12px; } /* tapped open: the releases below their main version */
+@media (hover: hover) and (pointer: fine) { /* with a mouse the releases open beside their main version on hover */
+  .vgrp:hover > .vsub, .vgrp.open > .vsub { display: block; position: absolute; left: calc(100% - 2px); top: -5px; padding: 4px; min-width: 13em;
+    background: var(--pop); border: 1px solid var(--acc); border-radius: 8px; box-shadow: var(--shadow); }
+  .vgrp.flip > .vsub { left: auto; right: calc(100% - 2px); } /* no room on the right: open to the left */
+  .vgrp.in > .vsub { position: static; min-width: 0; border: 0; box-shadow: none; padding: 0 0 0 12px; } /* no room on either side: inside the menu */
+}
+.runs-h { display: flex; flex-wrap: wrap; align-items: baseline; }
+.runs-h .note { margin-left: .3em; }
+.runs-h .hint { margin-left: 1.5em; font: 400 13px/1.4 var(--font-sans); letter-spacing: 0; color: var(--muted); }
+.runs-h .hint b { color: var(--fg); font-weight: 500; }
+#tbl { border-collapse: separate; border-spacing: 0; } /* separate borders move with the frozen cells */
+#tbl .fz { position: sticky; z-index: 1; background: var(--bg); }
+#tbl th.fz { z-index: 3; background: var(--panel); }
+#tbl tbody tr:hover td.fz, #tbl tr.open td.fz { background: linear-gradient(var(--acc-bg), var(--acc-bg)), var(--bg); }
+#tbl .fzl { box-shadow: inset -1px 0 0 var(--line); }
+.hbar { position: fixed; bottom: 0; height: 18px; overflow-x: auto; overflow-y: hidden; z-index: 6; background: var(--panel); border-top: 1px solid var(--line); }
+.hbar > div { height: 1px; }
+.badge.ada { border-color: #d49b2a; background: rgba(212,155,42,.13); } /* coloured ring, text in the text colour as on every badge */
+.light .badge.ada { background: rgba(212,155,42,.12); }
+.badge.blackwell { border-color: #9b7bf0; background: rgba(155,123,240,.15); }
+.light .badge.blackwell { background: rgba(155,123,240,.11); }
+.legend .mk::before { display: none; }
+.legend .mk svg { vertical-align: -2px; margin-right: 5px; }
+tbody tr.leg td:first-child { box-shadow: inset 3px 0 0 var(--muted); }
+tbody tr.ref-ada td:first-child { box-shadow: inset 3px 0 0 #d49b2a; }
+tbody tr.ref-blackwell td:first-child { box-shadow: inset 3px 0 0 #9b7bf0; }
+.xbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+.xbar .note { margin: 0; flex-basis: 100%; }
+.notice { flex-basis: 100%; border: 1px solid var(--acc); border-left-width: 4px; background: var(--acc-bg); border-radius: 6px; padding: 8px 12px; font-size: 14px; }
+.notice ul { margin: 4px 0 0; padding-left: 1.2em; }
+tr.detail td > * { position: sticky; left: 2.5em; max-width: min(110ch, calc(100vw - 7em)); } /* the details stay in view when the table is wider than the window */
+.cmpcard { margin-bottom: 14px; }
+#cmp-wrap.fits { max-height: none; overflow: visible; } /* the whole comparison shows and the run names stay at the top of the window; one too wide for the card scrolls in its box, which keeps the names and the sideways bar in view */
+#cmp { width: auto; min-width: 50%; }
+#cmp th, #cmp td { padding: 5px 12px; vertical-align: top; }
+#cmp thead th { position: sticky; top: 0; z-index: 3; padding: 7px 12px; white-space: normal; min-width: 11em; max-width: 22em; }
+#cmp thead th:first-child { left: 0; z-index: 4; } /* the empty corner stays over the row labels */
+#cmp thead th .x { margin-top: 5px; padding: 1px 8px; font-size: 12px; }
+#cmp tbody th { position: sticky; left: 0; background: var(--panel); color: var(--muted); font-weight: 400; padding: 5px 12px; border-bottom: 1px solid var(--line); }
+#cmp td { white-space: normal; max-width: 22em; }
+#cmp tr.same td { color: var(--muted); }
+#cmp tr.sec th { color: var(--fg); font-weight: 600; padding-top: 12px; }
+#cmp td.best { font-weight: 700; color: var(--acc); }
+#cmp .d { color: var(--muted); font-size: 12px; margin-left: 6px; font-weight: 400; }
+#cmp tbody tr { cursor: default; } #cmp tbody tr:hover td { background: transparent; }
+button.disc { all: unset; cursor: pointer; display: inline-block; width: 1.1em; text-align: center; color: var(--acc); border-radius: 4px; }
+button.disc:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+td.cb, th.cb { width: 1%; text-align: center; padding-left: 9px; padding-right: 4px; }
+td.cb input { width: 16px; height: 16px; accent-color: var(--acc); margin: 0; cursor: pointer; vertical-align: middle; }
+footer { color: var(--muted); font-size: 13px; margin-top: 18px; text-align: center; }
+</style>
+</head>
+<body class="dark">
+<main>
+  <div class="top">
+    <div>
+      <p class="eyebrow">Community</p>
+      <h1 id="title">Basalt-Ampere benchmarks</h1>
+      <p class="lede" id="lede">Loading…</p>
+    </div>
+    <button class="btn" type="button" id="theme">☀ Light mode</button>
+  </div>
+
+  <div class="filters" role="search">
+    <label>Search<input type="search" id="q" placeholder="model, flag, contributor…" aria-label="Search"></label>
+    <label id="gpu-wrap">GPU<select id="f-gpu_label" aria-label="GPU"></select></label>
+    <label>Engine<select id="f-engine" aria-label="Engine"></select></label>
+    <label>Version<select id="f-version" aria-label="Version"></select></label>
+    <label title="Earlier versions of a set-up come from the git history of its run file. With a main version picked under Version (All v0.12.0), this counts among its releases; one picked release shows as it is.">History<select id="versions" aria-label="History: which runs of each set-up show">
+      <option value="latest">Latest run only</option><option value="prev">Latest + previous</option><option value="all">Full history</option></select></label>
+    <label>Model<select id="f-model" aria-label="Model"></select></label>
+    <label>Quant<select id="f-quant" aria-label="Quantization"></select></label>
+    <label>Drafter<select id="f-drafter" aria-label="Drafter"></select></label>
+    <label>Contributor<select id="f-contributor" aria-label="Contributor"></select></label>
+    <label>Measure<select id="metric" aria-label="Measure"></select></label>
+    <div class="frow">
+    <label class="chk"><input type="checkbox" id="legacy"> Show legacy runs</label>
+    <label class="chk" title="Overlay optional Basalt-Ada (RTX 40-series / sm_89) community-1 reference runs"><input type="checkbox" id="ref-ada"> Compare: Basalt-Ada (40-series)</label>
+    <label class="chk" title="Overlay deduplicated upstream Basalt (RTX 50-series / sm_120) community-1 reference runs"><input type="checkbox" id="ref-blackwell"> Compare: Blackwell (50-series)</label>
+    <button class="btn" type="button" id="clear">Clear filters</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <section class="card">
+      <h2 id="range-h">Range per model and quant</h2>
+      <div class="legend" id="legend"></div>
+      <div class="chart" id="range"></div>
+      <p class="note">One row per model and quant: the line runs from its lowest to its highest result in the selection, each marker is one run (coloured by GPU), the ring marks the best. A filled dot is an Ampere <code>community-1</code> run; a hollow dot is an earlier version of one (see <b>History</b>); a hollow, dashed dot is a legacy row from <code>docs/ampere-benchmarks.md</code>; diamonds (◆) and squares (■) mark optional <code>Basalt-Ada</code> (40-series) and <code>Blackwell</code> (50-series) reference runs when enabled. Click a row to show only that model.</p>
+    </section>
+    <section class="card">
+      <h2 id="gpu-h">Best result per GPU</h2>
+      <div class="chart" id="gpus"></div>
+      <p class="note">The best run of each GPU in the selection, with the model that made it. A striped bar is a legacy row. Click a bar for a page with only that GPU; <b>Clear filters</b> shows all GPUs again.</p>
+    </section>
+  </div>
+
+  <section class="card cmpcard" id="cmp-card" hidden>
+    <h2>Side by side <span class="note" id="cmp-count"></span></h2>
+    <div class="twrap" id="cmp-wrap"><table id="cmp"></table></div>
+    <div class="xbar" id="cmp-bar"></div>
+  </section>
+
+  <section>
+    <h2 class="runs-h">All runs <span class="note" id="count"></span><span class="hint" id="grey-note" hidden></span><span class="hint">Move in the table: <b>Shift + mouse wheel</b> or the bar at the bottom of the window goes sideways; with the mouse over the table, <b>← → ↑ ↓</b>, <b>Page Up / Page Down</b> and <b>Home / End</b> move it too (no click needed).</span></h2>
+    <div class="twrap" id="tbl-wrap"><table id="tbl"><thead><tr></tr></thead><tbody></tbody></table></div>
+    <div class="hbar" id="hbar" hidden aria-hidden="true" tabindex="-1"><div></div></div>
+    <p class="note">Click a column heading to sort, again to reverse. Click a row (or its ▸ button, also with the keyboard) for its hardware, engine arguments or command, and the run file or source section. Tick <b>Compare</b> on two or more runs to see them side by side above the table.</p>
+  </section>
+
+  <footer id="foot"></footer>
+</main>
+
+<script src="vendor/d3.v7.9.0.min.js"></script>
+<script src="bench-md.js"></script>
+<script src="bench-community.js"></script>
+<script>
+'use strict';
+const CFG = window.BENCH, URLP = new URLSearchParams(location.search);
+const LOCK_GPU = URLP.get('gpu') || CFG.gpu || '';
+const FIELDS = ['gpu_label', 'engine', 'version', 'model', 'quant', 'drafter', 'contributor'];
+const VERSIONS = ['latest', 'prev', 'all']; // which versions of a set-up show: the latest run, plus the one before it, or every version
+const sortKey = (f, v) => (f === 'version' ? String(v).replace(/^v(?=\d)/, '') : String(v)); // a release (v0.12.0-ampere.2) sorts with the untagged 0.12.0 by its number
+const METRICS = [
+  ['dec_chat', 'Decode, chat (conv) tok/s', true], ['dec_struct', 'Decode, structured tok/s', true], ['dec_prose', 'Decode, prose tok/s', true],
+  ['prefill_16k', 'Prefill 16K tok/s', true], ['prefill_64k', 'Prefill 64K tok/s', true], ['prefill_23k', 'Prefill 23K tok/s', true],
+  ['dec_all', 'Decode, all three tok/s', true], ['acc_conv', 'Draft acceptance, conv %', true], ['loaded_gib', 'Loaded size GiB (lower is smaller)', false],
+];
+const COLS = [['set', 'Set'], ['gpu_label', 'GPU'], ['power_w', 'Power W', 1], ['model', 'Model'], ['quant', 'Quant'], ['drafter', 'Drafter'], ['engine', 'Engine'], ['version', 'Version'],
+  ['loaded_gib', 'Loaded GiB', 1], ['prefill_16k', 'Prefill 16K', 1], ['prefill_64k', 'Prefill 64K', 1], ['dec_chat', 'Decode chat', 1], ['dec_struct', 'Decode struct', 1],
+  ['dec_prose', 'Decode prose', 1], ['acc_conv', 'Accept conv %', 1], ['os', 'OS'], ['contributor', 'Contributor'], ['date', 'Date']];
+const COLORS = Array.from({ length: 10 }, (_, i) => `var(--g${i})`); // GPU colours from the theme: light mode has darker shades
+const S = { rows: [], f: {}, q: '', metric: METRICS.some((m) => m[0] === URLP.get('metric')) ? URLP.get('metric') : 'dec_chat', sort: { k: 'dec_chat', d: -1 }, open: new Set(), cmp: [], loaded: [],
+  legacy: URLP.has('legacy') ? URLP.get('legacy') !== '0' : CFG.showLegacy !== false,
+  refs: Object.fromEntries((CFG.references || []).map((r) => [r.key, URLP.get(r.key) === '1'])),
+  refLoaded: new Set(), versions: VERSIONS.includes(URLP.get('history')) ? URLP.get('history') : 'latest' };
+const $ = (id) => document.getElementById(id);
+const fmt = (v) => (v === null || v === undefined || v === '' ? '' : typeof v === 'number' ? v.toLocaleString('en-US', { maximumFractionDigits: 1 }) : String(v));
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+
+// ---- theme
+const applyTheme = (t) => { document.body.className = t; $('theme').textContent = t === 'dark' ? '☀ Light mode' : '☾ Dark mode'; }; // the button names the theme it switches to
+const setTheme = (t) => { applyTheme(t); try { localStorage.setItem('bench-theme', t); } catch (e) {} draw(); };
+$('theme').onclick = () => setTheme(document.body.className === 'dark' ? 'light' : 'dark');
+try { const t = localStorage.getItem('bench-theme'); if (t === 'light' || t === 'dark') applyTheme(t); } catch (e) {}
+
+// ---- load: the community runs first, then each legacy file (first working url of each)
+async function getJson(u) { const r = await fetch(u, { cache: 'no-cache' }); if (!r.ok) throw new Error(r.status); return r.json(); }
+async function loadCommunity(c, opts) {
+  for (const u of c.urls || []) { try { const j = await getJson(u); return { rows: BenchCommunity.parse(j, c.link, opts).rows, used: u }; } catch (e) {} }
+  if (!c.tree) return null;
+  try { // no index.json here (for example a copy of the page outside GitHub Pages): read the run files themselves
+    const t = await getJson(c.tree.api), pre = c.tree.prefix + 'runs/';
+    const files = (t.tree || []).filter((x) => x.type === 'blob' && x.path.startsWith(pre) && x.path.endsWith('.json')).slice(0, c.tree.max || 400);
+    const runs = await Promise.all(files.map(async (f) => { try { const j = await getJson(c.tree.raw + f.path); j.path = f.path.slice(c.tree.prefix.length); j.id = f.path.split('/').pop().replace(/\.json$/, ''); return j; } catch (e) { return null; } }));
+    return { rows: BenchCommunity.parse({ runs: runs.filter(Boolean) }, c.link, opts).rows, used: c.tree.api };
+  } catch (e) { return null; }
+}
+async function ensureRef(key) {
+  if (S.refLoaded.has(key)) return;
+  const spec = (CFG.references || []).find((x) => x.key === key);
+  if (!spec) return;
+  S.refLoaded.add(key);
+  const c = await loadCommunity(spec, { idPrefix: spec.idPrefix, engine: spec.engine, set: spec.badge, ref: spec.key });
+  if (c) {
+    S.rows.push(...c.rows);
+    S.loaded.push({ src: spec, ok: true, used: c.used, n: c.rows.length, legacy: false, ref: spec.key });
+    resetGpuColors();
+  } else {
+    S.loaded.push({ src: spec, ok: false, legacy: false, ref: spec.key });
+  }
+  updateFooter();
+}
+async function load() {
+  const all = [];
+  if (CFG.community) {
+    const c = await loadCommunity(CFG.community);
+    if (c) { all.push(...c.rows); S.loaded.push({ src: CFG.community, ok: true, used: c.used, n: c.rows.length, legacy: false }); }
+    else S.loaded.push({ src: CFG.community, ok: false, legacy: false });
+  }
+  for (const src of CFG.legacy || []) {
+    let text = null, used = '';
+    for (const u of src.urls) { try { const r = await fetch(u, { cache: 'no-cache' }); if (r.ok) { text = await r.text(); used = u; break; } } catch (e) {} }
+    if (text === null) { S.loaded.push({ src, ok: false, legacy: true }); continue; }
+    const p = BenchMd.parse(text, src.label); p.rows.forEach((r) => { r.link = src.link; r.legacy = true; r.ref = ''; r.set = 'Legacy'; });
+    all.push(...p.rows); S.loaded.push({ src, ok: true, used, n: p.rows.length, legacy: true });
+  }
+  S.rows = all;
+  // Auto-enable a reference set if requested via URL param or referenced by ?cmp=
+  const rawCmp = (URLP.get('cmp') || '').split(',').filter(Boolean);
+  for (const spec of CFG.references || []) {
+    if (S.refs[spec.key] || rawCmp.some((id) => id.startsWith(spec.idPrefix))) {
+      S.refs[spec.key] = true;
+      await ensureRef(spec.key);
+    }
+  }
+  for (const f of FIELDS) S.f[f] = URLP.get(f) || '';
+  if (LOCK_GPU) S.f.gpu_label = LOCK_GPU;
+  const ids = new Map(S.rows.flatMap((r) => [[r.id, r.id], [linkId(r.id), r.id], [linkId(r.pin || r.id), r.id]])); // a link names a run by its pinned id (cmpIds) or its plain one
+  S.cmp = [...new Set(rawCmp.map((x) => ids.get(x)).filter(Boolean))].slice(0, CMP_MAX); // a run once, however often the link names it
+  init();
+  if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(() => { MENUS.forEach((m) => { m.sig = null; }); draw(); }); // chart gutters are measured from the label text: measure again in the loaded font
+}
+
+const base = () => S.rows.filter((r) => (S.legacy || !r.legacy) && (!r.ref || S.refs[r.ref]));
+// History: the latest run of each set-up, plus the one before it, or all of them; counted among the picked main version's
+// releases when one is picked (All v0.11.0 + Latest = the newest v0.11.0 run of each set-up). One picked release shows as it is.
+function versionPos() { // run -> 0 for the newest version of its set-up in the selection, 1 for the one before, ...
+  const want = S.f.version || '', maj = want.startsWith('major:') ? want.slice(6) : '', groups = new Map(), pos = new Map();
+  for (const r of base()) {
+    if (maj && majorOf(r.version) !== maj) continue;
+    const k = r.legacy ? 'legacy#' + r.id : (r.ref || 'community') + '#' + (r.setup || r.id);
+    if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r);
+  }
+  for (const rs of groups.values()) rs.sort((a, b) => (a.hrank || 0) - (b.hrank || 0)).forEach((r, i) => pos.set(r, i));
+  return pos;
+}
+const pool = () => {
+  if (S.f.version && !S.f.version.startsWith('major:')) return base();
+  const lim = { latest: 1, prev: 2, all: Infinity }[S.versions], pos = versionPos();
+  return base().filter((r) => !pos.has(r) || pos.get(r) < lim);
+};
+const majorOf = (v) => { const m = /^v?(\d+\.\d+\.\d+)/.exec(String(v || '')); return m ? m[1] : ''; };
+const fieldMajor = (want) => (want.startsWith('major:') ? want.slice(6) : majorOf(want)); // the main version of a Version choice
+const fieldOk = (f, r, want) => !want || (f === 'version' && want.startsWith('major:') ? majorOf(r.version) === want.slice(6) : String(r[f]) === want);
+function filtered() {
+  const q = S.q.toLowerCase();
+  return pool().filter((r) => FIELDS.every((f) => fieldOk(f, r, S.f[f]))
+    && (!q || [r.set, r.gpu_label, r.model, r.quant, r.drafter, r.engine, r.version, r.commit, r.flags, r.note, r.contributor, r.section, r.cpu].join(' ').toLowerCase().includes(q)));
+}
+let gpuColorMap = null;
+function resetGpuColors() { gpuColorMap = null; }
+const gpuColor = (g) => { if (!gpuColorMap) gpuColorMap = new Map([...new Set(S.rows.map((r) => r.gpu_label))].sort().map((x, i) => [x, COLORS[i % COLORS.length]])); return gpuColorMap.get(g) || '#888'; };
+const badgeClass = (r) => 'badge' + (r.legacy ? ' legacy' : r.ref ? ' ' + r.ref : '');
+
+function init() {
+  $('title').textContent = LOCK_GPU ? `${CFG.title}: ${LOCK_GPU}` : CFG.title;
+  document.title = $('title').textContent;
+  if (LOCK_GPU) $('gpu-wrap').hidden = true;
+  const ms = $('metric'); for (const [k, l] of METRICS) ms.add(new Option(l, k)); ms.value = S.metric;
+  ms.onchange = () => { S.metric = ms.value; S.sort = { k: ms.value, d: METRICS.find((m) => m[0] === ms.value)[2] ? -1 : 1 }; sync(); draw(); };
+  for (const f of FIELDS) $('f-' + f).onchange = (e) => { S.f[f] = e.target.value; sync(); draw(); };
+  $('q').oninput = (e) => { S.q = e.target.value; draw(); };
+  const vs = $('versions'); vs.value = S.versions; vs.onchange = () => { S.versions = vs.value; sync(); draw(); };
+  if (!S.rows.some((r) => r.hist)) vs.parentElement.hidden = true; // an index without history: nothing to choose
+  const lg = $('legacy'); lg.checked = S.legacy; lg.onchange = () => { S.legacy = lg.checked; sync(); draw(); };
+  if (!(CFG.legacy || []).length) lg.parentElement.hidden = true;
+  for (const spec of CFG.references || []) {
+    const cb = $(spec.checkbox);
+    if (!cb) continue;
+    cb.checked = !!S.refs[spec.key];
+    cb.onchange = async () => {
+      S.refs[spec.key] = cb.checked;
+      if (cb.checked) await ensureRef(spec.key);
+      sync(); draw();
+    };
+  }
+  $('clear').onclick = () => {
+    if (LOCK_GPU && URLP.get('gpu')) { // a one-GPU page from a bar: back to all GPUs, keeping the toggles, measure and comparison
+      const p = new URLSearchParams(location.search); p.delete('gpu'); p.delete('history'); for (const f of FIELDS) p.delete(f);
+      location.href = location.pathname + (p.toString() ? '?' + p : ''); return; }
+    for (const f of FIELDS) if (!(f === 'gpu_label' && LOCK_GPU)) S.f[f] = ''; S.q = ''; $('q').value = ''; S.versions = 'latest'; $('versions').value = 'latest'; sync(); draw(); };
+  const hr = $('tbl').tHead.rows[0];
+  { const th = document.createElement('th'); th.className = 'cb'; th.textContent = 'Compare'; th.style.padding = '7px 9px'; hr.appendChild(th); }
+  for (const [k, l, n] of COLS) { const th = document.createElement('th'); if (n) th.className = 'n'; const b = document.createElement('button'); b.type = 'button'; b.textContent = l;
+    b.onclick = () => { S.sort = { k, d: S.sort.k === k ? -S.sort.d : (n ? -1 : 1) }; drawTable(filtered()); }; th.dataset.k = k; th.appendChild(b); hr.appendChild(th); }
+  updateFooter();
+  draw();
+}
+function updateFooter() {
+  const ok = S.loaded.filter((x) => x.ok), bad = S.loaded.filter((x) => !x.ok);
+  const src = (x) => `<a href="${esc(x.src.link || x.used)}">${esc(x.src.label)}</a> (${x.n} run${x.n === 1 ? '' : 's'}${x.legacy ? ', legacy' : x.ref ? ', ref' : ''})`;
+  $('foot').innerHTML = 'Data: ' + ok.map(src).join(' · ')
+    + (bad.length ? ` · <span class="err">could not load: ${bad.map((x) => esc(x.src.label)).join(', ')}</span>` : '')
+    + ' · add an Ampere run with <code>basalt-bench --community</code> (see <a href="https://github.com/dunkman/Basalt-Ampere/blob/ampere-sm86/docs/ampere-community.md">docs/ampere-community.md</a>) or an Ada reference run in <a href="https://github.com/dunkman/Basalt-Ampere/blob/ampere-sm86/docs/ampere-community/ada-ref/README.md">ada-ref</a> · benchmark page © 2026 <a href="https://github.com/SVWebo">SVWebo</a> (MIT) · charts by <a href="https://d3js.org">d3</a> (ISC) · <a href="https://github.com/sponsors/dunkman">Sponsor Basalt-Ampere</a>';
+}
+function sync() { // filters into the address bar, so a view can be linked
+  const p = new URLSearchParams(); if (LOCK_GPU && URLP.get('gpu')) p.set('gpu', LOCK_GPU);
+  for (const f of FIELDS) if (S.f[f] && !(f === 'gpu_label' && LOCK_GPU)) p.set(f, S.f[f]);
+  if (S.metric !== 'dec_chat') p.set('metric', S.metric);
+  if (S.versions !== 'latest') p.set('history', S.versions);
+  if (S.legacy !== (CFG.showLegacy !== false)) p.set('legacy', S.legacy ? '1' : '0');
+  for (const spec of CFG.references || []) if (S.refs[spec.key]) p.set(spec.key, '1');
+  if (S.cmp.length) p.set('cmp', cmpIds());
+  history.replaceState(null, '', location.pathname + (p.toString() ? '?' + p : ''));
+}
+
+function options() { // each list shows the values left by the other filters
+  for (const f of FIELDS) {
+    const el = $('f-' + f), others = (f === 'version' ? base() : pool()).filter((r) => FIELDS.every((g) => g === f || fieldOk(g, r, S.f[g])));
+    const vals = [...new Set(others.map((r) => r[f]).filter((v) => v !== '' && v !== null && v !== undefined))].sort((a, b) => sortKey(f, a).localeCompare(sortKey(f, b), undefined, { numeric: true }));
+    if (f === 'version') vals.push(...new Set(vals.map(majorOf).filter(Boolean).map((m) => 'major:' + m)));
+    if (S.f[f] && !vals.includes(S.f[f])) vals.push(S.f[f]);
+    el.replaceChildren(new Option('All', ''), ...vals.map((v) => new Option(v, v))); el.value = S.f[f];
+  }
+}
+
+// ---- the filter menus: every filter list becomes a button and a menu in the page's style (rounded, accent ring, accent hover).
+// The select stays, hidden, and keeps the value: a pick sets it and fires its change event, so the filters work as before.
+// The Version menu groups the releases under their main version ("All v0.12.0" first), newest first.
+const vLabel = (v) => (!v ? 'All' : v.startsWith('major:') ? 'All v' + v.slice(6) : v);
+const vDesc = (a, b) => String(b).replace(/^v/, '').localeCompare(String(a).replace(/^v/, ''), undefined, { numeric: true });
+const MENUS = [];
+function menuFor(sel) {
+  const lab = sel.closest('label'), wrap = document.createElement('div'), name = document.createElement('span');
+  wrap.className = 'vwrap'; if (lab.id) wrap.id = lab.id; if (lab.title) wrap.title = lab.title;
+  name.id = sel.id + '-lab'; name.textContent = [...lab.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join('').trim();
+  const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'vbtn'; btn.id = sel.id + '-btn'; btn.disabled = true; // until menuRender fills it
+  btn.setAttribute('aria-haspopup', 'menu'); btn.setAttribute('aria-expanded', 'false'); btn.setAttribute('aria-labelledby', name.id + ' ' + btn.id);
+  const pop = document.createElement('div'); pop.className = 'vpop' + (sel.id === 'f-version' ? '' : ' flat'); pop.setAttribute('role', 'menu'); pop.setAttribute('aria-labelledby', name.id); pop.hidden = true;
+  sel.hidden = true; sel.setAttribute('aria-hidden', 'true'); sel.tabIndex = -1;
+  lab.replaceWith(wrap); wrap.append(name, sel, btn, pop);
+  const m = { sel, wrap, btn, pop }; MENUS.push(m);
+  btn.onclick = () => menuOpen(m, pop.hidden, false);
+  btn.onkeydown = (e) => { if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') { e.preventDefault(); menuOpen(m, true, true); }
+    else if (e.key === 'Escape' && !pop.hidden) { e.preventDefault(); menuOpen(m, false); }
+    else if (!pop.hidden) menuJump(m, e); };
+  pop.addEventListener('click', (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.classList.contains('vhead')) { menuGroup(b.parentElement); return; } // a tap (or click) opens or closes a main version's releases
+    const changed = sel.value !== b.dataset.v; sel.value = b.dataset.v; menuOpen(m, false); btn.focus(); if (changed) sel.dispatchEvent(new Event('change')); // like a native list: the same choice again changes nothing
+  });
+  pop.addEventListener('keydown', (e) => {
+    const vis = [...pop.querySelectorAll('button')].filter((x) => x.offsetParent !== null), i = vis.indexOf(document.activeElement), b = document.activeElement;
+    if (menuJump(m, e)) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const n = vis[(i + (e.key === 'ArrowDown' ? 1 : -1) + vis.length) % vis.length]; if (n) n.focus(); }
+    else if (e.key === 'ArrowRight' && b.classList.contains('vhead')) { e.preventDefault(); menuGroup(b.parentElement, true); b.nextSibling.querySelector('button').focus(); }
+    else if (e.key === 'ArrowLeft' && b.closest('.vsub')) { e.preventDefault(); const g = b.closest('.vgrp'); menuGroup(g, false); g.firstChild.focus(); }
+    else if (e.key === 'Escape') { e.preventDefault(); menuOpen(m, false); btn.focus(); }
+    else if (e.key === 'Tab') menuOpen(m, false);
+  });
+  return m;
+}
+function menuJump(m, e) { // as in a native list: Home and End, and typing goes to the next choice that starts with it (letters typed within a second belong together)
+  if (e.ctrlKey || e.altKey || e.metaKey) return false;
+  const vis = [...m.pop.querySelectorAll('button')].filter((x) => x.offsetParent !== null), i = vis.indexOf(document.activeElement);
+  const go = (b) => { e.preventDefault(); if (b) b.focus(); return true; };
+  if (e.key === 'Home') return go(vis[0]);
+  if (e.key === 'End') return go(vis.at(-1));
+  const typing = m.typed && e.timeStamp - m.typedAt < 1000;
+  if (e.key.length !== 1 || e.key === ' ' && !typing) return false; // Space picks the choice, unless it is part of a name being typed
+  m.typed = (typing ? m.typed : '') + e.key.toLowerCase(); m.typedAt = e.timeStamp;
+  const same = [...m.typed].every((x) => x === m.typed[0]), find = same ? m.typed[0] : m.typed, from = same ? i + 1 : Math.max(i, 0); // the same letter again: the next one
+  return go([...vis.slice(from), ...vis.slice(0, from)].find((b) => b.textContent.toLowerCase().startsWith(find)));
+}
+let measureCtx = null;
+function menuWidth(m, texts) { // as wide as the longest choice, as a select is, so the filters do not jump when a value changes
+  measureCtx = measureCtx || document.createElement('canvas').getContext('2d'); measureCtx.font = (() => { const cs = getComputedStyle(m.btn); return cs.font || `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`; })();
+  m.btn.style.minWidth = Math.ceil(Math.max(0, ...texts.map((t) => measureCtx.measureText(t).width)) + 36) + 'px';
+}
+function menuRender(m) { // the menu from the select's current options
+  const { sel, btn, pop } = m, cur = sel.value, opts = [...sel.options];
+  const sig = cur + '\u0002' + opts.map((o) => o.value + '\u0001' + o.text).join('\u0002'); if (sig === m.sig) return; m.sig = sig; btn.disabled = false; // unchanged: keep the menu as it is, so a redraw never takes the focus out of an open menu
+  menuWidth(m, sel.id === 'f-version' ? opts.map((o) => vLabel(o.value)) : opts.map((o) => o.text));
+  const item = (v, text) => { const b = document.createElement('button'); b.type = 'button'; b.setAttribute('role', 'menuitemradio'); b.setAttribute('aria-checked', String(v === cur));
+    b.dataset.v = v; b.textContent = text; return b; };
+  if (sel.id !== 'f-version') {
+    pop.replaceChildren(...opts.map((o) => item(o.value, o.text)));
+    btn.textContent = (opts.find((o) => o.value === cur) || opts[0] || { text: '' }).text; return;
+  }
+  const rel = opts.map((o) => o.value).filter((v) => v && !v.startsWith('major:')), parts = [item('', 'All')];
+  for (const mj of [...new Set(opts.map((o) => fieldMajor(o.value)).filter(Boolean))].sort(vDesc)) {
+    const g = document.createElement('div'); g.className = 'vgrp';
+    const head = document.createElement('button'); head.type = 'button'; head.className = 'vhead'; head.textContent = 'v' + mj; head.setAttribute('role', 'menuitem'); head.setAttribute('aria-haspopup', 'menu'); head.setAttribute('aria-expanded', 'false');
+    if (cur && majorOf(cur) === mj || cur === 'major:' + mj) head.style.color = 'var(--acc)';
+    const sub = document.createElement('div'); sub.className = 'vsub'; sub.setAttribute('role', 'menu'); sub.setAttribute('aria-label', 'v' + mj);
+    sub.append(item('major:' + mj, 'All v' + mj), ...rel.filter((v) => majorOf(v) === mj).sort(vDesc).map((v) => item(v, v)));
+    g.append(head, sub); parts.push(g);
+    g.addEventListener('mouseenter', () => { if (!matchMedia('(hover: hover) and (pointer: fine)').matches) return; // hover opens it through CSS: close any group a click or key left open
+      g.parentElement.querySelectorAll(':scope > .vgrp.open').forEach((x) => { if (x !== g) menuGroup(x, false); }); head.setAttribute('aria-expanded', 'true'); placeSub(g); });
+    g.addEventListener('mouseleave', () => head.setAttribute('aria-expanded', String(g.classList.contains('open'))));
+  }
+  parts.push(...rel.filter((v) => !majorOf(v)).map((v) => item(v, v))); // a version without a number of that form (a llama.cpp build)
+  pop.replaceChildren(...parts);
+  btn.textContent = vLabel(cur);
+}
+function menuOpen(m, open, focusFirst) {
+  if (open) for (const o of MENUS) if (o !== m && !o.pop.hidden) menuOpen(o, false); // one menu open at a time
+  m.typed = ''; m.pop.hidden = !open; m.btn.setAttribute('aria-expanded', String(open)); m.pop.style.left = '';
+  if (open) { const r = m.pop.getBoundingClientRect(), past = r.right - (document.documentElement.clientWidth - 8); if (past > 0) m.pop.style.left = -Math.min(past, Math.max(0, r.left - 8)) + 'px'; } // a menu past the right edge moves left
+  if (!open) m.pop.querySelectorAll('.vgrp.open').forEach((g) => menuGroup(g, false));
+  else if (focusFirst) { // the current choice, inside its main version's releases when it is one of them
+    const c = m.pop.querySelector('button[aria-checked=true]'); if (c && c.closest('.vsub')) menuGroup(c.closest('.vgrp'), true);
+    (c || m.pop.querySelector('button')).focus(); }
+}
+function placeSub(g) { // a flyout opens to the right; to the left when the window ends first; inside the menu when neither side has room
+  const s = g.lastElementChild; g.classList.remove('flip', 'in'); if (getComputedStyle(s).position !== 'absolute') return;
+  if (s.getBoundingClientRect().right > innerWidth - 8) { g.classList.add('flip'); if (s.getBoundingClientRect().left < 8) { g.classList.remove('flip'); g.classList.add('in'); } } }
+function menuGroup(g, open) { open = open ?? !g.classList.contains('open');
+  if (open) g.parentElement.querySelectorAll(':scope > .vgrp.open').forEach((x) => { if (x !== g) menuGroup(x, false); });
+  g.classList.toggle('open', open); g.firstChild.setAttribute('aria-expanded', String(open)); if (open) placeSub(g); }
+document.querySelectorAll('.filters select').forEach(menuFor);
+document.addEventListener('pointerdown', (e) => { for (const m of MENUS) if (!m.pop.hidden && !m.wrap.contains(e.target)) menuOpen(m, false); });
+const menusRender = () => MENUS.forEach(menuRender);
+
+function draw() {
+  if (!S.rows.length && !S.loaded.length) return;
+  options(); menusRender();
+  const rows = filtered(), m = METRICS.find((x) => x[0] === S.metric), gpus = [...new Set(rows.map((r) => r.gpu_label))];
+  const nc = rows.filter((r) => !r.legacy && !r.ref && !r.hist).length, nl = rows.filter((r) => r.legacy).length, nh = rows.filter((r) => r.hist).length;
+  const na = rows.filter((r) => r.ref === 'ada').length, nb = rows.filter((r) => r.ref === 'blackwell').length, P = pool().length;
+  const refParts = [];
+  if (S.refs.ada) refParts.push(`${na} Basalt-Ada (40-series) reference run${na === 1 ? '' : 's'}`);
+  if (S.refs.blackwell) refParts.push(`${nb} Blackwell (50-series) reference run${nb === 1 ? '' : 's'}`);
+  $('lede').textContent = S.rows.length
+    ? `${rows.length} of ${P} basalt-bench runs on ${gpus.length} GPU${gpus.length === 1 ? '' : 's'}: ${nc} Ampere community-1 run${nc === 1 ? '' : 's'}`
+      + (nh ? `, ${nh} earlier version${nh === 1 ? '' : 's'} of them` : '')
+      + (!S.legacy ? ' (legacy rows hidden)' : nl ? `, ${nl} legacy row${nl === 1 ? '' : 's'}` : '')
+      + (refParts.length ? `, plus ${refParts.join(' and ')}` : '')
+      + '. Pick a measure, filter, or tick Compare on any rows to see them side by side.'
+    : 'No benchmark rows could be read. Check the source addresses in the page settings.';
+  $('range-h').textContent = `${m[1]}: range per model and quant`;
+  $('gpu-h').textContent = `${m[1]}: best per GPU`;
+  const mk = (kind) => {
+    if (kind === 'ada') return '<svg width="12" height="12" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" style="fill:#d49b2a;stroke:var(--panel);stroke-width:1"/></svg>';
+    if (kind === 'blackwell') return '<svg width="12" height="12" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1" style="fill:#9b7bf0;stroke:var(--panel);stroke-width:1"/></svg>';
+    if (kind === 'hist') return '<svg width="12" height="12" aria-hidden="true"><circle cx="6" cy="6" r="4.5" style="fill:none;stroke:var(--fg);stroke-width:1.5"/></svg>';
+    const dash = kind === 'legacy';
+    return `<svg width="12" height="12" aria-hidden="true"><circle cx="6" cy="6" r="4.5" style="fill:${dash ? 'none' : 'var(--fg)'};stroke:var(--fg);stroke-width:1.5${dash ? ';stroke-dasharray:2 1.6' : ''}"/></svg>`;
+  };
+  $('legend').innerHTML = gpus.sort().map((g) => `<span style="--c:${gpuColor(g)}">${esc(g)}</span>`).join('')
+    + (nc ? `<span class="mk">${mk('ampere')}Ampere community-1</span>` : '')
+    + (nh ? `<span class="mk">${mk('hist')}earlier version</span>` : '')
+    + (nl ? `<span class="mk">${mk('legacy')}legacy</span>` : '')
+    + (na ? `<span class="mk">${mk('ada')}Basalt-Ada (40-series)</span>` : '')
+    + (nb ? `<span class="mk">${mk('blackwell')}Blackwell (50-series)</span>` : '');
+  rangeChart($('range'), rows, m);
+  gpuBars($('gpus'), rows, m);
+  drawCompare();
+  drawTable(rows);
+}
+
+function tipOn(box) { let t = box.querySelector('.tip'); if (!t) { t = document.createElement('div'); t.className = 'tip'; t.hidden = true; box.appendChild(t); } return t; }
+function showTip(t, box, ev, html) { const b = box.getBoundingClientRect(); t.innerHTML = html; t.hidden = false; const x = ev.clientX - b.left + 12, y = ev.clientY - b.top + 12; t.style.left = Math.min(x, b.width - t.offsetWidth - 4) + 'px'; t.style.top = y + 'px'; }
+function textW(svg, texts) { const t = svg.append('text').attr('x', -9999); let w = 0; for (const s of texts) { t.text(s); w = Math.max(w, t.node().getComputedTextLength()); } t.remove(); return w; }
+
+function rangeChart(el, rows, m) {
+  el.querySelectorAll('svg').forEach((s) => s.remove());
+  const k = m[0], hi = m[2];
+  const groups = d3.groups(rows.filter((r) => r[k] !== null && r[k] !== undefined), (r) => r.key)
+    .map(([key, rs]) => { const v = rs.map((r) => r[k]); const best = hi ? d3.max(v) : d3.min(v); return { key, rs, min: d3.min(v), max: d3.max(v), best, br: rs.find((r) => r[k] === best) }; })
+    .sort((a, b) => (hi ? b.best - a.best : a.best - b.best));
+  if (!groups.length) { const s = d3.select(el).append('svg').attr('height', 30); s.append('text').attr('y', 20).attr('class', 'muted').text('No runs with this measure in the selection.'); return; }
+  const W = el.clientWidth || 700, rh = 28, H = groups.length * rh + 30;
+  const svg = d3.select(el).append('svg').attr('height', H).attr('role', 'group').attr('aria-label', `${m[1]} range per model and quant`); // a group: an image would hide its row buttons
+  const end = (g) => (g.min === g.max ? fmt(g.best) : `${fmt(g.min)} – ${fmt(g.max)}`) + ` · best ${g.br.gpu_label}${g.br.drafter ? ' · ' + g.br.drafter : ''}${g.br.legacy ? ' (legacy)' : g.br.hist ? ` (${g.br.version})` : ''}`;
+  const lw = Math.min(textW(svg, groups.map((g) => `${g.key} (${g.rs.length})`)) + 14, W * 0.4);
+  const er = Math.min(textW(svg, groups.map(end)) + 16, W * 0.38);
+  const x = d3.scaleLinear().domain([0, d3.max(groups, (g) => g.max) * 1.02]).nice().range([lw, W - er]);
+  svg.append('g').attr('transform', `translate(0,${H - 26})`).call(d3.axisBottom(x).ticks(Math.max(3, Math.floor((W - lw - er) / 80))).tickFormat(d3.format('~s')))
+    .call((g) => g.selectAll('line,path').style('stroke', 'var(--axis)')).call((g) => g.selectAll('text').attr('class', 'muted'));
+  const tip = tipOn(el);
+  const row = svg.selectAll('g.row').data(groups).join('g').attr('class', (g) => 'row' + (S.f.model && g.rs[0].model === S.f.model ? ' sel' : '')).attr('transform', (g, i) => `translate(0,${i * rh})`)
+    .attr('tabindex', 0).attr('role', 'button').attr('aria-label', (g) => `${g.key}: ${end(g)}. Show only this model.`)
+    .on('click', (ev, g) => pickModel(g)).on('keydown', (ev, g) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pickModel(g); } });
+  row.append('rect').attr('class', 'hl').attr('x', 0).attr('width', W).attr('height', rh).attr('fill', 'transparent').attr('rx', 4);
+  row.append('text').attr('x', lw - 8).attr('y', rh / 2 + 4).attr('text-anchor', 'end').text((g) => `${g.key} (${g.rs.length})`);
+  row.append('line').attr('x1', (g) => x(g.min)).attr('x2', (g) => x(g.max)).attr('y1', rh / 2).attr('y2', rh / 2).style('stroke', 'var(--acc)').style('stroke-width', 5).style('stroke-linecap', 'round').style('opacity', 0.45);
+  const tipHtml = (r) => `<b>${esc(r.key)}</b> <span class="${badgeClass(r)}">${esc(r.set)}</span><br>${esc(r.gpu_label)}${r.power_w ? ' · ' + r.power_w + ' W' : ''} · ${esc(r.engine)} ${esc(r.version || r.commit || '')}${r.drafter ? ' · ' + esc(r.drafter) : ''}<br>${esc(m[1])}: <b>${fmt(r[k])}</b>${r.contributor ? '<br>by ' + esc(r.contributor) : ''}`;
+  const sym = (r) => d3.symbol().type(r.ref === 'ada' ? d3.symbolDiamond : r.ref === 'blackwell' ? d3.symbolSquare : d3.symbolCircle).size(r.ref ? 56 : 64)();
+  row.selectAll('path.d').data((g) => g.rs.filter((r) => r[k] !== null && r[k] !== undefined)).join('path').attr('class', 'd')
+    .attr('d', sym).attr('transform', (r) => `translate(${x(r[k])},${rh / 2})`)
+    .style('fill', (r) => (r.legacy || r.hist ? 'var(--panel)' : gpuColor(r.gpu_label)))
+    .style('stroke', (r) => (r.legacy || r.hist ? gpuColor(r.gpu_label) : r.ref === 'ada' ? '#d49b2a' : r.ref === 'blackwell' ? '#9b7bf0' : 'var(--panel)'))
+    .style('stroke-width', (r) => (r.legacy || r.ref || r.hist ? 1.6 : 1)).style('stroke-dasharray', (r) => (r.legacy ? '2 1.6' : null))
+    .on('mousemove', (ev, r) => showTip(tip, el, ev, tipHtml(r)))
+    .on('mouseleave', () => { tip.hidden = true; });
+  row.append('circle').attr('cx', (g) => x(g.best)).attr('cy', rh / 2).attr('r', 7.5).style('fill', 'none').style('stroke', (g) => gpuColor(g.br.gpu_label)).style('stroke-width', 2).style('stroke-dasharray', (g) => (g.br.legacy ? '3 2' : null));
+  row.append('text').attr('x', (g) => x(g.max) + 12).attr('y', rh / 2 + 4).attr('class', 'muted').text(end);
+}
+function pickModel(g) { const md = g.rs[0].model, q = g.rs[0].quant; const same = S.f.model === md && S.f.quant === q; S.f.model = same ? '' : md; S.f.quant = same ? '' : q; sync(); draw(); }
+
+function gpuBars(el, rows, m) {
+  el.querySelectorAll('svg').forEach((s) => s.remove());
+  const k = m[0], hi = m[2];
+  const best = d3.groups(rows.filter((r) => r[k] !== null && r[k] !== undefined), (r) => r.gpu_label).map(([g, rs]) => rs.reduce((a, b) => ((hi ? b[k] > a[k] : b[k] < a[k]) ? b : a)))
+    .sort((a, b) => (hi ? b[k] - a[k] : a[k] - b[k]));
+  if (!best.length) return;
+  const W = el.clientWidth || 500, bh = 30, H = best.length * bh + 6;
+  const svg = d3.select(el).append('svg').attr('height', H).attr('role', 'group').attr('aria-label', `${m[1]}: best per GPU`); // a group: an image would hide its GPU links
+  const end = (r) => `${fmt(r[k])} · ${r.key}${r.drafter ? ' · ' + r.drafter : ''}${r.legacy ? ' (legacy)' : r.ref === 'ada' ? ' (Basalt-Ada)' : r.ref === 'blackwell' ? ' (Blackwell)' : r.hist ? ` (${r.version})` : ''}`;
+  const defs = svg.append('defs');
+  for (const r of best.filter((x) => x.legacy)) { const id = 'hatch-' + gpuColor(r.gpu_label).replace(/\W/g, '');
+    if (!defs.select('#' + id).empty()) continue;
+    const p = defs.append('pattern').attr('id', id).attr('width', 6).attr('height', 6).attr('patternUnits', 'userSpaceOnUse').attr('patternTransform', 'rotate(45)');
+    p.append('rect').attr('width', 6).attr('height', 6).style('fill', gpuColor(r.gpu_label)).style('opacity', 0.25);
+    p.append('rect').attr('width', 3).attr('height', 6).style('fill', gpuColor(r.gpu_label)); }
+  const lw = Math.min(textW(svg, best.map((r) => r.gpu_label)) + 12, W * 0.35), er = Math.min(textW(svg, best.map(end)) + 12, W * 0.5);
+  const x = d3.scaleLinear().domain([0, d3.max(best, (r) => r[k])]).range([lw, W - er]);
+  const g = svg.selectAll('g').data(best).join('g').attr('class', 'row').attr('transform', (r, i) => `translate(0,${i * bh})`).attr('tabindex', 0).attr('role', 'link')
+    .attr('aria-label', (r) => `${r.gpu_label}: ${end(r)}. Open a page with only this GPU.`)
+    .on('click', (ev, r) => gpuPage(r.gpu_label)).on('keydown', (ev, r) => { if (ev.key === 'Enter') gpuPage(r.gpu_label); });
+  g.append('rect').attr('class', 'hl').attr('width', W).attr('height', bh).attr('fill', 'transparent').attr('rx', 4);
+  g.append('text').attr('x', lw - 8).attr('y', bh / 2 + 4).attr('text-anchor', 'end').text((r) => r.gpu_label);
+  g.append('rect').attr('x', lw).attr('y', 6).attr('height', bh - 12).attr('rx', 3).attr('width', (r) => Math.max(1, x(r[k]) - lw)).style('fill', (r) => (r.legacy ? `url(#hatch-${gpuColor(r.gpu_label).replace(/\W/g, '')})` : gpuColor(r.gpu_label))).style('fill-opacity', 0.5)
+    .style('stroke', (r) => (r.legacy ? gpuColor(r.gpu_label) : null)).style('stroke-dasharray', (r) => (r.legacy ? '3 2' : null));
+  g.append('text').attr('x', (r) => x(r[k]) + 6).attr('y', bh / 2 + 4).attr('class', 'muted').text(end);
+}
+function gpuPage(g) { if (LOCK_GPU) return; const p = new URLSearchParams(location.search); p.set('gpu', g); p.delete('gpu_label'); location.search = p.toString(); }
+
+// ---- set-up export: a Markdown how-to with a YAML block, so a user (or a coding agent) can repeat the run
+const yv = (v) => (v === null || v === undefined || v === '' ? 'null' : typeof v === 'number' ? String(v) : JSON.stringify(String(v)));
+const REPO = 'https://github.com/dunkman/Basalt-Ampere';
+const RES = [['prefill_16k', 'prefill_16k_tps', 'Prefill 16K', 'tok/s'], ['prefill_64k', 'prefill_64k_tps', 'Prefill 64K', 'tok/s'], ['prefill_23k', 'prefill_23k_tps', 'Prefill 23K', 'tok/s'],
+  ['dec_all', 'decode_tps', 'Decode, all three', 'tok/s'], ['dec_chat', 'decode_conv_tps', 'Decode, conv', 'tok/s'], ['dec_struct', 'decode_struct_tps', 'Decode, struct', 'tok/s'], ['dec_prose', 'decode_prose_tps', 'Decode, prose', 'tok/s'],
+  ['acc_conv', 'accept_conv_pct', 'Acceptance, conv', '%'], ['acc_struct', 'accept_struct_pct', 'Acceptance, struct', '%'], ['acc_prose', 'accept_prose_pct', 'Acceptance, prose', '%'],
+  ['dl_conv', 'draft_len_conv', 'Draft length, conv', ''], ['dl_struct', 'draft_len_struct', 'Draft length, struct', ''], ['dl_prose', 'draft_len_prose', 'Draft length, prose', ''], ['loaded_gib', 'loaded_gib', 'Loaded', 'GiB']];
+function setupMd(r) {
+  const today = new Date().toISOString().slice(0, 10), page = location.origin + location.pathname;
+  const res = RES.filter(([k]) => r[k] !== null && r[k] !== undefined);
+  const y = ['---', 'format: basalt-ampere-bench-setup/1', `exported: ${today}`, `source_page: ${yv(page)}`, `set: ${yv(r.legacy ? 'legacy' : r.set)}`];
+  const t = [];
+  if (!r.legacy) {
+    const g = r.gpu_list || [], n = g.length || 1;
+    y.push(`run_file: ${yv(r.link || r.path)}`, 'hardware:', '  gpus:', ...g.map((x) => `    - { name: ${yv(x.name)}, vram_gib: ${yv(x.vram_gib)}, power_w: ${yv(x.power_w)}, pcie: ${yv(x.pcie)}, h2d_gbps: ${yv(x.h2d_gbps)} }`),
+      `  cpu: ${yv(r.cpu)}`, `  ram_gib: ${yv(r.ram_gib)}`, `  ram_gbps: ${yv(r.ram_gbps)}`, `  os: ${yv(r.os)}`,
+      'model:', `  name: ${yv(r.model)}`, `  quant: ${yv(r.quant)}`, `  notes: ${yv(r.notes)}`,
+      'engine:', `  version: ${yv(r.version)}`, `  commit: ${yv(r.commit)}`, `  kv: ${yv(r.kv)}`, `  engine_args: ${yv(r.engine_args)}`,
+      `  bench_command: ${yv('basalt-bench --community --model PACK --submitter NAME --community-dir docs/ampere-community' + (n > 1 ? ' --gpu ' + [...Array(n).keys()].join(',') : ''))}`,
+      `run: { submitter: ${yv(r.contributor)}, date: ${yv(r.date)} }`, 'results:', ...res.map(([k, f]) => `  ${f}: ${yv(r[k])}`), '---', '');
+    t.push(`# ${r.key} on ${r.gpu_label}: community-1 run`, '',
+      `Set-up and results of one \`basalt-bench --community\` run, exported from ${page} on ${today}. The YAML block above holds the same data for scripts and coding agents.`, '',
+      '## Hardware', '', ...g.map((x) => `- GPU: ${[x.name, x.vram_gib && x.vram_gib + ' GiB', x.power_w && 'power limit ' + x.power_w + ' W', x.pcie && 'PCIe ' + x.pcie].filter(Boolean).join(', ')}`),
+      `- Host: ${[r.cpu, r.ram_gib && r.ram_gib + ' GiB RAM', r.os].filter(Boolean).join(', ')}`, '',
+      '## Model', '', `- ${r.model}, weight format ${r.quant}, KV cache ${r.kv || 'the preset\'s'}`, r.notes ? `- Notes from the submitter: ${r.notes}` : '- The run file does not name the pack file; use a pack of this model and weight format.', '',
+      '## Repeat the run', '', `1. Check out the engine the run used${r.commit ? ` (commit \`${r.commit}\`` + (r.version ? `, version ${r.version})` : ')') : ''} and build it as the README says: ${REPO}`,
+      '2. Free the GPU(s) and stop any running Basalt server.', '3. From the repository root, run (PACK = your pack file, NAME = your handle):', '', '```sh',
+      `basalt-bench --community --model PACK --submitter NAME --community-dir docs/ampere-community${n > 1 ? ' --gpu ' + [...Array(n).keys()].join(',') : ''}`, '```', '',
+      'The run file does not record the drafter or the draft depth (`--spec`): the preset used the pack\'s defaults.', '',
+      `The preset chooses the engine arguments itself; this run used \`${r.engine_args || 'not recorded'}\`.${n > 1 ? ' For more than one card, add the GPU mode the run used (see docs/ampere-community.md).' : ''} Your run writes its own file under \`docs/ampere-community/runs/\`, which you can compare with the results below. How to submit it: ${REPO}/blob/ampere-sm86/docs/ampere-community.md`, '');
+  } else {
+    const flags = r.flags || '';
+    y.push(`source: ${yv((r.link || '') + '#' + r.anchor)}`, `section: ${yv(r.section.replace(/`/g, ''))}`, 'hardware:', `  gpu: ${yv(r.gpu_label)}`, `  vram_gb: ${yv(r.vram_gb)}`, `  power_w: ${yv(r.power_w)}`,
+      `  driver: ${yv(r.driver)}`, `  os: ${yv(r.os)}`, `  cpu: ${yv(r.cpu)}`, `  ram_gib: ${yv(r.ram_gib)}`,
+      'model:', `  name: ${yv(r.model)}`, `  quant: ${yv(r.quant)}`, `  note: ${yv(r.note)}`,
+      'engine:', `  name: ${yv(r.engine)}`, `  version: ${yv(r.version)}`, `  drafter: ${yv(r.drafter)}`, `  command: ${yv(r.command)}`, `  flags: ${yv(flags)}`,
+      `contributor: ${yv(r.contributor)}`, 'results:', ...res.map(([k, f]) => `  ${f}: ${yv(r[k])}`), '---', '');
+    t.push(`# ${r.key} on ${r.gpu_label}: legacy row`, '',
+      `A row of the older tables in docs/ampere-benchmarks.md, exported from ${page} on ${today}. It was measured with its own flags, so it does not compare one to one with community-1 runs. The YAML block above holds the same data for scripts and coding agents.`, '',
+      `Source section: ${(r.link || '')}#${r.anchor}`, '', '## Hardware', '',
+      `- ${[r.gpu_label + (r.vram_gb ? ` ${r.vram_gb} GB` : ''), r.power_w && 'power limit ' + r.power_w + ' W', r.driver && 'driver ' + r.driver, r.os, r.cpu, r.ram_gib && r.ram_gib + ' GiB RAM'].filter(Boolean).join(', ')}`, '',
+      '## Model and settings', '', `- ${r.model}${r.quant ? ', ' + r.quant : ''}${r.note ? ' (' + r.note + ')' : ''}; ${r.engine}${r.version ? ' ' + r.version : ''}${r.drafter ? ', drafter ' + r.drafter : ''}`, flags ? `- Flags: \`${flags}\`` : '', '');
+    if (r.command) t.push('## Repeat the run', '', `Check out ${r.version || 'the version named in the section'} (${REPO}), build it, put the pack in place and run the section's command:`, '', '```sh', r.command, '```', '');
+    const df = { 'DFlash 2': 'dflash2', DFlash: 'dflash', MTP: 'mtp' }[r.drafter];
+    if (r.command && df && !/--drafter/.test(r.command + ' ' + flags)) t.push(`This row used the ${r.drafter} drafter, which the section's command does not name: add \`--drafter ${df}\` after \`--\` (the engine flags).`, '');
+    else if (!r.command) t.push('The section does not record its command line.', '');
+  }
+  t.push('## Results', '', '| Result | Value |', '| --- | ---: |', ...res.map(([k, , l, u]) => `| ${l} | ${fmt(r[k])}${u ? ' ' + u : ''} |`), '',
+    'One run on one machine: your numbers will differ with driver, power limit, cooling and background load.', '');
+  return y.join('\n') + t.filter((l, i, a) => !(l === '' && a[i - 1] === '')).join('\n');
+}
+// ---- Basalt config: a basalt_config.json (version 2, keys = flag names without dashes) with the run's own engine settings
+const NGRAM = /qwen4-35b|deepseek|hy4/i; // the models with an n-gram table (--ple-io)
+function flagsOf(text) { // "--gpu 0 --max-context 66661 --kv int8 --spec 8 --resident-experts" -> { gpu: '0', 'max-context': 66661, ... }
+  const out = {}, t = String(text || '').match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || []; // a quoted value with spaces stays one token
+  for (let i = 0; i < t.length; i++) { if (!/^--[a-z]/.test(t[i])) continue;
+    const eq = t[i].indexOf('='); // "--kv=int8" is the same as "--kv int8"
+    const k = eq > 0 ? t[i].slice(2, eq) : t[i].slice(2), v = eq > 0 ? t[i].slice(eq + 1) : t[i + 1];
+    if (v === undefined || v === '' || /^--[a-z]/.test(v)) { out[k] = true; continue; } if (eq < 0) i++;
+    const w = v.replace(/[,;]+$/, '').replace(/^(["'])(.*)\1$/, '$2'); // "int8," in a sentence -> "int8"; "my model" -> my model
+    out[k] = k === 'gpu' ? String(w) : /^-?\d+$/.test(w) ? Number(w) : /^-?\d+\.\d+$/.test(w) ? Number(w) : w; }
+  return out;
+}
+function configInfo(r) {
+  const basalt = r.engine === 'Basalt-Ampere' || r.engine === 'Basalt-Ada' || r.engine === 'Basalt'; // another engine's flags are not Basalt flags: nothing is translated
+  const src = r.legacy ? (r.command || '').split(/\s--\s/)[1] || '' : r.engine_args;
+  const f = basalt ? { ...flagsOf(src), ...(r.legacy ? { ...flagsOf(r.flag_args ?? r.flags), ...flagsOf(r.note_args) } : {}) } : {};
+  delete f.model; delete f.alias;
+  const dropped = [];
+  if (f.vision === true) { delete f.vision; dropped.push('vision: the row gave a bare --vision, which a config file refuses; set "dynamic", "cpu" or a GPU number yourself'); }
+  const df = { 'DFlash 2': 'dflash2', DFlash: 'dflash', MTP: 'mtp' }[r.drafter];
+  if (basalt && df && !f.drafter) f.drafter = df;
+  const missing = !basalt ? [] : [!f['max-context'] && 'max-context (Basalt\'s default is 8192)', !f.drafter && 'drafter', !f.spec && 'spec', !f['ple-io'] && NGRAM.test(r.model) && 'ple-io'].filter(Boolean);
+  return { f, missing, dropped, basalt };
+}
+function compareCmd(r) { // basalt-bench with this config and, for a legacy row, the row's own benchmark arguments; '' for another engine's row
+  if (!r.legacy) return 'bin/basalt-bench --config basalt_config.json';
+  if (r.engine !== 'Basalt-Ampere') return '';
+  if (/--community\b/.test(r.command || '')) return 'bin/basalt-bench --community --model PACK --submitter NAME --community-dir docs/ampere-community'; // --community takes no --config (basalt-bench --help)
+  const head = String(r.command || '').split(/\s--\s/)[0].replace(/^basalt-bench\s*/, '').replace(/--model\s+\S+\s*/, '').trim();
+  return ('bin/basalt-bench --config basalt_config.json ' + head).trim();
+}
+function configJson(r) {
+  const today = new Date().toISOString().slice(0, 10), page = location.origin + location.pathname;
+  const { f, missing, dropped, basalt } = configInfo(r), cmp = compareCmd(r);
+  const slug = (s) => String(s || '').replace(/[^A-Za-z0-9._-]+/g, '-');
+  const entry = { model: `models/${slug(r.model)}-${slug(r.quant)}.basalt`, alias: r.model, ...f };
+  const cfg = { version: 2, models: [entry], server: { host: '127.0.0.1', port: 8080 } };
+  const c = [
+    `// Basalt config made from one benchmark run: ${r.key} on ${r.gpu_label} (${r.legacy ? 'legacy row' : r.set}${r.date ? ', ' + r.date : ''}).`,
+    `// Exported ${today} from ${page}`,
+    '// Check:  bin/basalt config check basalt_config.json   (reads the file as the server does)',
+    '//         bin/basalt doctor --config basalt_config.json  (driver, GPU, cuBLAS, model path, port)',
+    '// Start:  bin/basalt serve --config basalt_config.json',
+    !cmp ? `// Measure: no basalt-bench command for this row: it ran on ${r.engine}.` : `// Measure: ${cmp}  (${r.legacy ? (/--community\b/.test(r.command || '') ? 'the row\'s preset; --community takes the pack itself, not this file' : 'the row\'s own benchmark arguments') : 'a plain bench; the community-1 numbers come from basalt-bench --community, see Download set-up'})`,
+    '// On Windows: .\\bin\\basalt.exe and .\\bin\\basalt-bench.exe from PowerShell.',
+    '// Basalt allows these // comment lines; other JSON tools (jq, Python) do not: delete them first if you use one.',
+    '// 1. EDIT "model": the run does not record the pack file. Put the path to your own pack of this model and weight',
+    `//    format (${r.quant || 'see the run'}), relative to this file.`,
+    `// 2. From the run: ${Object.keys(f).length ? Object.entries(f).map(([k, v]) => k + ' ' + v).join(', ') : 'no engine settings were recorded'}.`,
+    !basalt ? `//    This row ran on ${r.engine}: its flags are not Basalt flags and are not translated, so the file holds only the model entry.` :
+    r.legacy ? `//    These are the benchmark's flags and those in the row's model note (${r.engine}${r.version ? ' ' + r.version : r.commit ? ' commit ' + r.commit : ''}); the section's command: ${r.command || 'not recorded'}` : '//    These are the engine arguments the community-1 preset chose for that card (engine ' + (r.version || '') + (r.commit ? ', commit ' + r.commit : '') + ').',
+    missing.length ? `// 3. Not recorded in the run, so Basalt's defaults apply: ${missing.join(', ')}.` : '',
+    dropped.length ? `// Left out: ${dropped.join('; ')}.` : '',
+    basalt && NGRAM.test(r.model) && !f['ple-io'] ? '//    With RAM to spare, "ple-io": "ram" keeps the n-gram table in RAM; the default "direct" reads it from the drive (much slower prefill on some machines).' : '',
+    '// Same GPU is not the same machine: host RAM, CPU, driver and power limit change what fits and how fast it runs.',
+    '// The server listens on 127.0.0.1 only. To serve the network set "host": "0.0.0.0" and give --api-key on the command line',
+    '// (Basalt refuses it in a file). All keys: docs/configuration/index.md in the Basalt-Ampere repository.',
+  ].filter(Boolean);
+  return c.join('\n') + '\n' + JSON.stringify(cfg, null, 2) + '\n';
+}
+function saveFile(name, text, type) { const u = URL.createObjectURL(new Blob([text], { type })); const a = document.createElement('a'); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1000); }
+
+function exportBar(r) {
+  const md = setupMd(r), fname = ('basalt-ampere-setup_' + [r.legacy ? 'legacy' : r.set, r.gpu_label, r.model, r.quant, r.date || r.version].filter(Boolean).join('_')).replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 100) + '.md';
+  const bar = document.createElement('div'); bar.className = 'xbar';
+  const dl = document.createElement('button'); dl.type = 'button'; dl.className = 'btn'; dl.textContent = '⤓ Download set-up';
+  const cp = document.createElement('button'); cp.type = 'button'; cp.className = 'btn'; cp.textContent = 'Copy set-up';
+  const st = document.createElement('span'); st.className = 'note'; st.setAttribute('role', 'status');
+  st.textContent = 'Set-up: a Markdown how-to with the hardware, settings and results of this run, and how to repeat it. Basalt config: a basalt_config.json with the run\'s engine settings, to serve the model the same way.';
+  dl.onclick = (e) => { e.stopPropagation(); saveFile(fname, md, 'text/markdown'); st.textContent = 'Saved as ' + fname; nb.hidden = true; };
+  const cf = document.createElement('button'); cf.type = 'button'; cf.className = 'btn'; cf.textContent = '⤓ Download Basalt config';
+  const nb = document.createElement('div'); nb.className = 'notice'; nb.setAttribute('role', 'status'); nb.hidden = true;
+  cf.onclick = (e) => { e.stopPropagation(); const k = configInfo(r); saveFile('basalt_config.json', configJson(r), 'application/json');
+    nb.innerHTML = `<b>Saved basalt_config.json.</b> Before you start Basalt with it:<ul>`
+      + (r.legacy ? '<li><span class="badge legacy">Legacy</span> This row comes from the older tables. ' + (k.basalt ? 'Its benchmark flags were recorded, but most of its serving settings were not, so more is left at Basalt\'s defaults.' : `It ran on ${esc(r.engine)}: its flags are not Basalt flags and are not translated, so the file holds only the model entry.`) + '</li>' : '')
+      + (k.dropped.length ? `<li>Left out: ${esc(k.dropped.join('; '))}.</li>` : '')
+      + `<li>Set <code>"model"</code> to the path of your own pack of ${esc(r.model)} ${esc(r.quant)}: the run does not record the pack file.</li>`
+      + (k.missing.length ? `<li>Not recorded in the run, so Basalt's defaults apply: ${esc(k.missing.join(', '))}.</li>` : '')
+      + `<li>Same GPU is not the same machine: your RAM, CPU, driver and power limit change what fits and how fast it runs.</li>`
+      + `<li>Check it with <code>bin/basalt config check basalt_config.json</code> and <code>bin/basalt doctor --config basalt_config.json</code>, then start with <code>bin/basalt serve --config basalt_config.json</code>. ${!compareCmd(r) ? `This row ran on ${esc(r.engine)}, so there is no basalt-bench command to compare with` : `To compare speed with this run: <code>${esc(compareCmd(r))}</code>`}${!compareCmd(r) ? '' : r.legacy ? (/--community\b/.test(r.command || '') ? ' (the row\'s preset; <code>--community</code> takes the pack itself, not this file)' : ' (the row\'s own benchmark arguments)') : '; the community-1 numbers themselves come from <code>basalt-bench --community</code> (see Download set-up)'}. On Windows use <code>.\\bin\\basalt.exe</code> and <code>.\\bin\\basalt-bench.exe</code>.</li>`
+      + `<li>The file starts with <code>//</code> comment lines, which Basalt allows; delete them before reading the file with other JSON tools.</li></ul>The file says the same in its comments.`;
+    nb.hidden = false; st.textContent = ''; };
+  cp.onclick = (e) => { e.stopPropagation(); const done = () => { st.textContent = 'Copied.'; }; if (navigator.clipboard) navigator.clipboard.writeText(md).then(done, () => { st.textContent = 'Copy failed: use Download.'; }); else st.textContent = 'Copy failed: use Download.'; };
+  bar.append(dl, cf, cp, st, nb); return bar;
+}
+
+// ---- Side by side: the ticked runs as columns, one row per setting and result
+const CMP_MAX = 8;
+// The ticked runs as a link names them: the current run of a set-up by its pinned id (with its version), so that the link still
+// means that run when a re-run on a newer version has replaced it.
+const cmpIds = () => S.cmp.map((id) => (S.rows.find((r) => r.id === id) || {}).pin || id).map(linkId).join(',');
+const linkId = (id) => id.replace(/[%,]/g, (c) => encodeURIComponent(c)); // a comma separates the runs in a link, so one inside an id is written as %2C
+const vtext = (r) => r.version || (r.commit ? 'commit ' + r.commit : '');
+const CMP_ROWS = [ // [label, value of a run, kind]: text rows grey out when every run has the same value; num rows mark the best
+  ['Run', null, 'sec'],
+  ['Set', (r) => (r.legacy ? 'Legacy (own flags)' : r.set), 'text'],
+  ['GPU', (r) => [r.gpu_label, r.vram_gb && r.vram_gb + ' GB', r.gpus > 1 && r.gpus + ' cards'].filter(Boolean).join(', '), 'text'],
+  ['Power limit', (r) => (r.power_w ? r.power_w + ' W' : ''), 'text'],
+  ['CPU and RAM', (r) => [r.cpu, r.ram_gib && r.ram_gib + ' GiB RAM'].filter(Boolean).join(', '), 'text'],
+  ['OS', (r) => r.os, 'text'],
+  ['Model', (r) => r.model, 'text'], ['Quant', (r) => r.quant, 'text'],
+  ['Engine and version', (r) => [r.engine, vtext(r)].filter(Boolean).join(' '), 'text'],
+  ['Drafter', (r) => r.drafter, 'text'], ['KV', (r) => r.kv, 'text'],
+  ['Engine arguments or flags', (r) => (r.legacy ? [r.flag_args || r.flags, r.note_args].filter(Boolean).join(' ') : r.engine_args), 'code'],
+  ['Benchmark command', (r) => (r.legacy ? r.command : ''), 'code'],
+  ['Contributor', (r) => r.contributor, 'text'], ['Date', (r) => r.date, 'text'],
+  ['Results', null, 'sec'],
+  ['Prefill 16K tok/s', 'prefill_16k', 'up'], ['Prefill 64K tok/s', 'prefill_64k', 'up'], ['Prefill 23K tok/s', 'prefill_23k', 'up'],
+  ['Decode chat (conv) tok/s', 'dec_chat', 'up'], ['Decode structured tok/s', 'dec_struct', 'up'], ['Decode prose tok/s', 'dec_prose', 'up'], ['Decode, all three tok/s', 'dec_all', 'up'],
+  ['Acceptance conv %', 'acc_conv', 'up'], ['Acceptance struct %', 'acc_struct', 'up'], ['Acceptance prose %', 'acc_prose', 'up'],
+  ['Draft length conv', 'dl_conv', 'up'], ['Draft length struct', 'dl_struct', 'up'], ['Draft length prose', 'dl_prose', 'up'], ['Loaded GiB', 'loaded_gib', 'down'],
+];
+function toggleCmp(id, from) { // from: 'cb' (a table checkbox) or 'x' (a Remove button): the focus moves to its new copy after the redraw
+  const at = S.cmp.indexOf(id);
+  S.cmp = S.cmp.includes(id) ? S.cmp.filter((x) => x !== id) : [...S.cmp, id].slice(0, CMP_MAX);
+  sync(); drawCompare(); drawTable(filtered());
+  if (from === 'cb') cmpFocus('#tbl input[type=checkbox]', id);
+  else if (from === 'x') { // the Remove button now in that place; after the last run, back to the table
+    const xs = S.cmp.length ? document.querySelectorAll('#cmp button.x') : [];
+    if (xs.length) xs[Math.min(at, xs.length - 1)].focus(); else cmpFocus('#tbl input[type=checkbox]', id) || cmpFocus('#tbl input[type=checkbox]'); }
+  if (S.cmp.length === 2 && S.cmp.includes(id)) $('cmp-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+function cmpFocus(sel, id) { // focus the control for run id (or the first one); false when there is none
+  const el = [...document.querySelectorAll(sel)].find((x) => id === undefined || x.dataset.id === id); if (el) el.focus(); return !!el;
+}
+function cmpData() { // the ticked runs (also those the filters hide) and each row's cells
+  const runs = S.cmp.map((id) => S.rows.find((r) => r.id === id)).filter(Boolean);
+  const rows = [];
+  for (const [label, f, kind] of CMP_ROWS) {
+    if (kind === 'sec') { rows.push({ label, kind }); continue; }
+    if (kind === 'up' || kind === 'down') {
+      const v = runs.map((r) => (typeof r[f] === 'number' ? r[f] : null)); if (v.every((x) => x === null)) continue;
+      const have = v.filter((x) => x !== null), best = kind === 'up' ? Math.max(...have) : Math.min(...have);
+      rows.push({ label, kind, v, best: have.length > 1 && have.some((x) => x !== best) ? best : null });
+    } else { const v = runs.map((r) => String(f(r) ?? '')); if (v.every((x) => !x)) continue; rows.push({ label, kind, v, same: runs.length > 1 && v.every((x) => x === v[0]) }); }
+  }
+  return { runs, rows };
+}
+const pct = (a, b) => { const d = Math.round(((a - b) / b) * 100); return (d > 0 ? '+' : d < 0 ? '−' : '±') + Math.abs(d) + ' %'; };
+function drawCompare() {
+  const card = $('cmp-card'), { runs, rows } = cmpData(); card.hidden = !runs.length;
+  if (!runs.length) { $('cmp').replaceChildren(); $('cmp-bar').replaceChildren(); return; } // no hidden controls left behind
+  $('cmp-count').textContent = `(${runs.length} run${runs.length === 1 ? '' : 's'}${runs.length < 2 ? ': tick one more in the table' : ''})`;
+  const t = $('cmp'); t.replaceChildren();
+  const hr = t.createTHead().insertRow(); { const th = document.createElement('th'); hr.appendChild(th); }
+  runs.forEach((r, i) => { const th = document.createElement('th'); th.style.boxShadow = `inset 0 3px 0 ${gpuColor(r.gpu_label)}`;
+    th.innerHTML = `${esc(r.model)} ${esc(r.quant)}<br><span class="note">${esc(r.gpu_label)}${vtext(r) ? ' · ' + esc(vtext(r)) : ''}${r.date ? ' · ' + esc(r.date) : ''}${i === 0 && runs.length > 1 ? ' · base for %' : ''}</span><br>`;
+    const x = document.createElement('button'); x.type = 'button'; x.className = 'btn x'; x.textContent = '✕ Remove'; x.setAttribute('aria-label', `Remove ${r.model} ${r.quant} on ${r.gpu_label} from the comparison`);
+    x.dataset.id = r.id; x.onclick = () => toggleCmp(r.id, 'x'); th.appendChild(x); hr.appendChild(th); });
+  const tb = t.createTBody();
+  for (const row of rows) {
+    const tr = tb.insertRow(); const th = document.createElement('th'); th.scope = 'row'; th.textContent = row.label; tr.appendChild(th);
+    if (row.kind === 'sec') { tr.className = 'sec'; th.colSpan = runs.length + 1; continue; }
+    if (row.same) tr.className = 'same';
+    row.v.forEach((v, i) => { const td = tr.insertCell();
+      if (row.kind === 'up' || row.kind === 'down') { if (v === null) { td.className = 'n'; td.textContent = '–'; return; } td.className = 'n' + (v === row.best ? ' best' : ''); td.textContent = fmt(v);
+        const b = row.v[0]; if (i > 0 && b !== null && b !== 0) { const s = document.createElement('span'); s.className = 'd'; s.textContent = pct(v, b); td.appendChild(s); } }
+      else if (row.kind === 'code' && v) td.innerHTML = `<code>${esc(v)}</code>`; else td.textContent = v || '–'; });
+  }
+  $('cmp-wrap').classList.add('fits'); // measured without the box's own scroll bar
+  $('cmp-wrap').classList.toggle('fits', t.offsetWidth <= $('cmp-wrap').clientWidth);
+  const bar = $('cmp-bar'); bar.replaceChildren();
+  const cp = document.createElement('button'); cp.type = 'button'; cp.className = 'btn'; cp.textContent = 'Copy as Markdown table';
+  const cl = document.createElement('button'); cl.type = 'button'; cl.className = 'btn'; cl.textContent = 'Clear comparison';
+  const st = document.createElement('span'); st.className = 'note'; st.setAttribute('role', 'status');
+  const mixed = runs.some((r) => r.legacy) && runs.some((r) => !r.legacy);
+  st.textContent = (runs.length > 1 ? 'Bold = best of these runs; the % is against the first column. Grey rows are the same for every run. ' : '')
+    + (mixed ? 'Legacy rows were measured with their own flags, so they do not compare one to one with community-1 runs. ' : '')
+    + 'The address bar keeps the selection, so the comparison can be linked.';
+  cp.onclick = () => { const md = cmpMd(runs, rows); const done = () => { st.textContent = 'Copied: paste it into an issue or discussion.'; };
+    if (navigator.clipboard) navigator.clipboard.writeText(md).then(done, () => { st.textContent = 'Copy failed: select the table and copy it.'; }); else st.textContent = 'Copy failed: select the table and copy it.'; };
+  cl.onclick = () => { S.cmp = []; sync(); drawCompare(); drawTable(filtered()); cmpFocus('#tbl input[type=checkbox]'); };
+  bar.append(cp, cl, st);
+}
+function cmpMd(runs, rows) { // the same table as GitHub Markdown, with a link back to this view
+  const cell = (s) => String(s).replace(/\|/g, '\\|').replace(/\n/g, ' ');
+  const out = ['| | ' + runs.map((r) => cell(`${r.model} ${r.quant}, ${r.gpu_label}${r.legacy ? ' (legacy)' : ''}`)).join(' | ') + ' |', '| --- |' + runs.map(() => ' ---: |').join('')];
+  for (const row of rows) {
+    if (row.kind === 'sec') { out.push(`| **${row.label}** |` + runs.map(() => ' |').join('')); continue; }
+    out.push(`| ${cell(row.label)} | ` + row.v.map((v, i) => { if (row.kind === 'up' || row.kind === 'down') { if (v === null) return '–'; const s = fmt(v) + (i > 0 && row.v[0] ? ' (' + pct(v, row.v[0]) + ')' : ''); return v === row.best ? `**${s}**` : s; }
+      return cell(row.kind === 'code' && v ? '`' + v + '`' : v || '–'); }).join(' | ') + ' |');
+  }
+  return out.join('\n') + `\n\nBold = best; % against the first column. From ${location.origin + location.pathname}?cmp=${encodeURIComponent(cmpIds())}\n`;
+}
+
+function toggleOpen(id, keepFocus) { // keepFocus: the disclosure button keeps the focus after the table is rebuilt
+  S.open.has(id) ? S.open.delete(id) : S.open.add(id); drawTable(filtered());
+  if (keepFocus) { const b = [...document.querySelectorAll('#tbl button.disc')].find((x) => x.dataset.id === id); if (b) b.focus(); }
+}
+function drawTable(rows) {
+  const tb = $('tbl').tBodies[0]; tb.replaceChildren();
+  const { k, d } = S.sort, nul = (v) => v === null || v === undefined || v === '';
+  rows = rows.slice().sort((a, b) => (nul(a[k]) ? 1 : nul(b[k]) ? -1 : (typeof a[k] === 'number' ? (a[k] - b[k]) : sortKey(k, a[k]).localeCompare(sortKey(k, b[k]), undefined, { numeric: true })) * d));
+  for (const th of $('tbl').tHead.rows[0].cells) th.setAttribute('aria-sort', th.dataset.k === k ? (d > 0 ? 'ascending' : 'descending') : 'none');
+  $('count').textContent = `(${rows.length})`;
+  { const what = [rows.some((r) => r.hist) && 'earlier versions of a set-up', rows.some((r) => r.legacy) && 'legacy runs'].filter(Boolean); // what the grey rows in view are
+    $('grey-note').hidden = !what.length; $('grey-note').textContent = `Grey rows are ${what.join(' and ')}.`; }
+  for (const r of rows) {
+    const tr = tb.insertRow(); tr.className = (S.open.has(r.id) ? 'open' : '') + (r.legacy ? ' leg' : r.ref ? ' ref-' + r.ref : '') + (r.hist ? ' hist' : '');
+    { const td = tr.insertCell(); td.className = 'cb'; const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = S.cmp.includes(r.id);
+      cb.disabled = !cb.checked && S.cmp.length >= CMP_MAX; cb.title = cb.disabled ? `At most ${CMP_MAX} runs side by side` : 'Compare this run';
+      cb.setAttribute('aria-label', `Compare ${r.model} ${r.quant} on ${r.gpu_label}${r.date ? ', ' + r.date : ''}`);
+      cb.dataset.id = r.id; cb.onclick = (e) => e.stopPropagation(); cb.onchange = () => toggleCmp(r.id, 'cb'); td.appendChild(cb); }
+    for (const [c, , n] of COLS) { const td = tr.insertCell();
+      if (c === 'set') { const ob = document.createElement('button'); ob.type = 'button'; ob.className = 'disc'; ob.dataset.id = r.id; ob.textContent = S.open.has(r.id) ? '▾' : '▸';
+        ob.setAttribute('aria-expanded', String(S.open.has(r.id))); ob.setAttribute('aria-label', `Details of ${r.model} ${r.quant} on ${r.gpu_label}${r.date ? ', ' + r.date : ''}`);
+        ob.onclick = (e) => { e.stopPropagation(); toggleOpen(r.id, true); }; td.append(ob, ' '); td.insertAdjacentHTML('beforeend', `<span class="${badgeClass(r)}">${esc(r.set)}</span>`); }
+      else td.textContent = fmt(c === 'version' ? (r.version || (r.commit ? 'commit ' + r.commit : '')) : r[c]);
+      if (n) td.className = 'n'; if (c === 'gpu_label') { td.dataset.shadow = `inset 3px 0 0 ${gpuColor(r.gpu_label)}`; td.style.boxShadow = td.dataset.shadow; } }
+    tr.onclick = () => toggleOpen(r.id, false);
+    if (S.open.has(r.id)) {
+      const dr = tb.insertRow(); dr.className = 'detail'; const td = dr.insertCell(); td.colSpan = COLS.length + 1;
+      let items;
+      if (r.legacy) {
+        const hw = [r.gpu_label + (r.vram_gb ? ` ${r.vram_gb} GB` : ''), r.power_w && r.power_w + ' W', r.driver && 'driver ' + r.driver, r.os, r.cpu, r.ram_gib && r.ram_gib + ' GiB RAM'].filter(Boolean).join(', ');
+        items = [['Set', '<span class="badge legacy">Legacy</span> a row of the older tables, measured with its own flags; it does not compare one to one with community-1 runs'],
+          ['Section', `<a href="${esc(r.link || '#')}#${esc(r.anchor)}">${esc(r.section.replace(/`/g, ''))}</a>`], ['Hardware', esc(hw)], ['Model note', esc(r.note)],
+          ['Command', r.command ? `<code>${esc(r.command)}</code>` : ''], ['Flags', r.flags ? `<code>${esc(r.flags)}</code>` : ''], ['Loaded', esc(r.loaded_text || '')], ['Contributor', esc(r.contributor)],
+          ...Object.entries(r.extra).filter(([h]) => !/^model|^loaded|^contributor/.test(h)).map(([h, v]) => [esc(h), esc(v)])];
+      } else {
+        const gl = (r.gpu_list || []).map((g) => [g.name, g.vram_gib && g.vram_gib + ' GiB', g.power_w && g.power_w + ' W', g.pcie && 'PCIe ' + g.pcie, g.h2d_gbps && 'host to card ' + g.h2d_gbps + ' GB/s',
+          (g.sm_mhz || g.mem_mhz) && `clocks ${g.sm_mhz || '?'} / ${g.mem_mhz || '?'} MHz`].filter(Boolean).join(', '));
+        const tri = (a, b, c, u) => (a ?? b ?? c) == null ? '' : [a, b, c].map((v) => (v == null ? '–' : fmt(v) + u)).join(' / ');
+        items = [...(r.hist ? [['Earlier version', `this set-up's run file as it was at commit <code>${esc(r.hcommit)}</code>, before a newer run of the same set-up replaced it`]] : []), ['Set', `<span class="${badgeClass(r)}">${esc(r.set)}</span> ${r.ref === 'ada' ? 'reference <code>community-1</code> run from <code>Basalt-Ada</code> (sm_89)' : r.ref === 'blackwell' ? 'reference <code>community-1</code> run from upstream <code>Basalt</code> (sm_120)' : 'the standard <code>basalt-bench --community</code> preset'}`],
+          ['GPU' + (gl.length > 1 ? 's' : ''), gl.map(esc).join('<br>')],
+          ['Host', esc([r.cpu, r.ram_gib && r.ram_gib + ' GiB RAM', r.ram_gbps && 'RAM read ' + r.ram_gbps + ' GB/s', r.os].filter(Boolean).join(', '))],
+          ['Engine', esc([r.version, r.commit && 'commit ' + r.commit, r.kv && 'KV ' + r.kv].filter(Boolean).join(', '))],
+          ['Engine arguments', r.engine_args ? `<code>${esc(r.engine_args)}</code>` : ''],
+          ['Decode conv / struct / prose', esc(tri(r.dec_chat, r.dec_struct, r.dec_prose, ' tok/s'))], ['Decode, all three', r.dec_all == null ? '' : esc(fmt(r.dec_all) + ' tok/s')],
+          ['Acceptance conv / struct / prose', esc(tri(r.acc_conv, r.acc_struct, r.acc_prose, ' %'))], ['Draft length conv / struct / prose', esc(tri(r.dl_conv, r.dl_struct, r.dl_prose, ''))],
+          ['Notes', esc(r.notes)], ['Submitter', esc(r.contributor)], ['Date', esc(r.date)],
+          ['Run file', r.link ? `<a href="${esc(r.link)}">${esc(r.path)}</a>` : esc(r.path)]];
+      }
+      items = items.filter(([, v]) => v);
+      td.innerHTML = '<dl>' + items.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('') + '</dl>';
+      const bar = exportBar(r); td.appendChild(bar);
+      const vers = r.legacy || r.ref ? [] : S.rows.filter((x) => !x.legacy && !x.ref && x.setup === r.setup);
+      if (vers.length > 1) { // every version of this set-up side by side, the oldest first so each % is the change since then
+        const vb = document.createElement('button'); vb.type = 'button'; vb.className = 'btn';
+        vb.textContent = vers.length > CMP_MAX ? `Compare the newest ${CMP_MAX} of ${vers.length} versions of this set-up` : `Compare all ${vers.length} versions of this set-up`;
+        vb.onclick = (e) => { e.stopPropagation(); S.cmp = vers.sort((a, b) => b.hrank - a.hrank).slice(-CMP_MAX).map((x) => x.id); sync(); drawCompare(); drawTable(filtered());
+          document.querySelector('#cmp button.x').focus({ preventScroll: true }); $('cmp-card').scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+        bar.appendChild(vb); }
+    }
+  }
+  freeze(); hbarUpdate();
+}
+// ---- moving in the wide table
+// Frozen columns: Compare, Set, GPU, Power, Model, Quant, Drafter, Engine and Version stay in place while the results
+// scroll sideways; fewer of them on a narrow window, so at least 30 % of the table's width is left for the results.
+// None when the table fits.
+const FREEZE = [9, 8, 7, 6, 5, 3, 2];
+function freeze() {
+  const w = $('tbl-wrap'), t = $('tbl'), hr = t.tHead.rows[0];
+  for (const c of t.querySelectorAll('.fz')) { c.classList.remove('fz', 'fzl'); c.style.left = ''; }
+  for (const b of hr.querySelectorAll('button')) b.style.scrollMarginLeft = '';
+  for (const c of t.querySelectorAll('td[data-shadow]')) c.style.boxShadow = c.dataset.shadow;
+  if (w.scrollWidth <= w.clientWidth + 1) return;
+  const box = [...hr.cells].map((c) => c.getBoundingClientRect()); // with fractions: rounded positions leave slits between the frozen cells
+  const lefts = box.map((c) => c.left - box[0].left), widths = box.map((c) => c.width);
+  const n = FREEZE.find((k) => lefts[k - 1] + widths[k - 1] <= w.clientWidth * 0.7) || 0;
+  if (!n) return;
+  for (const c of [...hr.cells].slice(n)) { const b = c.querySelector('button'); if (b) b.style.scrollMarginLeft = lefts[n - 1] + widths[n - 1] + 'px'; } // a heading reached with Tab stops beside the frozen columns, not under them
+  for (const row of [hr, ...t.tBodies[0].rows]) {
+    if (row.classList.contains('detail')) continue;
+    for (let i = 0; i < n && i < row.cells.length; i++) {
+      const c = row.cells[i]; c.classList.add('fz'); c.style.left = lefts[i] + 'px';
+      if (i === n - 1) { c.classList.add('fzl'); if (c.dataset.shadow) c.style.boxShadow = c.dataset.shadow + ', inset -1px 0 0 var(--line)'; }
+    }
+  }
+}
+// A sideways bar at the bottom of the window while the table is on screen and its own bar is below the window's edge.
+// Not where scroll bars take no room (touch screens): it would be an empty strip.
+const scrollSet = new Map(); // the position one of the two gave the other: its scroll event comes a frame later and must not pull the one in motion back
+function follow(from, to) { if (Math.abs(to.scrollLeft - from.scrollLeft) > 1) { to.scrollLeft = from.scrollLeft; scrollSet.set(to, to.scrollLeft); } }
+function ownScroll(el) { const own = scrollSet.get(el) === el.scrollLeft; scrollSet.delete(el); return own; }
+function hbarUpdate() {
+  const w = $('tbl-wrap'), b = $('hbar'), r = w.getBoundingClientRect();
+  const show = w.scrollWidth > w.clientWidth + 1 && w.offsetHeight - w.clientHeight > 2 && r.top < innerHeight - 60 && r.bottom > innerHeight;
+  b.hidden = !show; if (!show) return;
+  b.style.left = r.left + 'px'; b.style.width = w.clientWidth + 'px'; b.firstChild.style.width = w.scrollWidth + 'px';
+  follow(w, b);
+}
+{
+  const w = $('tbl-wrap'), b = $('hbar');
+  w.addEventListener('scroll', () => { if (!ownScroll(w) && !b.hidden) follow(w, b); }, { passive: true });
+  b.addEventListener('scroll', () => { if (!ownScroll(b)) follow(b, w); }, { passive: true });
+  addEventListener('scroll', hbarUpdate, { passive: true });
+  // The browser leaves a partly covered heading where it is: move the table sideways until it shows. Not when the window gets the focus back, which repeats the event.
+  let shown = null;
+  w.addEventListener('focusin', (e) => { const h = e.target; if (h === shown) return; shown = h; if (!h.matches('thead :focus-visible')) return;
+    const a = h.getBoundingClientRect(), r = w.getBoundingClientRect(), under = r.left + (parseFloat(h.style.scrollMarginLeft) || 0) - a.left, past = a.right - r.left - w.clientWidth;
+    if (under > 0) w.scrollLeft -= Math.ceil(under) + 1; else if (past > 0) w.scrollLeft += Math.ceil(past) + 1; });
+  w.addEventListener('focusout', () => { if (document.hasFocus()) shown = null; });
+  // Keys move the table while the mouse is over it, with no click (a click opens a row): arrows, Page Up / Down, Home / End.
+  // Up and down hand over to the page at the table's top and end, so the page still scrolls on.
+  let over = false;
+  w.addEventListener('pointerenter', () => { over = true; }); w.addEventListener('pointerleave', () => { over = false; });
+  addEventListener('keydown', (e) => {
+    if (!over || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
+    if (e.target.closest && e.target.closest('select, textarea, input:not([type=checkbox]), [contenteditable], .vpop')) return;
+    const page = Math.max(40, w.clientHeight - 80), maxX = w.scrollWidth - w.clientWidth;
+    const dx = { ArrowLeft: -120, ArrowRight: 120 }[e.key], dy = { ArrowUp: -40, ArrowDown: 40, PageUp: -page, PageDown: page }[e.key];
+    if (e.key === 'Home' || e.key === 'End') { if (maxX <= 0) return; w.scrollLeft = e.key === 'Home' ? 0 : maxX; e.preventDefault(); return; }
+    if (dx !== undefined) { if (maxX <= 0) return; w.scrollBy({ left: dx }); e.preventDefault(); return; }
+    if (dy !== undefined) {
+      const can = dy < 0 ? w.scrollTop > 0 : w.scrollTop + w.clientHeight < w.scrollHeight - 1;
+      if (can) { w.scrollBy({ top: dy }); e.preventDefault(); }
+    }
+  });
+}
+// A click redraws or leaves the chart before the dot under the mouse can say "mouse left": hide tooltips on every click and on scroll.
+for (const ev of ['click', 'scroll']) addEventListener(ev, () => document.querySelectorAll('.tip').forEach((t) => { t.hidden = true; }), true);
+let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(draw, 150); });
+load();
+</script>
+</body>
+</html>

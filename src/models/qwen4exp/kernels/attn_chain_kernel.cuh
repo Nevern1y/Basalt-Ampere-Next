@@ -11,13 +11,12 @@ namespace mkc {
 #define MID_SPLIT -1
 #endif
 constexpr int NJ = MID_N / 256;   // uint4 of bf16 per lane in an alpha/beta row
-// XT: a window's rows; RXT: the recurrence's q/k/v rows staged at a time (a wider window stages its second half after
-// the first half's tokens)
-constexpr int CT = 512, XT = kMidChainMaxT, RXT = 4, SMEM_MAX = 101376;
-static_assert(XT <= 2 * RXT, "the recurrence stages at most two halves");
+// RXT: q/k staging rows held at once (full XT on 2048-wide builds; 4 on 2560-wide builds to stay above Q6_K out tile).
+constexpr int CT = 512, XT = kMidChainMaxT, RXT = MID_N == 2048 ? XT : 4, SMEM_MAX = 101376;
+static_assert(XT == 8 && (RXT == 4 || RXT == 8) && XT <= 2 * RXT, "the recurrence stages one full window or two halves");
 // ---- pair
-// the projections' types are per layer: Q8_0 8, Q4_K 12, Q5_K 13, Q6_K 14, IQ3_S 21, IQ4_XS 23 (sb_bytes: a
-// 256-value super-block's bytes; Q8_0 is eight 34-byte blocks)
+// the projections' types are per layer: Q8_0 8, Q4_K 12, Q5_K 13, Q6_K 14, IQ3_S 21, IQ4_XS 23, the int8-row form
+// kNativeI8Row (sb_bytes: a 256-value super-block's bytes; Q8_0 is eight 34-byte blocks, the int8-row form 256 codes)
 constexpr int R_HV = MID_HV, R_HK = 16;
 constexpr int P_NIN = MID_N, P_NQ = 2 * R_HK * S + R_HV * S, P_NZ = R_HV * S, P_NTQ = P_NQ / 16, P_NT = P_NTQ + P_NZ / 16;
 constexpr int P_SLOTS = 4, OFF_PRED = 87040;   // the ring: up to 4 slots of the layer's larger tile below OFF_PRED
@@ -27,8 +26,8 @@ constexpr int R_C = 2 * R_HK * S + R_HV * S, R_ZV = R_HV * S, R_CTA0 = 170 - R_H
 // out: the tile [0, 16 * row stride), red after it, x staged after red where it fits below OFF_PERM
 constexpr int O_NIN = R_HV * S, O_NOUT = MID_N, O_NLW = 24;
 constexpr int O_Q8_SMEM_CH = O_NIN / 512 < 9 ? O_NIN / 512 : 9;   // Q8_0 out: 512-value chunks of a row kept in smem
-// red holds rc columns per row: 4 for windows of up to RXT rows, else 8
-__host__ __device__ constexpr int o_rc(int rows) { return rows <= RXT ? 4 : 8; }
+// red holds rc columns per row: 4 for windows of up to 4 rows, else 8
+__host__ __device__ constexpr int o_rc(int rows) { return rows <= 4 ? 4 : 8; }
 __host__ __device__ constexpr int o_redb(int rc) { return O_NLW * 16 * rc * 4; }
 // ---- permanent tail: barriers + the IQ3_S grid
 constexpr int OFF_PERM = SMEM_MAX - 4096;
@@ -36,6 +35,7 @@ constexpr int OFF_PERM = SMEM_MAX - 4096;
 struct Geo {
     int tq, tz, to;     // types
     int tbq, tbz;       // pair tile bytes (16 rows)
+    int prsq, prsz;     // pair SMEM row stride (padded for kNativeI8Row)
     int ns, slotb;      // pair ring: slots, slot bytes
     int orb, ors, ored, ox;   // out: row bytes in smem, row stride, red offset, staged x offset
     int orow;           // out: a row's bytes in the weights (orb, or more when the row's tail is read from L2)
@@ -43,8 +43,12 @@ struct Geo {
 __host__ __device__ constexpr Geo make_geo(int tq, int tz, int to, int rc) {
     Geo g{};
     g.tq = tq; g.tz = tz; g.to = to;
-    g.tbq = 16 * (P_NIN / 256) * sb_bytes(tq); g.tbz = 16 * (P_NIN / 256) * sb_bytes(tz);
-    g.slotb = g.tbq > g.tbz ? g.tbq : g.tbz;
+    const int prq = (P_NIN / 256) * sb_bytes(tq), prz = (P_NIN / 256) * sb_bytes(tz);
+    g.tbq = 16 * prq; g.tbz = 16 * prz;
+    // Pad int8-row pair tiles in shared memory so the 8 MMA row groups hit disjoint banks.
+    g.prsq = tq == kNativeI8Row ? one_row_stride(prq) : prq;
+    g.prsz = tz == kNativeI8Row ? one_row_stride(prz) : prz;
+    g.slotb = 16 * (g.prsq > g.prsz ? g.prsq : g.prsz);
     g.ns = OFF_PRED / g.slotb < P_SLOTS ? OFF_PRED / g.slotb : P_SLOTS;
     // the two tile groups take alternate tiles: an odd ring would give a slot its consecutive tiles from different groups,
     // and one group's mbarrier wait for the slot's second use would pass before the first use's data arrived
@@ -91,38 +95,46 @@ __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
             if (mkb_now() - t0_ > basalt::kernels::kWaitPollNs && mkb_give_up(t0_, 2, __LINE__)) return;
     }
 }
-__device__ __forceinline__ void hop_copy(const unsigned* ctr, unsigned target, void* dst, const void* src, unsigned bytes, uint64_t* bar) {
-    spin_ge(ctr, target);
-    asm volatile("fence.proxy.async.global;" ::: "memory");
-    pfence();
-    mbar_expect_tx(bar, bytes);
-    bulk_g2s(dst, src, bytes, bar);
-}
 __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple of 16
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const char* c = (const char*) p;
 #pragma unroll 1
     for (size_t o = 0; o < n; o += 32768) {
         const unsigned sz = (unsigned) (n - o < 32768 ? n - o : 32768);
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
     }
+#else
+    (void) p; (void) n;
+#endif
 }
 
-enum { PB_WD = 0, PB_WU = 1, PB_A = 2, PB_SLOT = 3, PB_REC = 7, PB_OX = 8, PB_OW = 9 };   // bits of the parity register
+enum { PB_WD = 0, PB_WU = 1, PB_A = 2, PB_SLOT = 3, PB_REC = 7, PB_OW = 8 };   // bits of the parity register
 #define MW(bar, bit) do { mwait(bar, (PH >> (bit)) & 1u); PH ^= 1u << (bit); } while (0)
 enum { C_H1DN, C_H1UP, C_PAIR, C_REC, C_OUT, C_H2DN, C_H2UP, C_RT, C_END, C_REL, C_PZ, NCTR = 16 };
-struct RecS {   // rec_rank's RecSmem with q/k/v for RXT tokens at a time, the alpha/beta rows shared by the 4 ranks
+struct RecS {
     float qn[RXT][S], kn[RXT][S];
-    float v[4][RXT][32], oc[4][XT][32];
-    float red_kv[4][RG][32], red_o[4][RG][32];
-    float part[4][2][XT][RG];
-    float g[4][XT], b[4][XT];
-    float wsum[XT][4];
-    DecRecArgs a;
+    float v_oc[4][XT][32];                 // holds v[t] until end of iter t, then oc[t]
+    union {
+        struct {
+            float red_kv[2][4][RG][32];    // double-buffered per-rank kv dot partials
+            float red_o[2][4][RG][32];     // double-buffered per-rank output dot partials
+        } r;
+        float part[2][XT][RG];             // q/k L2 partials (live only before the pre-loop cbar)
+    };
+    float wsum[XT][4];                     // outside union (written asynchronously per rank)
+    float g[XT], b[XT];                    // shared across all 4 ranks
 };
 constexpr int OFF_REC = (OFF_PERM - (int) sizeof(RecS)) & ~127;
+static_assert(sizeof(RecS) == (MID_N == 2048 ? 20672 : 16576), "exact RecS byte size, zero padding");
+static_assert(OFF_REC + (int) sizeof(RecS) <= OFF_PERM, "rec below permanent tail");
+static_assert(OFF_REC >= S * S * 4, "rec above 64 KB state tile");
 static_assert(OFF_REC >= 16 * (O_NIN / 256) * 210, "rec above the largest out tile (Q6_K)");
 static_assert(OFF_REC >= 16 * one_row_stride(O_Q8_SMEM_CH * 2 * 272), "rec above the Q8_0 out tile");
 static_assert(make_geo(14, 14, 14, 8).ox <= OFF_PERM && make_geo(8, 8, 8, 8).ox <= OFF_PERM, "8-column red below the tail");
+static_assert(make_geo(kNativeI8Row, kNativeI8Row, kNativeI8Row, 8).ns >= 2, "two padded i8row pair slots below OFF_PRED");
+// the int8-row form's out tile whole in smem below rec (the 2048-wide build; a wider one runs the unfused kernels)
+constexpr bool I8ROW_FITS = OFF_REC >= 16 * one_row_stride((O_NIN / 256) * 256) &&
+                            make_geo(kNativeI8Row, kNativeI8Row, kNativeI8Row, 8).ox <= OFF_PERM;
 
 extern __shared__ __align__(128) char sm_dyn[];
 // weight copies: L2 evict-first policy (read once per layer; keeps the kernel's code and the activations in L2)
@@ -136,6 +148,59 @@ __device__ __forceinline__ void bulk_w2s(void* dst, const void* src, unsigned by
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(pol) : "memory");
 #endif
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ unsigned ldca32(const void* p) { unsigned v; asm volatile("ld.global.ca.u32 %0,[%1];" : "=r"(v) : "l"(p)); return v; }
+__device__ __forceinline__ unsigned short ldca16(const void* p) { unsigned short v; asm volatile("ld.global.ca.u16 %0,[%1];" : "=h"(v) : "l"(p)); return v; }
+// pair_xfrag with L1-cached loads (L1 invalidated by the acquire): the replicas are written in this kernel (the nc path is only for kernel-constant data)
+__device__ __forceinline__ void pair_xfrag_cg(XFrag& xf, int c, int hb, int g, int t, const uint8_t* x, int nb32, int ncols) {
+#pragma unroll
+    for (int k4 = 0; k4 < 4; ++k4) {
+        const int k = 16 * c + 4 * hb + k4;
+        xf.b0[k4] = xf.b1[k4] = 0;
+        if (g < ncols) {
+            const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
+            xf.b0[k4] = ldca32(reinterpret_cast<const unsigned int*>(xb + 4) + t);
+            xf.b1[k4] = ldca32(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+        }
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int col = 2 * t + e;
+            unsigned short h = 0;
+            if (col < ncols) h = ldca16((x + ((size_t) col * nb32 + k) * kQ81));
+            xf.d8[k4][e] = col < ncols ? __half2float(__ushort_as_half(h)) : 0.0f;
+        }
+    }
+}
+__device__ __forceinline__ float4 ldca128(const void* p) { float4 v; asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3},[%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p)); return v; }
+// ab_one with the row from global (kernel-constant: nc) and x from L1-cached loads (x is written in this kernel)
+__device__ __forceinline__ float ab_one_g(const DecRecArgs& a, int head, bool is_beta, int t, int lane) {
+    const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
+    const uint4* w_g = reinterpret_cast<const uint4*>((is_beta ? a.w_beta : a.w_alpha) + (size_t) head * a.n_embd);
+    float4 xa[NJ], xb[NJ];
+    uint4 wv[NJ];
+#pragma unroll
+    for (int q = 0; q < NJ; ++q) {
+        const int j = lane + 32 * q;
+        xa[q] = ldca128(xt + 2 * j);
+        xb[q] = ldca128(xt + 2 * j + 1);
+        wv[q] = __ldg(w_g + j);
+    }
+    float v = 0.0f;
+#pragma unroll
+    for (int q = 0; q < NJ; ++q) {
+        const uint4 w = wv[q];
+        v = fmaf(__uint_as_float(w.x << 16), xa[q].x, v); v = fmaf(__uint_as_float(w.x & 0xffff0000u), xa[q].y, v);
+        v = fmaf(__uint_as_float(w.y << 16), xa[q].z, v); v = fmaf(__uint_as_float(w.y & 0xffff0000u), xa[q].w, v);
+        v = fmaf(__uint_as_float(w.z << 16), xb[q].x, v); v = fmaf(__uint_as_float(w.z & 0xffff0000u), xb[q].y, v);
+        v = fmaf(__uint_as_float(w.w << 16), xb[q].z, v); v = fmaf(__uint_as_float(w.w & 0xffff0000u), xb[q].w, v);
+    }
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if (is_beta) return 1.0f / (1.0f + __expf(-v));
+    const float u = v + a.dt[head];
+    const float sp = u > 20.0f ? u : log1pf(__expf(u));
+    return sp * a.ssm_a[head];
+}
+#endif
 // dec_gdn_rec's conv_silu with its contraction spelled out (fma(v0, w0, v1*w1), then + v2*w2, + x*w3)
 template <int N>
 __device__ __forceinline__ float conv_silu_x(const float (&hist)[3], const float (&w)[4], const float (&xv)[N], int t) {
@@ -143,6 +208,21 @@ __device__ __forceinline__ float conv_silu_x(const float (&hist)[3], const float
 #pragma unroll
     for (int j = 0; j < 3; ++j) { const int src = t + j; win[j] = src < 3 ? hist[src] : xv[src - 3]; }
     const float sum = fmaf(xv[t], w[3], fmaf(win[2], w[2], fmaf(win[0], w[0], win[1] * w[1])));
+    return sum / (1.0f + __expf(-sum));
+}
+// Same contraction as conv_silu_x for a runtime token index t, scanning xv with compile-time indices to avoid local spills.
+template <int N>
+__device__ __forceinline__ float conv_silu_x_reg(const float (&hist)[3], const float (&w)[4], const float (&xv)[N], int t) {
+    float win[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int src = t + j;
+#pragma unroll
+        for (int s = 0; s < 3; ++s) if (src == s) win[j] = hist[s];
+#pragma unroll
+        for (int s = 0; s < N; ++s) if (src == s + 3) win[j] = xv[s];
+    }
+    const float sum = fmaf(win[3], w[3], fmaf(win[2], w[2], fmaf(win[0], w[0], win[1] * w[1])));
     return sum / (1.0f + __expf(-sum));
 }
 // ------------------------------------------------------------ pair (k_pair<2>: two 8-warp tile groups)

@@ -2,12 +2,11 @@
 // CPU test can drive them with synthetic id streams.
 #pragma once
 
-#include "basalt/core/phase_budget.hpp"
+#include "basalt/platform/direct_file.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <deque>
 #include <vector>
 
 namespace basalt::core::policy {
@@ -34,13 +33,30 @@ inline bool crosses(uint64_t token, uint64_t n, uint64_t period) {
 /// Whether the tokens from `token` to `token + n` cross a kUseHalfLife boundary.
 inline bool use_half_life(uint64_t token, uint64_t n) { return crosses(token, n, kUseHalfLife); }
 
-/// The most lookups a tier that picks its main card victims by use counts for an expert: one that was hot long ago gives way
-/// within a few halvings.
+/// Cap lookup counts so an expert that was hot long ago gives way within a few halvings.
 constexpr uint16_t kLookCap = 15;
 
-/// One more lookup of an expert, for a tier that picks its main card victims by use; the count stops at kLookCap.
+/// One more lookup of an expert, including hits.
 inline void count_look(uint16_t& looks) {
     if (looks < kLookCap) ++looks;
+}
+
+/// The stamp clock advances once per layer lookup. Give a burst of hits eight windows of extra weight.
+inline uint64_t recent_look_span(int n_layers) { return 8ull * n_layers; }
+
+/// A recent hit is worth two extra lookups for replacement only. Zero is an untouched slot.
+inline uint16_t look_score(uint16_t looks, uint64_t stamp, uint64_t now, uint64_t recent_span) {
+    return stamp && recent_span && now - stamp <= recent_span ? (uint16_t) (looks + 2) : looks;
+}
+
+/// Use the latest chunk for as many verification rows as it read. Each prompt row made top_k picks.
+inline uint64_t mark_prompt_hits(const std::vector<int>& rows, int top_k, uint64_t now, uint8_t* hits) {
+    uint64_t picks = 0;
+    for (size_t e = 0; e < rows.size(); ++e) {
+        hits[e] = rows[e] > 0;
+        if (hits[e]) picks += (uint64_t) rows[e];
+    }
+    return top_k > 0 ? now + picks / (uint64_t) top_k : now;
 }
 
 /// With victims picked by use: whether a slot whose expert has `looks_a` lookups and was last used at `stamp_a` gives way
@@ -54,6 +70,12 @@ inline bool repeat_miss(uint64_t last, uint64_t token, int window) {
     return last != 0 && token + 1 - last <= (uint64_t) window;
 }
 
+/// Which CPU lookup the SSD share counts: one whose blob has no RAM place (the CPU reads it from the mapped file), or whose
+/// RAM place a file read is filling for this very lookup (`reading`). A lookup served from a place that an earlier lookup
+/// already filled is a RAM lookup: that read was counted by the lookup that started it. The SSD lookups are a subset of
+/// the CPU's, so VRAM, second card, bus copy and CPU still add up to the routed lookups.
+inline bool file_lookup(bool in_ram_place, bool reading) { return !in_ram_place || reading; }
+
 /// How many experts of every layer each place holds.
 struct Homes {
     int main = 0;   ///< on the main card and nowhere else; 0 when its slots are only copies of the RAM tier
@@ -62,26 +84,24 @@ struct Homes {
     int file = 0;   ///< read from the pack
 };
 
+/// RAM shares the card's lookup history when enabled. A file cache on its own uses the CPU use boundary.
+inline int look_half_life(int victim_half_life, const Homes& homes, bool frozen) {
+    if (victim_half_life > 0) return victim_half_life;
+    return homes.file > 0 && homes.ram > 0 && !frozen ? kUseHalfLife : 0;
+}
+
 /// `main_slots`: what the main card can hold through a prompt at the full context; `peer_slots`: the room on the second
 /// card (0 without one); `ram_slots`: the room in RAM above the floor right now; `ram_cap`: the places per layer the
 /// machine has for the tier whatever else is running (its total RAM less the engine's own buffers and the floor, not
 /// limited to one layer's experts), or -1 when the tier's size was given and `ram_slots` is all there is.
-/// The main card keeps its homes unless `ram_cap` takes what the second card does not and as many places again as the
-/// main card would have homed: copies-only decodes slower than homes, so it is picked only where RAM leaves no doubt.
-/// The choice reads `ram_cap` alone, so page-cache state and other readings of free memory never move it; `ram_slots`
-/// only sizes the tier. What RAM cannot take stays in the file, so a shortfall of N places puts N experts there.
-inline Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_slots, int ram_cap) {
-    Homes h;
-    h.peer = peer_slots < n_expert ? peer_slots : n_expert;
-    const int left = n_expert - h.peer;
-    const int homed = main_slots < left ? main_slots : left;
-    const bool roomy = ram_cap < 0 ? ram_slots >= left : ram_cap >= left + homed;
-    if (!roomy) h.main = homed;
-    const int rest = left - h.main;
-    h.ram = ram_slots < rest ? ram_slots : rest;
-    h.file = rest - h.ram;
-    return h;
-}
+/// The main card keeps its homes unless copies-only fits twice over: `ram_cap` takes what the second card does not and as
+/// many places again as the main card would have homed (copies-only decodes slower than homes, so it is picked only where
+/// RAM leaves no doubt), and `ram_slots` takes everything the tier would then hold (`left`). `ram_cap` alone cannot decide
+/// it: it counts the whole machine, so on a desktop whose other programs hold RAM it says roomy while the RAM free now
+/// is short, and the missing places would go to the SSD where homes, which leave their experts off the RAM tier, keep
+/// every expert in RAM. The page cache never moves the choice: the free RAM read counts clean cache as free.
+/// What RAM cannot take stays in the file, so a shortfall of N places puts N experts there.
+Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_slots, int ram_cap);
 
 /// Host RAM room a tier covering `n_layers` of the model's `total_layers` MoE layers counts toward `plan_homes`'s
 /// `ram_cap` (the whole machine's expert RAM room shared proportionally by layer count). When this tier owns every
@@ -92,15 +112,181 @@ inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_lay
     return (whole_room / t) * n + (whole_room % t) * n / t;
 }
 
+/// How the tier refills experts from the file. Beside a given budget they go through the file cache when `room`, the RAM
+/// left for it, holds all the `spilled` bytes: a cache that keeps evicting them is slower than reading around it. An
+/// automatic tier of several cards may use all the RAM above the reserve, so its refills keep the cache out of that.
+inline platform::FileCache refill_cache(bool ram_given, bool several_cards, uint64_t spilled, uint64_t room) {
+    if (ram_given && spilled <= room) return platform::FileCache::Use;
+    return several_cards && !ram_given ? platform::FileCache::Bypass : platform::FileCache::BypassOnLinux;
+}
+
+/// Demand of one split stage when dividing a shared host RAM pool across stages: `demand_bytes` is the bytes the stage
+/// needs for its off-GPU experts (0 when all experts fit on its GPU), and `one_each_ram` is one RAM place per layer.
+struct SplitRamStage {
+    uint64_t demand_bytes = 0;
+    uint64_t one_each_ram = 0;
+};
+
+/// Overflow-safe pure integer floor(total * part / whole), always <= total.
+uint64_t scale_share(uint64_t total, uint64_t part, uint64_t whole);
+
+/// Splits `total_ram_bytes` across split stages in proportion to each stage's `demand_bytes`, preserving a 1-slot cache
+/// floor (`2 * one_each_ram`: 1 resident slot plus 1 swap spare) for every active stage whenever the floors fit.
+/// Guarantees `0 <= out[i] <= stages[i].demand_bytes`, exact `demand_bytes` when their sum fits, and
+/// `sum(out) == min(total_ram_bytes, sum(demand_bytes))`.
+std::vector<uint64_t> split_ram_budgets(const std::vector<SplitRamStage>& stages, uint64_t total_ram_bytes);
+
+/// `cap_places` for a v8 per-expert tier whose whole RAM footprint is `compact_ram_total` and whose `main_homes`
+/// tiered main-card homes occupy `main_homes_bytes` of VRAM (for `min(main_homes, n_expert - min(peer_slots, n_expert))`
+/// homes). Comparing excess RAM (`slice_room - compact_ram_total`) against `main_homes_bytes` rather than
+/// `one_each_ram` keeps `plan_homes`'s `ram_cap >= left + homed` bar in the same byte units as tiered `main_homes`, so
+/// higher tiered slot counts never flip a roomy discrete-GPU host out of copies-only mode.
+uint64_t v8_cap_places(int n_expert, int main_homes, int peer_slots, uint64_t slice_room,
+                       uint64_t compact_ram_total, uint64_t one_each_ram, uint64_t main_homes_bytes);
+
+/// Free host RAM left for the RAM expert tier on a unified-memory GPU (where GPU VRAM and host RAM share one physical
+/// pool), after subtracting the main card's planned expert homes (`homes_bytes`) and their full-context prompt reserve.
+inline uint64_t unified_ram_available_bytes(uint64_t host_avail, uint64_t homes_bytes, uint64_t gpu_reserve) {
+    const uint64_t commit = homes_bytes <= UINT64_MAX - gpu_reserve ? homes_bytes + gpu_reserve : UINT64_MAX;
+    return host_avail > commit ? host_avail - commit : 0;
+}
+
+inline uint64_t unified_ram_available(uint64_t host_avail, int main_homes, uint64_t one_each_gpu, uint64_t gpu_reserve) {
+    const uint64_t homes = main_homes > 0 ? (uint64_t) main_homes * one_each_gpu : 0;
+    return unified_ram_available_bytes(host_avail, homes, gpu_reserve);
+}
+
+/// Minimum `unified_ram_available_bytes(...)` needed so `want_ram` pinned RAM slots (plus one swap spare and the
+/// 1/37th pinned-page tracking overhead of `ram_tier_room`) fit above `tier_reserve`.
+inline uint64_t unified_ram_need_avail(uint64_t tier_reserve, uint64_t one_each_ram, int want_ram) {
+    if (want_ram <= 0 || one_each_ram == 0) return tier_reserve;
+    const uint64_t need_room = (uint64_t) (want_ram + 1) * one_each_ram;
+    const uint64_t need_above = need_room + (need_room + 35) / 36;
+    return tier_reserve <= UINT64_MAX - need_above ? tier_reserve + need_above : UINT64_MAX;
+}
+
+/// Target pinned RAM slots per layer to carve from `main_homes` on a unified-memory GPU when experts spill to the
+/// file (`main_homes + peer_slots < n_expert`). Keeping a small pinned RAM cache lets the async file reader and VRAM
+/// promotion stay active instead of leaving cold domain experts permanently unpromotable on synchronous mmap faults.
+int unified_file_cache_slots(int n_expert, int main_homes, int peer_slots, int top_k);
+
+/// Main-card home slots to yield on a unified-memory GPU so `want_ram` pinned RAM slots (plus one swap spare and the
+/// 1/37th pinned-page tracking overhead of `ram_tier_room`) fit above `tier_reserve` in `host_avail`. Never shrinks
+/// `main_homes` below `min_main`.
+int unified_carve_homes(uint64_t host_avail, int main_homes, uint64_t one_each_gpu, uint64_t one_each_ram,
+                        uint64_t gpu_reserve, uint64_t tier_reserve, int want_ram, int min_main);
+
+/// Main-card home slots to yield on a unified-memory GPU when `homes` slots occupy `homes_bytes_fn(homes)` bytes of
+/// VRAM (non-uniform tiered v8 layouts), so `want_ram` pinned RAM slots fit above `tier_reserve`. Never shrinks
+/// `main_homes` below `min_main`.
+template <class HomesBytesFn>
+inline int unified_carve_homes_by_bytes(uint64_t host_avail, int main_homes, HomesBytesFn&& homes_bytes_fn,
+                                        uint64_t one_each_ram, uint64_t gpu_reserve, uint64_t tier_reserve,
+                                        int want_ram, int min_main) {
+    if (want_ram <= 0 || main_homes <= min_main || one_each_ram == 0) return 0;
+    const uint64_t need_avail = unified_ram_need_avail(tier_reserve, one_each_ram, want_ram);
+    int h = main_homes;
+    while (h > min_main && unified_ram_available_bytes(host_avail, homes_bytes_fn(h), gpu_reserve) < need_avail) --h;
+    return main_homes - h;
+}
+
+/// Target fraction of top GPU-resident ranks assigned to a peer card by memory bandwidth for layers with uniform
+/// per-expert blob sizes. Returns 0 when per-expert blob sizes vary (preserving prefix Hall-condition slot sizing and
+/// compact peer packing), bandwidth is unknown, or the peer is under 40% of the main card's bandwidth (preserving
+/// main-first banded placement for much slower peers).
+inline double peer_stripe_share(double main_gbps, double peer_gbps, bool uniform_blobs = true) {
+    if (!uniform_blobs || main_gbps <= 0.0 || peer_gbps <= 0.0) return 0.0;
+    if (peer_gbps < 0.4 * main_gbps) return 0.0;
+    return peer_gbps / (main_gbps + peer_gbps);
+}
+
+constexpr double kPeerBwPenaltyScale = 400.0;   // LRU age handicap (lookups) per unit of (main_bw / peer_bw - 1) slowdown
+constexpr double kPeerLoadBiasScale = 320.0;    // max LRU age shift (lookups) from per-layer load skew
+constexpr double kPeerMainLoadFrac = 0.20;      // main-card non-routed work share of window GPU routed hits
+
+/// Whether a promotion into the second card is preferred over the main card, combining LRU victim age
+/// with memory-bandwidth ratio and per-layer EMA load balance for uniform-blob layers (falling back to
+/// the legacy age margin when per-expert blob sizes vary or bandwidth is unknown).
+inline bool prefer_peer_promotion(uint64_t peer_stamp, uint64_t main_stamp, bool has_main,
+                                  double main_gbps, double peer_gbps, float ema_main, float ema_peer,
+                                  bool uniform_blobs = true) {
+    if (!has_main) return true;
+    if (!uniform_blobs || main_gbps <= 0.0 || peer_gbps <= 0.0) return peer_stamp + kPeerMoveAge < main_stamp;
+    const double ratio = std::clamp(peer_gbps / main_gbps, 0.1, 4.0);
+    const int64_t base_pen = ratio < 1.0 ? (int64_t) ((1.0 / ratio - 1.0) * kPeerBwPenaltyScale) : 0;
+    const double tot = (double) ema_main + (double) ema_peer;
+    const double lm = (double) ema_main + std::max(1.0, tot * kPeerMainLoadFrac);
+    const double lp = (double) ema_peer / ratio;
+    const double imb = (lm - lp) / std::max(1.0, lm + lp);
+    const int64_t load_bias = (int64_t) std::llround(imb * kPeerLoadBiasScale);
+    const int64_t age_diff = peer_stamp <= main_stamp
+                                 ? (int64_t) std::min<uint64_t>(main_stamp - peer_stamp, 1ull << 60)
+                                 : -(int64_t) std::min<uint64_t>(peer_stamp - main_stamp, 1ull << 60);
+    return age_diff + load_bias > base_pen;
+}
+
+constexpr double kPeerMainLoadOffset = 1.5;     // minimum main-card expert-equivalent offset for shared-expert / dense work
+constexpr double kPeerRebalanceThreshold = 2.0; // minimum normalized load skew (experts) that triggers one background swap
+constexpr double kPeerRebalanceFrac = 0.20;     // proportional skew hysteresis across wide decode windows
+
+/// Per-layer active background rebalance direction: +1 moves one hot main-card copy onto the peer in the background
+/// (zero CPU misses) when the main card is overloaded, 0 holds. Peer-to-main relief stays on natural promotions via
+/// prefer_peer_promotion() so hot peer experts are never evicted to RAM to force a CPU miss.
+inline int peer_rebalance_dir(double main_gbps, double peer_gbps, float ema_main, float ema_peer) {
+    if (main_gbps <= 0.0 || peer_gbps <= 0.0) return 0;
+    const double ratio = std::clamp(peer_gbps / main_gbps, 0.1, 4.0);
+    const double tot = (double) ema_main + (double) ema_peer;
+    const double lm = (double) ema_main + std::max(kPeerMainLoadOffset, tot * kPeerMainLoadFrac);
+    const double lp = (double) ema_peer / ratio;
+    const double thr = std::max(kPeerRebalanceThreshold, tot * kPeerRebalanceFrac);
+    if (lm - lp > thr) return 1;
+    return 0;
+}
+
 /// Where the expert at routing rank `r` lives: the main card's homes first, then the head of the RAM tier when the
 /// main card's slots copy it (`copies` slots), the second card's homes, the rest of the RAM tier, the file.
+/// With `peer_share > 0`, the top `main_n + h.peer` ranks interleave across main and peer in proportion to `peer_share`.
 enum class Place { Main, Peer, Ram, File };
-inline Place place_of_rank(const Homes& h, int copies, int r) {
+inline Place place_of_rank(const Homes& h, int copies, int r, double peer_share = 0.0) {
+    if (peer_share > 0.0 && h.peer > 0) {
+        const int main_n = h.main > 0 ? h.main : (copies < h.ram ? copies : h.ram);
+        const int gpu_n = main_n + h.peer;
+        if (r >= 0 && r < gpu_n) {
+            const double p = std::clamp(peer_share, 0.0, 1.0);
+            auto peer_upto = [&](int k) {
+                if (k <= 0) return 0;
+                const int want = (int) std::floor((double) k * p + 0.5);
+                const int lo = k > main_n ? k - main_n : 0;
+                return want < lo ? lo : want > h.peer ? h.peer : want;
+            };
+            if (peer_upto(r + 1) > peer_upto(r)) return Place::Peer;
+            return h.main > 0 ? Place::Main : Place::Ram;
+        }
+        return r < h.main + h.peer + h.ram ? Place::Ram : Place::File;
+    }
     if (r < h.main) return Place::Main;
     const int lead = h.main > 0 ? 0 : copies < h.ram ? copies : h.ram;
     if (r - h.main < lead) return Place::Ram;
     if (r - h.main - lead < h.peer) return Place::Peer;
     return r < h.main + h.peer + h.ram ? Place::Ram : Place::File;
+}
+
+/// Distinct expert sizes found among both the start's main-card homes and its RAM experts of a per-expert layer
+/// (ordered by first appearance in RAM), following `place_of_rank(h, 0, r)` so peer-card homes are skipped.
+template <class SizeAtRank>
+inline std::vector<uint64_t> swap_sizes_of_ranks(const Homes& h, int n_expert, SizeAtRank size_at_rank) {
+    std::vector<uint64_t> homes, both;
+    if (h.main <= 0 || h.ram <= 0) return both;
+    for (int r = 0; r < n_expert; ++r)
+        if (place_of_rank(h, 0, r) == Place::Main) homes.push_back(size_at_rank(r));
+    for (int r = 0; r < n_expert; ++r) {
+        if (place_of_rank(h, 0, r) != Place::Ram) continue;
+        const uint64_t b = size_at_rank(r);
+        if (std::find(homes.begin(), homes.end(), b) != homes.end() &&
+            std::find(both.begin(), both.end(), b) == both.end())
+            both.push_back(b);
+    }
+    return both;
 }
 
 /// Several second cards: card c holds the second-card homes of layers [lo[c], hi[c]) and of no other layer, so each layer
@@ -140,52 +326,11 @@ inline int uniform_peer_slots(const std::vector<uint64_t>& room, const std::vect
 /// are more cards than layers. Feasibility only falls as homes rise, so a binary search finds the best count; each count
 /// is checked exactly over every contiguous split (reach[c][i]: the first c cards can hold the first i layers). Filling
 /// each card as far as it goes is NOT enough when the cards' rooms differ: a big early block can starve a small card.
-inline PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::vector<uint64_t>& room, uint64_t reserve,
-                                 int n_expert, int& homes) {
-    const int L = (int) layer_bytes.size(), n = (int) room.size();
-    auto fill = [&](uint64_t h, PeerBlocks& b) {
-        // from[c][i]: where card c-1's block starts when the first c cards hold exactly the first i layers, -1: cannot
-        std::vector<std::vector<int>> from((size_t) n + 1, std::vector<int>((size_t) L + 1, -1));
-        from[0][0] = 0;
-        for (int c = 0; c < n; ++c) {
-            const uint64_t cap = room[(size_t) c] > reserve ? room[(size_t) c] - reserve : 0;
-            for (int i = 0; i < L; ++i) {
-                if (from[(size_t) c][(size_t) i] < 0) continue;
-                uint64_t sum = 0;
-                for (int j = i; j < L; ++j) {   // card c takes layers [i, j]
-                    sum += layer_bytes[(size_t) j];
-                    if (h * sum > cap) break;
-                    if (from[(size_t) c + 1][(size_t) j + 1] < 0) from[(size_t) c + 1][(size_t) j + 1] = i;
-                }
-            }
-        }
-        if (from[(size_t) n][(size_t) L] < 0) return false;
-        b.lo.assign((size_t) n, 0);
-        b.hi.assign((size_t) n, 0);
-        for (int c = n, i = L; c > 0; --c) {
-            b.hi[(size_t) c - 1] = i;
-            i = from[(size_t) c][(size_t) i];
-            b.lo[(size_t) c - 1] = i;
-        }
-        return true;
-    };
-    homes = 0;
-    PeerBlocks best = split_layers(L, n > 0 ? n : 1);
-    if (n < 1 || n > L) return best;
-    int lo = 1, hi = n_expert;
-    PeerBlocks b;
-    while (lo <= hi) {
-        const int mid = lo + (hi - lo) / 2;
-        if (fill((uint64_t) mid, b)) {
-            homes = mid;
-            best = b;
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    return best;
-}
+/// Reserves are in bytes. Missing entries use zero and extra entries are ignored.
+PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::vector<uint64_t>& room,
+                          const std::vector<uint64_t>& reserves, int n_expert, int& homes);
+PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::vector<uint64_t>& room, uint64_t reserve,
+                          int n_expert, int& homes);
 
 /// A second-card slot in its own card's numbering: the card's first layer starts at 0. The tier's global slot of
 /// (layer, n) is layer * homes_peer + n.
@@ -193,42 +338,59 @@ inline int32_t local_slot(const PeerBlocks& b, int homes_peer, int layer, int n)
     return (int32_t) ((layer - b.lo[(size_t) owner_of(b, layer)]) * homes_peer + n);
 }
 
+/// Split homes: every second card holds a share of every layer's second-card homes, instead of a block of layers. The
+/// layer's peer rank n (0 <= n < total) goes to card `card[n]` as that card's `at[n]`-th slot of the layer, the same in every
+/// layer; card c numbers its own slots from 0, layer by layer, `per[c]` to a layer.
+struct PeerSplit {
+    std::vector<int> per;        ///< [card] its slots in each layer
+    std::vector<uint8_t> card;   ///< [n] the card holding peer rank n of a layer
+    std::vector<int> at;         ///< [n] which of that card's slots in the layer it takes
+    bool on() const { return !card.empty(); }
+    int total() const { return (int) card.size(); }
+    int32_t local(int layer, int n) const { return (int32_t) ((int64_t) layer * per[card[(size_t) n]] + at[(size_t) n]); }
+};
+
+/// What each card holds of every layer when the block deal gave card c `homes` slots in each layer of its block
+/// (`block_unit[c]`: the bytes of one slot in each of those layers) and `all_unit` is the bytes of one slot in every layer:
+/// the most slots a layer that fit in those bytes, so no card holds more than the block deal gave it.
+inline std::vector<int> split_counts(int homes, const std::vector<uint64_t>& block_unit, uint64_t all_unit) {
+    std::vector<int> per(block_unit.size(), 0);
+    if (homes <= 0 || all_unit == 0) return per;
+    for (size_t c = 0; c < per.size(); ++c) per[c] = (int) std::min<uint64_t>((uint64_t) homes, (uint64_t) homes * block_unit[c] / all_unit);
+    return per;
+}
+
+/// The hottest peer ranks go round the cards by smooth weighted round robin: each rank to the card with the most credit
+/// among those with slots left, so a card's share of the hot ranks follows its weight and each card ends with exactly
+/// `per[c]`. `weight[c]` <= 0 or a missing weight counts as `per[c]` (the cards' slot shares). Deterministic: the same
+/// counts and weights give the same split, ties to the lower card.
+PeerSplit split_homes(const std::vector<int>& per, const std::vector<double>& weight = {});
+
+/// The split of only the first `homes` peer ranks of a layer, when the plan keeps fewer second-card homes than were dealt;
+/// each card keeps the slots of those ranks (the empty split when none).
+inline PeerSplit split_trim(const PeerSplit& s, int homes) {
+    PeerSplit t;
+    t.per.assign(s.per.size(), 0);
+    for (int n = 0; n < homes && n < s.total(); ++n) {
+        t.card.push_back(s.card[(size_t) n]);
+        t.at.push_back(s.at[(size_t) n]);
+        ++t.per[s.card[(size_t) n]];
+    }
+    return t;
+}
+
+/// Exact uniform peer homes per layer when each peer slot is sized to its assigned expert's 256-byte-aligned blob
+/// (`ranked_bytes[layer][rank_offset[layer] + s]`). Each peer card `c` owns `[blocks.lo[c], blocks.hi[c])` and must fit
+/// all `h` slots across its block plus `read_past` within `room[c] - reserve[c]`. Caps at `n_expert - rank_offset[l]`.
+int compact_peer_slots(const PeerBlocks& blocks, const std::vector<std::vector<uint64_t>>& ranked_bytes,
+                       const std::vector<int>& rank_offset, const std::vector<uint64_t>& room,
+                       const std::vector<uint64_t>& reserve, int n_expert, uint64_t read_past = 64);
+
 /// Slots per layer in proportion to `weights` (one per layer), `per_layer` a layer on average: the same total as every layer
 /// holding `per_layer`, each layer within [lo, hi]. Shares are rounded down, then the slots left go one at a time to the
 /// layers furthest below their exact share (the lower layer first on a tie), so the same weights always give the same
 /// layout. When the bounds cannot hold the total, it holds as much of it as they allow.
-inline std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<float>& weights, int64_t lo, int64_t hi) {
-    const size_t n = weights.size();
-    std::vector<int64_t> out(n, 0);
-    if (n == 0) return out;
-    const int64_t total = per_layer * (int64_t) n;
-    double sum = 0;
-    for (float w : weights) sum += w > 0 ? w : 0;
-    std::vector<double> exact(n);
-    for (size_t l = 0; l < n; ++l) exact[l] = sum > 0 ? (double) total * (weights[l] > 0 ? weights[l] : 0) / sum : (double) per_layer;
-    int64_t have = 0;
-    for (size_t l = 0; l < n; ++l) {
-        out[l] = std::clamp<int64_t>((int64_t) exact[l], lo, hi);
-        have += out[l];
-    }
-    while (have != total) {
-        const bool up = have < total;
-        size_t pick = n;
-        double gap = 0;
-        for (size_t l = 0; l < n; ++l) {
-            if (up ? out[l] >= hi : out[l] <= lo) continue;
-            const double g = up ? exact[l] - (double) out[l] : (double) out[l] - exact[l];
-            if (pick == n || g > gap) {
-                pick = l;
-                gap = g;
-            }
-        }
-        if (pick == n) break;
-        out[pick] += up ? 1 : -1;
-        have += up ? 1 : -1;
-    }
-    return out;
-}
+std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<float>& weights, int64_t lo, int64_t hi);
 
 /// Misses of a layer go half to the CPU (rounded up) and the rest to the bus; the file-backed ones can only go to the
 /// CPU. Returns how many of the `pinned` misses the bus fetches, given `file` file-backed misses.
@@ -264,8 +426,10 @@ inline int peer_bus_count(int pinned, int file) { return adaptive_peer_bus_count
 /// by kBusShareStep toward whatever the machine's bus and CPU finish first.
 constexpr float kBusShareInit = 0.50f;
 constexpr float kBusShareMin = 0.15f;
-constexpr float kBusShareMax = 0.75f;
+constexpr float kBusShareMax = 0.95f;
 constexpr float kBusShareStep = 0.005f;
+constexpr float kBusShareFastStep = 0.025f;
+constexpr uint32_t kBusShareFastObs = 24;   // first N paired CPU+bus observations per regime
 constexpr int kBusSmallMaxTokens = 2;   // a window of at most this many tokens is the small regime
 constexpr int kBusRegimes = 2;
 
@@ -280,23 +444,50 @@ inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 
 inline int adaptive_bus_count(int pinned, int file, float share) {
     const float s = std::clamp(share, kBusShareMin, kBusShareMax);
     const int m = pinned + file;
-    int want_bus = (int) ((float) m * s);
+    // A measured share above the even split means PCIe has proven faster than the CPU, so round to the nearest miss
+    // instead of flooring: a single pinned miss (m == 1) then goes over the bus instead of blocking the CPU. At or
+    // below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit) == bus_count(pinned, file).
+    int want_bus = s > 0.55f ? (int) ((float) m * s + 0.5f) : (int) ((float) m * s);
     if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
     const int cpu = std::max(file, m - want_bus);
     const int n = m - cpu;
     return n < 0 ? 0 : n > pinned ? pinned : n;
 }
 
+struct BusSplit {
+    int copies;
+    bool observe;
+};
+
+/// The pool keeps the experts it warmed. Split the remaining cold reads, rounding to the nearest copy on a probe.
+/// If the admission rule prevents that split, an early bus finish does not say to increase the share.
+inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool probe) {
+    const int n = copyable + cpu_only;
+    const int want = (int) (n * share + (probe || share > 0.55f ? 0.5f : 0.0f));
+    const bool observe = probe && want > 0 && want <= copyable && n >= 2;
+    const int copies = observe && want == n ? n - 1 : std::min(copyable, want);
+    return {copies, observe};
+}
+
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
-/// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax].
-inline float update_bus_share(float share, bool bus_busy) {
-    const float next = share + (bus_busy ? -kBusShareStep : kBusShareStep);
+/// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax]. The first kBusShareFastObs observations of
+/// a regime ramp by kBusShareFastStep so a short cold probe reaches the measured split quickly.
+inline float update_bus_share(float share, bool bus_busy, uint32_t obs = kBusShareFastObs) {
+    const float step = obs < kBusShareFastObs ? kBusShareFastStep : kBusShareStep;
+    const float next = share + (bus_busy ? -step : step);
     return next < kBusShareMin ? kBusShareMin : next > kBusShareMax ? kBusShareMax : next;
 }
 
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride
-/// over the rest: about the experts a window of `n_tok` rows sends it.
-inline int64_t peer_groups(int n_tok) { return 2 * (int64_t) n_tok + 1; }
+/// over the rest: `2 * n_tok + 1` for slower or banded peers (`peer_share <= 0`), scaling up to `min(24, 8 * n_tok)`
+/// when bandwidth-proportional striping routes a substantial share of each window to the peer.
+inline int64_t peer_groups(int n_tok, double peer_share = 0.0) {
+    const int64_t t = n_tok > 1 ? (int64_t) n_tok : 1;
+    const int64_t legacy = 2 * (int64_t) n_tok + 1;
+    if (peer_share <= 0.0) return legacy;
+    const int64_t scaled = (int64_t) std::ceil((double) t * 16.0 * std::clamp(peer_share, 0.0, 1.0));
+    return std::min<int64_t>(24, std::max(legacy, scaled));
+}
 
 /// Copies of at most kPieceBytes needed for `bytes`.
 inline int pieces(uint64_t bytes) { return (int) ((bytes + kPieceBytes - 1) / kPieceBytes); }
@@ -308,23 +499,90 @@ inline int64_t slots_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_eac
     return n < (uint64_t) most ? (int64_t) n : most;
 }
 
+/// Even with all copies lent, each expert needs either a home across the layers or its staging space.
+/// This lower bound ignores the work buffers and KV, so a false result rules out even the narrowest prompt.
+inline bool staging_possible(uint64_t free_bytes, uint64_t one_each, uint64_t per_off, int64_t experts) {
+    return experts <= 0 || std::min(one_each, per_off) <= free_bytes / (uint64_t) experts;
+}
+
+/// Homes per layer that fit in `free_bytes` with `keep` left free and `per_off` more for each of the `most` experts a layer
+/// leaves off the card (a prompt's staging of it): h one_each + (most - h) per_off + keep <= free_bytes. A home that
+/// takes no more than the staging it spares fits none, as with no room. The staging holds at most `off_most` of them.
+inline int64_t homes_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_each, uint64_t per_off, int64_t most, int64_t off_most = INT64_MAX) {
+    if (most <= 0) return 0;
+    const int64_t each = per_off < one_each ? slots_beside(free_bytes, keep + (uint64_t) most * per_off, one_each - per_off, most) : 0;
+    if (off_most >= most) return each;
+    return std::max(each, slots_beside(free_bytes, keep + (uint64_t) off_most * per_off, one_each, most - off_most));
+}
+
 /// Extra slots per layer beside `per_layer` open ones: what `free_bytes` holds above the tier's own room (`room`) and the
 /// reserve (`floor`), within the expert count and the slot cap (`cap` < 0: none).
 inline int64_t grow_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, uint64_t one_each, int64_t per_layer, int n_expert, int64_t cap) {
     const int64_t limit = cap >= 0 && cap < n_expert ? cap : n_expert;
-    return slots_beside(PhaseBudget{free_bytes, floor}.available(), room, one_each, limit - per_layer);
+    return slots_beside(free_bytes, room + floor, one_each, limit - per_layer);
+}
+
+/// The bytes of a KV floor held before the tier opens that an arrangement counts free: the floor (`floor_bytes`), at most
+/// one whole-context conversation (`one_conv`) and the caches' share of the room the arrangement leaves (`caches`), never
+/// the kernel modules' part of that room (`beside` less `modules`). Prompt workspaces cannot live in a floor's pages, so
+/// room that holds workspaces alone counts none of it.
+inline uint64_t kv_floor_credit(uint64_t floor_bytes, uint64_t one_conv, uint64_t caches, uint64_t beside, uint64_t modules) {
+    const uint64_t room = beside > modules ? beside - modules : 0;
+    return std::min(std::min(floor_bytes, one_conv), std::min(caches, room));
 }
 
 /// Whether a tier of `base` + `ext` slots per layer honours an exact count of `asked` per layer (`asked` <= 0: auto,
 /// anything goes). The plan caps its slots at the count, so fewer than it means the card could not hold it.
 inline bool holds_exact(int64_t asked, int64_t base, int64_t ext) { return asked <= 0 || base + ext >= asked; }
 
+/// The bytes of slot state a start keeps free beside the tier, `slot` bytes for each of `slots` slots. A tier that learns
+/// lends its slots to the state of a slot that starts later, so it keeps one slot's; a frozen tier cannot give anything up
+/// afterwards, so it keeps every slot's, or the slots past the first few that fit would all wait.
+inline uint64_t slot_state_room(uint64_t slot, int slots, bool frozen) {
+    return slot * (uint64_t) (frozen && slots > 1 ? slots : 1);
+}
+
+/// Copies-only beside a second card: how many of a layer's `base_n` copy slots take an expert the second card homes.
+/// The RAM head (`homes_ram` experts) is held in RAM anyway; the slots past it fill from RAM too, up to `places` RAM
+/// places a layer, and never past what the second card homes (`homes_peer`). The start's estimate and the load both
+/// count with this, so they agree.
+inline int lead_dup_in_layer(int base_n, int homes_ram, int homes_peer, int places) {
+    const int upto = base_n < places ? base_n : places;
+    const int n = upto - homes_ram;
+    return n <= 0 ? 0 : n < homes_peer ? n : homes_peer;
+}
+
+/// The most RAM places a layer (from `homes_ram` up to `cap`) whose duplicates fit in `room_bytes`, where
+/// `bytes_for(places)` is the bytes of every layer's duplicates at that many places (never less as places grow).
+template <class BytesFn>
+inline int lead_places_fit(int homes_ram, int cap, uint64_t room_bytes, BytesFn&& bytes_for) {
+    int lo = homes_ram, hi = cap > homes_ram ? cap : homes_ram;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (bytes_for(mid) <= room_bytes) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+/// The recency stamp of the `put`-th expert (from 0) a seed or a restore places in a layer, in routing order, out of a
+/// block of stamps ending at `top`: the first is the newest, so a lend that keeps the newest keeps the hottest, and a
+/// take-back that brings the newest first brings the hottest first, before any decode has stamped them.
+inline uint64_t seed_stamp(uint64_t top, int64_t put) { return top > (uint64_t) put ? top - (uint64_t) put : 1; }
+
+/// Whether a copy of one expert is kept (by a lend) or brought back (by a take-back) before a copy of another. In a lead
+/// tier an expert only RAM homes comes first: without its copy the CPU serves it, while the second card serves a copy the
+/// lend lost. Among the same kind the more recently used comes first. A tier with no lead copies has no such expert, and
+/// this is only the recency.
+inline bool copy_first(bool a_ram_homed, uint64_t a_stamp, bool b_ram_homed, uint64_t b_stamp) {
+    return a_ram_homed != b_ram_homed ? a_ram_homed : a_stamp > b_stamp;
+}
+
 /// Slots per layer a lent arena opens again with: all `lent` when they fit above the reserve, else what fits above the
 /// tier's own room and the reserve.
 inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, uint64_t one_each, int64_t lent) {
-    const auto available = PhaseBudget{free_bytes, floor}.available();
-    const int64_t whole = slots_beside(available, 0, one_each, lent);
-    return whole == lent ? lent : slots_beside(available, room, one_each, lent);
+    const int64_t whole = slots_beside(free_bytes, floor, one_each, lent);
+    return whole == lent ? lent : slots_beside(free_bytes, room + floor, one_each, lent);
 }
 
 /// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
@@ -341,238 +599,58 @@ inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, 
     return best;
 }
 
-/// Asymmetric PCIe peer promotion parameters derived from measured main/peer H2D bandwidths.
-struct PeerAdaptPolicy {
-    int max_swaps = 0;
-    float min_use = 2.0f;
-    float min_margin = 1.5f;
-};
-
-/// Scales swap count, minimum admission count, and eviction hysteresis for asymmetric multi-GPU links so a slow peer link
-/// (e.g. PCIe 4.0 x4 ~6.4 GB/s beside PCIe 4.0 x16 ~26.3 GB/s) does not stall active decode windows on low-gain churn.
-inline PeerAdaptPolicy peer_adapt_policy(int base_swaps, double main_gbps, double peer_gbps, uint64_t blob_bytes) {
-    if (base_swaps <= 0) return {0, 2.0f, 1.5f};
-    if (main_gbps <= 0.0 || peer_gbps <= 0.0) return {base_swaps, 2.0f, 1.5f};
-    const double ratio = std::clamp(peer_gbps / main_gbps, 0.10, 1.0);
-    if (ratio >= 0.75) return {base_swaps, 2.0f, 1.5f};
-    const double inv_sqrt = std::clamp(std::sqrt(main_gbps / peer_gbps), 1.0, 2.0);
-    const float min_use = 2.0f * (float) std::min(inv_sqrt, 1.5);
-    const float min_margin = 1.5f * (float) inv_sqrt;
-    const int scaled = std::clamp((int) std::llround((double) base_swaps * ratio), 4, base_swaps);
-    const int bw_cap = blob_bytes > 0
-        ? std::max(4, (int) ((peer_gbps * 1e9 * 0.010) / (double) blob_bytes))
-        : scaled;
-    const int max_swaps = (ratio < 0.5) ? std::min(scaled, bw_cap) : scaled;
-    return {max_swaps, min_use, min_margin};
+/// A returning home may also have to skip places still being read. Check that only for a better candidate.
+/// A null lookup history ranks by stamp alone, including when the caller supplies visit stamps.
+template <class CapFn, class Evictable>
+inline int pick_fitting_victim_by_use(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert,
+                                      uint64_t now, uint64_t recent_span, uint64_t need_bytes, CapFn&& cap_of,
+                                      Evictable&& evictable) {
+    int best = -1;
+    uint16_t best_score = 0;
+    uint64_t best_cap = 0;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0) continue;
+        const uint64_t cap = cap_of(idx[e]);
+        if (cap < need_bytes) continue;
+        const uint16_t score = looks ? look_score(looks[e], stamp[e], now, recent_span) : 0;
+        if (best >= 0) {
+            const bool tied = score == best_score && stamp[e] == stamp[best];
+            if (tied ? cap >= best_cap : !yields_before(score, stamp[e], best_score, stamp[best])) continue;
+        }
+        if (!evictable(e)) continue;
+        best = e;
+        best_score = score;
+        best_cap = cap;
+    }
+    return best;
 }
 
-/// Critical-path-weighted economic value per byte (routing gain * exposure / blob_bytes).
-inline double economic_swap_score(float gain, float layer_exposure, uint64_t blob_bytes) {
-    const double exp_w = (double) std::clamp(layer_exposure, 0.5f, 1.5f);
-    return (double) gain * exp_w / (double) std::max<uint64_t>(blob_bytes, 1ull);
+/// For demand reads, protect every pick in the window. Break equal scores by age, then tightest fit, then id.
+template <class CapFn>
+inline int pick_fitting_victim_by_use(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert,
+                                      const int* busy, int n_busy, uint64_t now, uint64_t recent_span,
+                                      uint64_t need_bytes, CapFn&& cap_of) {
+    const auto available = [&](int e) { return n_busy == 0 || std::find(busy, busy + n_busy, e) == busy + n_busy; };
+    return pick_fitting_victim_by_use(idx, stamp, looks, n_expert, now, recent_span, need_bytes, cap_of, available);
 }
 
-/// Scan-resistant S3-FIFO policy (Small 10% FIFO filter + Main 90% second-chance queue + Ghost FIFO)
-/// per size class for RAM<->SSD expert tiers. Zero eviction of busy items.
-class S3FifoRamCache {
-public:
-    enum QueueTag : uint8_t { kOut = 0, kSmall = 1, kMain = 2, kGhost = 3 };
+/// Uniform places all fit and have equal capacity.
+inline int pick_victim_by_use(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert,
+                              const int* busy, int n_busy, uint64_t now, uint64_t recent_span) {
+    return pick_fitting_victim_by_use(idx, stamp, looks, n_expert, busy, n_busy, now, recent_span, 0,
+                                      [](int32_t) { return uint64_t{0}; });
+}
 
-    void reset(size_t n_items, double small_ratio = 0.10) {
-        n_items_ = n_items;
-        small_ratio_ = std::clamp(small_ratio, 0.01, 0.50);
-        tag_.assign(n_items_, kOut);
-        freq_.assign(n_items_, 0);
-        class_of_.assign(n_items_, 0);
-        classes_.clear();
-    }
-
-    bool empty() const { return n_items_ == 0 || classes_.empty(); }
-
-    size_t add_class(size_t capacity) {
-        ClassQueues cq;
-        cq.total_cap = capacity;
-        if (capacity > 0) {
-            cq.small_cap = std::clamp((size_t) std::llround((double) capacity * small_ratio_), (size_t) 1, capacity);
-            cq.main_cap = capacity - cq.small_cap;
-            cq.ghost_cap = std::max<size_t>(1, cq.main_cap > 0 ? cq.main_cap : capacity);
-        }
-        classes_.push_back(std::move(cq));
-        return classes_.size() - 1;
-    }
-
-    void seed_resident(size_t item, size_t cls) {
-        if (item >= n_items_ || cls >= classes_.size() || tag_[item] == kSmall || tag_[item] == kMain) return;
-        ClassQueues& cq = classes_[cls];
-        class_of_[item] = (uint16_t) cls;
-        if (cq.main_q.size() < cq.main_cap) {
-            freq_[item] = 1;
-            tag_[item] = kMain;
-            cq.main_q.push_back(item);
-        } else {
-            freq_[item] = 0;   // tail overflow into Small stays cold until accessed
-            tag_[item] = kSmall;
-            cq.small_q.push_back(item);
-        }
-    }
-
-    void on_hit(size_t item) {
-        if (item >= n_items_) return;
-        const QueueTag t = tag_[item];
-        if ((t == kSmall || t == kMain) && freq_[item] < 3) ++freq_[item];
-    }
-
-    bool in_ghost(size_t item) const {
-        return item < n_items_ && tag_[item] == kGhost;
-    }
-
-    template <class IsBusyFn>
-    int64_t pick_victim_and_admit(size_t cls, size_t in_item, IsBusyFn&& is_busy) {
-        if (cls >= classes_.size() || in_item >= n_items_) return -1;
-        if (tag_[in_item] == kSmall || tag_[in_item] == kMain) {
-            on_hit(in_item);
-            return -1;
-        }
-        ClassQueues& cq = classes_[cls];
-        if (cq.total_cap == 0 || (cq.small_q.empty() && cq.main_q.empty())) return -1;
-
-        const bool was_ghost = (tag_[in_item] == kGhost);
-        if (was_ghost) erase_from_queue(cq.ghost_q, in_item);
-        tag_[in_item] = kOut;
-
-        int64_t victim = -1;
-        auto evict_from_main = [&]() -> int64_t {
-            if (cq.main_q.empty()) return -1;
-            const size_t max_steps = cq.main_q.size() * 4 + 1;
-            for (size_t step = 0; step < max_steps && !cq.main_q.empty(); ++step) {
-                const size_t x = cq.main_q.front();
-                cq.main_q.pop_front();
-                if (x >= n_items_ || tag_[x] != kMain) continue;
-                if (is_busy(x)) {
-                    cq.main_q.push_back(x);
-                    continue;
-                }
-                if (freq_[x] > 0) {
-                    --freq_[x];
-                    cq.main_q.push_back(x);
-                    continue;
-                }
-                push_ghost(cq, x);
-                return (int64_t) x;
-            }
-            return -1;
-        };
-
-        auto evict_from_small = [&](bool allow_promote) -> int64_t {
-            const size_t max_steps = cq.small_q.size() + 1;
-            for (size_t step = 0; step < max_steps && !cq.small_q.empty(); ++step) {
-                const size_t x = cq.small_q.front();
-                cq.small_q.pop_front();
-                if (x >= n_items_ || tag_[x] != kSmall) continue;
-                if (is_busy(x)) {
-                    cq.small_q.push_back(x);
-                    continue;
-                }
-                if (allow_promote && freq_[x] > 0 && cq.main_cap > 0) {
-                    freq_[x] = 0;
-                    tag_[x] = kMain;
-                    cq.main_q.push_back(x);
-                    if (cq.main_q.size() > cq.main_cap) {
-                        const int64_t mv = evict_from_main();
-                        if (mv >= 0) return mv;
-                    }
-                    continue;
-                }
-                push_ghost(cq, x);
-                return (int64_t) x;
-            }
-            return -1;
-        };
-
-        if (!cq.small_q.empty() && (cq.small_q.size() >= cq.small_cap || cq.main_q.empty()))
-            victim = evict_from_small(true);
-        if (victim < 0) victim = evict_from_main();
-        if (victim < 0 && !cq.small_q.empty()) victim = evict_from_small(false);
-
-        if (victim < 0) {
-            if (was_ghost) push_ghost(cq, in_item);
-            return -1;
-        }
-
-        class_of_[in_item] = (uint16_t) cls;
-        freq_[in_item] = 0;
-        if ((was_ghost || cq.small_cap == 0) && cq.main_cap > 0) {
-            tag_[in_item] = kMain;
-            cq.main_q.push_back(in_item);
-        } else {
-            tag_[in_item] = kSmall;
-            cq.small_q.push_back(in_item);
-        }
-        return victim;
-    }
-
-    /// Reverts a failed/skipped promotion so residency tags stay aligned with the backing RAM table.
-    void rollback_admit(size_t cls, size_t in_item, size_t victim_item, bool was_ghost) {
-        if (cls >= classes_.size()) return;
-        ClassQueues& cq = classes_[cls];
-        if (in_item < n_items_ && (tag_[in_item] == kSmall || tag_[in_item] == kMain)) {
-            erase_from_queue(cq.small_q, in_item);
-            erase_from_queue(cq.main_q, in_item);
-            freq_[in_item] = 0;
-            if (was_ghost) push_ghost(cq, in_item);
-            else tag_[in_item] = kOut;
-        }
-        if (victim_item < n_items_ && tag_[victim_item] != kSmall && tag_[victim_item] != kMain) {
-            if (tag_[victim_item] == kGhost) erase_from_queue(cq.ghost_q, victim_item);
-            class_of_[victim_item] = (uint16_t) cls;
-            freq_[victim_item] = 0;
-            if (cq.main_q.size() < cq.main_cap) {
-                tag_[victim_item] = kMain;
-                cq.main_q.push_back(victim_item);
-            } else {
-                tag_[victim_item] = kSmall;
-                cq.small_q.push_back(victim_item);
-            }
-        }
-    }
-
-private:
-    struct ClassQueues {
-        size_t total_cap = 0;
-        size_t small_cap = 0;
-        size_t main_cap = 0;
-        size_t ghost_cap = 0;
-        std::deque<size_t> small_q;
-        std::deque<size_t> main_q;
-        std::deque<size_t> ghost_q;
-    };
-
-    static void erase_from_queue(std::deque<size_t>& q, size_t val) {
-        for (auto it = q.begin(); it != q.end(); ++it) {
-            if (*it == val) {
-                q.erase(it);
-                return;
-            }
-        }
-    }
-
-    void push_ghost(ClassQueues& cq, size_t item) {
-        tag_[item] = kGhost;
-        freq_[item] = 0;
-        cq.ghost_q.push_back(item);
-        while (cq.ghost_q.size() > cq.ghost_cap) {
-            const size_t old = cq.ghost_q.front();
-            cq.ghost_q.pop_front();
-            if (old < n_items_ && tag_[old] == kGhost) tag_[old] = kOut;
-        }
-    }
-
-    size_t n_items_ = 0;
-    double small_ratio_ = 0.10;
-    std::vector<QueueTag> tag_;
-    std::vector<uint8_t> freq_;
-    std::vector<uint16_t> class_of_;
-    std::vector<ClassQueues> classes_;
-};
+/// Peer VRAM budget for prompt-share tuning: protects `peer_reserve` (plus `prefill_keep`) and `acc_keep` before
+/// growing above `base_peer`. Candidates that stay at or below `base_peer` strictly free VRAM and never spend reserve.
+inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, uint64_t peer_reserve,
+                                       uint64_t acc_keep, uint64_t prefill_keep) {
+    const uint64_t avail = free_bytes + base_peer;
+    const uint64_t base_keep = acc_keep + prefill_keep;
+    const uint64_t grow_keep = peer_reserve + base_keep;
+    const uint64_t acc_budget = avail > base_keep ? avail - base_keep : 0;
+    const uint64_t grow_budget = avail > grow_keep ? avail - grow_keep : 0;
+    return std::min(acc_budget, std::max(base_peer, grow_budget));
+}
 
 }  // namespace basalt::core::policy

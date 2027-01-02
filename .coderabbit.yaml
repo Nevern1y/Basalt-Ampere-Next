@@ -1,0 +1,54 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: false
+    base_branches:
+      - "^ampere-sm86$"
+  path_filters:
+    - "!third_party/**"
+    - "!**/*.lock"
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        Review pull requests against AGENTS.md and CONTRIBUTING.md.
+        Basalt-Ampere targets NVIDIA Ampere (sm_86 primary, plus standalone sm_80 source builds) while staying cleanly synced with Basalt-Ada (sm_89) and upstream Basalt.
+        Changes must not regress sm_89+ paths when compiled for sm_89 or higher.
+        Flag redundant runtime tuning flags, compatibility shims, dead code, env-var configuration knobs, or shipped .sh/.bat/.ps1 run wrappers (checks under tools/ excepted).
+        Comments must be brief and stateless (what and why only); flag hardware names, dates, or benchmark numbers in code comments.
+    - path: "src/**/*.cu"
+      instructions: |
+        Flag any unguarded sm_89+, sm_90+, sm_100+, or sm_120+ PTX/intrinsics (cvt.rn.f16x2.e4m3x2, cvt.rn.satfinite.e4m3x2, FP8 mma.sync.*e4m3*, TMA cp.async.bulk*, thread-block clusters, mul.rn.bf16x2, cvt.rn.*.e2m1x2, griddepcontrol.*, FP4 block-scaled tensor cores) in code compiled for sm_86/sm_80.
+        Below sm_89, prefer the shared software E4M3 helpers in include/basalt/kernels/e4m3.cuh instead of duplicating conversion loops.
+        Below sm_89, verify dynamic shared memory fits within sm_86's 99 KiB opt-in limit (101,376 bytes) and that MXFP4 prompt paths do not read column-major sparse_down layouts they do not support.
+        On paths converting FP32 activations to FP16 before Tensor Core MMA, check extreme-magnitude scaling (NaN on > 65504, underflow on < 6e-8) and consistent per-row scale (gs) application.
+        Flag any new #include "*.cu" not listed in tools/cu_includes.allow (enforced by tools/check_cu_includes.sh).
+        Prefer __device__ stage functions taking block/warp indices with thin __global__ wrappers. Never use cp.async.bulk.shared::cluster.
+        Prefill optimizations must not regress decode latency or throughput.
+    - path: "include/**/*.cuh"
+      instructions: |
+        Shared device headers must contain no __global__ kernels and must guard sm_89+ and sm_90+ PTX/intrinsics cleanly so sm_86 and sm_80 builds compile without errors.
+    - path: "src/**/*.cpp"
+      instructions: |
+        Engine stderr output must go through include/basalt/log.hpp (basalt::log::info, warn, error), never raw stderr or std::fprintf(stderr, ...) (enforced by tools/check_stderr_logging.sh).
+        Keep shared code model-agnostic; model-specific logic belongs under src/models/<model>/.
+        Flag raw OS calls or OS/compiler #ifdefs (e.g., <windows.h>, stat) outside src/platform/ (enforced by tools/check_platform_boundary.sh).
+        Flag any unguarded sm_89+-only layouts (such as s.sparse_down / colmajor_w4) enabled below sm_89 where pre-Ada kernels expect row-major weights.
+    - path: "docs/community/**"
+      instructions: |
+        Basalt-Ampere community benchmark runs belong under docs/ampere-community/runs/<slug>/<id>.json, NOT docs/community/runs/ (which is reserved for upstream syncs).
+        If a PR adds or modifies benchmark JSON files under docs/community/runs/, flag it immediately and ask the author to move the file to docs/ampere-community/runs/<slug>/<id>.json and re-run: python3 tools/check_benchmarks.py docs/ampere-community
+    - path: "docs/ampere-community/runs/**"
+      instructions: |
+        Verify this benchmark submission PR only adds/updates generated JSON run files under docs/ampere-community/runs/ (no unrelated code changes, no hand-edited throughput numbers, valid submitter/notes).
+    - path: "tests/**"
+      instructions: |
+        Kernel changes should include parity tests (vs existing Basalt kernel and double-precision CPU reference).
+        Tests exercising sm_89+- or sm_90+-only hardware features (FP8 MMA, TMA, clusters) or kernels requiring more dynamic shared memory than sm_86/sm_89 opt-in supports (cudaDevAttrMaxSharedMemoryPerBlockOptin < required) must cleanly return 77 (SKIP) on sm_86/sm_80 instead of aborting.

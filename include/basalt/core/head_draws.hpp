@@ -18,6 +18,19 @@
 
 namespace basalt::core {
 
+/// High counter bits XORed into a redraw's Philox counter so a masked or biased redraw never reuses the refused pick's
+/// uniform draw, and mask redraws stay independent of bias-only redraws.
+inline constexpr uint64_t kRedrawMaskBit = 1ull << 63;
+inline constexpr uint64_t kRedrawBiasBit = 1ull << 62;
+
+/// Counter for a row redraw: flips `kRedrawMaskBit` when masked, else `kRedrawBiasBit` when a redraw bias overrides the
+/// request's bias, else leaves `counter` unchanged.
+inline uint64_t redraw_counter(uint64_t counter, bool has_mask, bool has_bias) noexcept {
+    if (has_mask) return counter ^ kRedrawMaskBit;
+    if (has_bias) return counter ^ kRedrawBiasBit;
+    return counter;
+}
+
 /// Where a window left its head rows, as the session states it at each call.
 struct HeadRows {
     const float* logits = nullptr;      ///< [rows][n_vocab] on the current card
@@ -44,12 +57,13 @@ public:
     const float* bias() const { return bias_on_ ? d_bias_ : nullptr; }
     bool bias_on() const { return bias_on_; }
 
-    /// Row `row` of the last window drawn again with the window's sampler `sp` at draw `sp.counter + row`, under `bias`
-    /// (n_vocab floats, in place of the request's; null: the request's). The pick lands in `h_pick[0]` through the device
-    /// word `d_pick`, synced. `reserve_wide`: the wide sampler's buffers are made here when `sp` samples a list past the
-    /// narrow path.
-    bool redraw(const HeadRows& h, int row, kernels::SamplerParams sp, const float* bias, bool reserve_wide,
-                int32_t* d_pick, int32_t* h_pick, std::string& err);
+    /// Row `row` of the last window drawn again with the window's sampler `sp` at draw
+    /// `redraw_counter(sp.counter + row, mask != nullptr, bias != nullptr)`, under `mask`
+    /// (packed, (n_vocab + 31) / 32 words; null: none) and `bias` (n_vocab floats, in place of the request's; null: the
+    /// request's). The pick lands in `h_pick[0]` through the device word `d_pick`, synced. `reserve_wide`: the wide
+    /// sampler's buffers are made here when `sp` samples a list past the narrow path.
+    bool redraw(const HeadRows& h, int row, kernels::SamplerParams sp, const uint32_t* mask, const float* bias,
+                bool reserve_wide, int32_t* d_pick, int32_t* h_pick, std::string& err);
 
     /// What failed in logprobs(): the picks' upload, or the kernel, the rows' copy back or the sync.
     enum class Logprobs { ok, picks, rows };
@@ -60,11 +74,13 @@ public:
 
 private:
     bool device_bias(float*& dev, const float* host, cudaStream_t stream, std::string& err);
+    bool device_mask(const uint32_t* host, cudaStream_t stream, std::string& err);
 
     int n_vocab_ = 0;
     Take take_;
     float* d_bias_ = nullptr;            // the request's bias
     float* d_resample_bias_ = nullptr;   // one redraw's own bias
+    uint32_t* d_mask_ = nullptr;         // one redraw's grammar mask
     bool bias_on_ = false;
 };
 

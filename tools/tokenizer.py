@@ -6,6 +6,7 @@ chat template), so no weights are needed. Any byte maps to a printable character
 """
 from __future__ import annotations
 
+import bisect
 import json
 import pathlib
 import sys
@@ -52,6 +53,14 @@ JOYAI_PATTERNS = [
     r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 ]
 # `hy_v4` (Hy4-flash) is the same three regexes (LLAMA_VOCAB_PRE_TYPE_HY_V4 shares the JOYAI_LLM case).
+# `ernie55` (ERNIE-5.5-Flash, tokenizer.json / src/models/ernie55/tokenizer/pretok_ernie55.cpp): right-aligned
+# 3-digit runs, CJK/kana runs, then ERNIE 5.5's word/punctuation/whitespace regex.
+ERNIE55_PATTERNS = [
+    r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))",
+    "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+    r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
+    r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+]
 # `inkling2` (Inkling 2): OpenAI's o200k split, the one regex of the checkpoint's tokenizer.json (llama.cpp maps it to
 # LLAMA_VOCAB_PRE_TYPE_GPT4O).
 INKLING2_PATTERNS = [
@@ -75,13 +84,26 @@ GLM4_PATTERNS = [
     r"|\s+(?!\S)"
     r"|\s+",
 ]
-PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2": INKLING2_PATTERNS,
-                "museglimmer": INKLING2_PATTERNS, "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS}
-PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "hy_v4": "HY_V4", "inkling2": "GPT4O", "museglimmer": "GPT4O",
-               "glm4": "CHATGLM4", "glm5": "CHATGLM4"}
+# `mistral5` (Tekken v15, tekken.json's own pattern): the GPT-4o letter classes, digits in right-aligned runs of three,
+# applied by tiktoken (a piece that is an entry is that token)
+MISTRAL5_PATTERNS = [
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+]
+PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "ernie55": ERNIE55_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "tekken": MISTRAL5_PATTERNS, "hy_v4": JOYAI_PATTERNS,
+                "deepseek3": JOYAI_PATTERNS, "deepseek-v3": JOYAI_PATTERNS,
+                "inkling2": INKLING2_PATTERNS, "gpt-4o": INKLING2_PATTERNS, "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS, "museglimmer": INKLING2_PATTERNS}
+PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "mistral5": "TEKKEN", "tekken": "TEKKEN", "hy_v4": "HY_V4", "deepseek3": "JOYAI_LLM", "deepseek-v3": "JOYAI_LLM", "inkling2": "GPT4O",
+               "gpt-4o": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4", "museglimmer": "GPT4O"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "museglimmer", "glm4", "glm5", "qwen4"}   # qwen4: the qwen35 split, tiktoken-encoded
+IGNORE_MERGES = {"inkling2", "gpt-4o", "glm4", "glm5", "qwen4", "mistral5", "tekken", "museglimmer"}   # qwen4: the qwen35 split, tiktoken-encoded
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
@@ -120,6 +142,9 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
+        if pre and pre not in PRE_PATTERNS and pre not in ("qwen35", "qwen4"):
+            import sys
+            print(f"warning: unknown pre-tokenizer {pre!r}, falling back to qwen35 pattern", file=sys.stderr)
         self._res = [regex.compile(p) for p in PRE_PATTERNS.get(pre, [QWEN35_PATTERN])]
         self.ignore_merges = pre in IGNORE_MERGES
         self.sentencepiece = pre in SENTENCEPIECE
@@ -148,6 +173,7 @@ class Tokenizer:
         # longest literal first so `<|im_end|>` cannot match a shorter prefix; regex.escape for metacharacters
         self._always_re = self._alt(always)
         self._special_re = self._alt(list(self.special_tokens))
+        self._longest_special = max(map(len, self.special_tokens), default=0)
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -172,12 +198,8 @@ class Tokenizer:
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
-        token_types = list(md.get("tokenizer.ggml.token_type") or []) or None
-        if token_types is not None and len(token_types) != len(md["tokenizer.ggml.tokens"]):
-            raise ValueError("tokenizer.ggml.token_type length (%d) does not match tokens (%d)"
-                             % (len(token_types), len(md["tokenizer.ggml.tokens"])))
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
-                   token_types,
+                   list(md.get("tokenizer.ggml.token_type") or []) or None,
                    md.get("tokenizer.ggml.pre", "qwen35"), special)
 
     # -------------------------------------------------------------- the algorithm
@@ -236,17 +258,22 @@ class Tokenizer:
                     heapq.heappush(heap, (r2, p, parts[p], parts[i]))
         return [s for s in parts if s is not None]
 
-    PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered; bounds the memo's memory
+    PIECE_CACHE_MAX = 200_000
+    # Runs of letters or whitespace can span the request. Bound both the retained
+    # string and its token list (at most four byte tokens per character).
+    PIECE_CACHE_CHARS = 128
 
+    # The scans here and in _encode_matching pass concurrent=False: regex otherwise gives the GIL up and takes it back
+    # around every match, and a match is one short word, so threads that encode at the same time mostly wait for it.
     def _split(self, text: str) -> list[str]:
         if len(self._res) == 1:
-            return self._res[0].findall(text)
+            return self._res[0].findall(text, concurrent=False)
         pieces = [text]
         for rx in self._res:
             nxt = []
             for p in pieces:
                 pos = 0
-                for m in rx.finditer(p):
+                for m in rx.finditer(p, concurrent=False):
                     if m.start() > pos:
                         nxt.append(p[pos:m.start()])
                     if m.end() > m.start():
@@ -264,11 +291,12 @@ class Tokenizer:
         cache = self.__dict__.setdefault("_piece_ids", {})
         for piece in self._split(text):
             got = cache.get(piece)
-            if got is None and self.sentencepiece:
+            if got is not None:
+                out.extend(got)
+                continue
+            if self.sentencepiece:
                 got = [self.ids[t] for t in self._bpe(self._spm_symbols(piece))]
-                if len(cache) < self.PIECE_CACHE_MAX:
-                    cache[piece] = got
-            if got is None:
+            else:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
                 got = []
                 whole = self.ids.get(mapped) if self.ignore_merges else None
@@ -279,8 +307,8 @@ class Tokenizer:
                     if i is None:
                         raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
                     got.append(i)
-                if len(cache) < self.PIECE_CACHE_MAX:
-                    cache[piece] = got
+            if len(piece) <= self.PIECE_CACHE_CHARS and len(cache) < self.PIECE_CACHE_MAX:
+                cache[piece] = got
             out.extend(got)
         return out
 
@@ -295,11 +323,68 @@ class Tokenizer:
                 out.extend(self.byte_tokens[b] for b in raw)
         return out
 
-    def _encode_matching(self, text: str, pat, plain=()) -> list[int]:
+    def _encode_run(self, text: str, a: int, b: int, cuts: list[int]) -> list[int]:
+        """`text[a:b]` BPE-d, pre-tokenized afresh at each of the sorted `cuts` inside it."""
+        out: list[int] = []
+        for c in cuts[bisect.bisect_right(cuts, a):bisect.bisect_left(cuts, b)]:
+            out.extend(self._encode_plain(text[a:c]))
+            a = c
+        out.extend(self._encode_plain(text[a:b]))
+        return out
+
+    # A chat is resent whole with every call. The last encodings are kept, at most this many and this many characters, and a
+    # text that starts like one goes on from the last kept control token both share.
+    KEPT_TEXTS = 8
+    KEPT_CHARS = 8 << 20
+    KEPT_MIN = 2048
+    KEPT_MARKS = 1 << 13       # the first control tokens of a text
+
+    def _resume(self, text: str, pat, spans: list, cuts: list) -> tuple[list[int], list[tuple[int, int]]]:
+        """The ids and (end of a control token, ids up to it) marks that `text` shares with a kept encoding."""
+        best, upto = None, 0
+        for kept in self.__dict__.get("_kept", ()):
+            old, old_pat, old_spans, old_cuts, marks, _ = kept
+            if old_pat is not pat or marks[-1][0] <= upto:
+                continue
+            end = marks[bisect.bisect_left(marks, (upto + 1,))][0] + self._longest_special
+            if text[upto:end] != old[upto:end]:  # it does not reach a mark past the best one
+                continue
+            lo, hi = 0, min(len(text), len(old))
+            if text.startswith(old):
+                lo = hi
+            while lo < hi:                       # the length of the common start
+                mid = (lo + hi + 1) // 2
+                lo, hi = (mid, hi) if text[lo:mid] == old[lo:mid] else (lo, mid - 1)
+            lo -= self._longest_special          # a longer literal may begin where the texts part
+            for x, y in ((spans, old_spans), (cuts, old_cuts)):
+                k = next((k for k, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+                lo = min([lo] + [v[0] if isinstance(v, tuple) else v for v in x[k:k + 1] + y[k:k + 1]])
+            n = bisect.bisect_left(marks, (lo + 1,))
+            if n and marks[n - 1][0] > upto:
+                best, upto = (kept, n), marks[n - 1][0]
+        if best is None:
+            return [], []
+        (_, _, _, _, marks, ids), n = best
+        return ids[:marks[n - 1][1]], marks[:n]
+
+    def _keep(self, *encoding) -> None:
+        kept, held = [encoding], len(encoding[0])
+        for e in self.__dict__.get("_kept", ()):
+            if encoding[0].startswith(e[0]):     # the chat's last call: one text a chat
+                continue
+            held += len(e[0])
+            if len(kept) == self.KEPT_TEXTS or held > self.KEPT_CHARS:
+                break
+            kept.append(e)
+        self._kept = tuple(kept)
+
+    def _encode_matching(self, text: str, pat, plain=(), cuts=()) -> list[int]:
         """Encode `text`, emitting literal `pat` matches as single tokens and BPE-ing the rest. The split is on raw
-        text; matches inside `plain` spans are left to the text around them."""
+        text; matches inside `plain` spans are left to the text around them; the text between two `cuts` is
+        pre-tokenized on its own."""
+        cuts = sorted(cuts)
         if pat is None:
-            return self._encode_plain(text)
+            return self._encode_run(text, 0, len(text), cuts)
         spans: list[tuple[int, int]] = []
         if plain:
             for a, b in sorted((a, b) for a, b in plain if a < b):
@@ -310,27 +395,33 @@ class Tokenizer:
                     spans.append((a, b))
         n_spans = len(spans)
         j = 0
-        out: list[int] = []
-        pos = 0
-        for m in pat.finditer(text):
+        keep = self.KEPT_MIN <= len(text) <= self.KEPT_CHARS // 2
+        out, marks = self._resume(text, pat, spans, cuts) if keep else ([], [])
+        pos = marks[-1][0] if marks else 0
+        for m in pat.finditer(text, pos, concurrent=False):
             start = m.start()
             if n_spans:
                 while j < n_spans and spans[j][1] <= start:
                     j += 1
-                if j < n_spans and spans[j][0] < m.end():
+                if j < n_spans and spans[j][0] <= start:
                     continue
             if start > pos:
-                out.extend(self._encode_plain(text[pos:start]))
+                out.extend(self._encode_run(text, pos, start, cuts))
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
+            if keep and len(marks) < self.KEPT_MARKS:
+                marks.append((pos, len(out)))
         if pos < len(text):
-            out.extend(self._encode_plain(text[pos:]))
+            out.extend(self._encode_run(text, pos, len(text), cuts))
+        if marks:
+            self._keep(text, pat, spans, cuts, marks, out.copy())
         return out
 
-    def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
+    def encode(self, text: str, parse_special: bool = False, plain=(), cuts=()) -> list[int]:
         """Tokenize `text`. `parse_special` governs only type-3 CONTROL literals; type-4 USER_DEFINED ones always match.
-        `plain`: (start, end) spans that stay ordinary text even where they spell a literal."""
-        return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
+        `plain`: (start, end) spans that stay ordinary text even where they spell a literal. `cuts`: offsets where
+        pre-tokenizing starts afresh, as if the text on each side were tokenized on its own (an encoder's segments)."""
+        return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, cuts)
 
     def token_bytes(self, i: int) -> bytes:
         """The raw bytes of one token (a multi-byte character can be split across tokens)."""
@@ -386,9 +477,12 @@ def extract_metadata(md: dict, out_dir) -> dict:
     }
     if tk.pre in PRE_PATTERNS:
         cfg["pre_patterns"] = PRE_PATTERNS[tk.pre]
-        cfg["pre_pattern_source"] = ("the checkpoint's tokenizer.json: SentencePiece-style BPE, a span between special tokens one piece"
-                                     if tk.pre in SENTENCEPIECE else
-                                     "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_%s), applied in order" % PRE_SOURCES[tk.pre])
+        if tk.pre in SENTENCEPIECE:
+            cfg["pre_pattern_source"] = "the checkpoint's tokenizer.json: SentencePiece-style BPE, a span between special tokens one piece"
+        elif tk.pre in PRE_SOURCES:
+            cfg["pre_pattern_source"] = "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_%s), applied in order" % PRE_SOURCES[tk.pre]
+        else:
+            cfg["pre_pattern_source"] = "the checkpoint's tokenizer.json (%s), applied in order" % tk.pre
     else:
         cfg["pre_pattern"] = QWEN35_PATTERN
         cfg["pre_pattern_source"] = "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35)"

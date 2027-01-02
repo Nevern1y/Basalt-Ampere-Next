@@ -31,6 +31,12 @@ struct HcFusedArgs {
     float* R_out = nullptr;             ///< == R for the in-place update
     bool apply = false;                 ///< fold the previous half's write
     const float* bo_prev = nullptr;     ///< [T][n_embd]
+    /// Or (when c_parts): bo_prev formed here as the routed experts' combine, native_moe_combine_multi's arithmetic
+    /// and order: sum of c_w[t][j] * c_parts[t][j] over the c_k picks, plus c_shared[t] (null: none)
+    const float* c_parts = nullptr;     ///< [T][c_k][n_embd]
+    const float* c_w = nullptr;         ///< [T][c_k]
+    const float* c_shared = nullptr;    ///< [T][n_embd]
+    int c_k = 0;
     const float* inj_prev = nullptr;    ///< [T][hc]
     const float* w_norm = nullptr;      ///< [hc * n_embd] f32
     const uint16_t* w_down = nullptr;   ///< bf16 [hc_lr][hc * n_embd]
@@ -73,13 +79,21 @@ struct HcFusedArgs {
     const uint16_t* s_up = nullptr;     ///< f16 [hc * n_embd][16] (hc_lr / 32 used)
     const int8_t* q_inject = nullptr;
     const uint16_t* s_inject = nullptr; ///< f16 [hc][hc * n_embd / 32]
+    /// The int8-row copies of w_down and w_up (the pack's dense_i8: int8 codes, then one FP32 scale a row), or null.
+    /// Set (both), the down and up products take Q8_1 activations (x = R' * w_norm per half-stream, lo) in the int8-row
+    /// form's chain (native_mmvq.hpp's planes chain: each 32-value block's exact integer dot times s_row * d_x, four
+    /// chains over the blocks, (c0 + c1) + (c2 + c3)); a window of more than a tile's tokens then runs as int8 tensor-core
+    /// products over the whole window (xn its up logits), the same bits. Without a router.
+    const int8_t* i8_down = nullptr;    ///< [hc_lr][hc * n_embd], scales [hc_lr] right after
+    const int8_t* i8_up = nullptr;      ///< [hc * n_embd][hc_lr], scales [hc * n_embd] right after
+    /// Optional BF16 tap output ([T][tap_ld], written at offset 0 of each row) fused into the mixed epilogue.
+    uint16_t* tap_bf16 = nullptr;
+    int64_t tap_ld = 0;
 };
 
 /// The hyper-connection reads use 8-bit copies of their matrices (every token's outputs stay independent of T and
 /// column).
 bool hc8_enabled();
-/// Select the loaded model's representation before planning, including MTP.
-void hc8_set_enabled(bool enabled);
 /// Whether a read writes HcFusedArgs::xq.
 bool hc_fused_q8_rows_ok();
 /// The arrivals a read adds to HcFusedArgs::pub_ctr[0] (its router items').
@@ -100,6 +114,12 @@ bool hc8_lookup(const void* w, const int8_t** q, const uint16_t** s, size_t* byt
 size_t hc8_bytes();
 /// The bf16 matrices are dropped from VRAM: the 8-bit copies are all there is.
 bool hc8_only();
+/// Decode the E4M3 rows of an hc matrix into its BF16 form: out[r][c] = bf16(e4m3(codes[r][c]) * scales[r]), the
+/// codes exact in BF16 and the row-scale product rounded once.  `codes` [rows][cols], `scales` BF16 [rows],
+/// `out` BF16 [rows][cols], all on the current device.  The load-time BF16 form for builds without FP8 tensor
+/// cores (hc_fp8_place), where a pack's E4M3 rows are the hc matrices' only form.
+void hc8_e4m3_to_bf16(const uint8_t* codes, const uint16_t* scales, uint16_t* out, int64_t rows, int64_t cols,
+                      void* stream);
 /// Quantize the bf16 matrix staged at w (the caller frees it afterwards) and register the copy under the copy's own
 /// address, which stands for the matrix from then on: every reader resolves it with hc8_view.  nullptr: no VRAM.
 const void* hc8_adopt(const uint16_t* w, int rows, int cols);
@@ -122,7 +142,7 @@ void hc_fused_init();
 bool hc_fused_supported();
 /// Enqueue the read on `stream` (a PdlScope applies).  Aborts on invalid arguments.
 void hc_fused_read(const HcFusedArgs& a, void* stream);
-/// The bench only: per-CTA phase times (globaltimer ns) into dbg[nb][16]: start, after the dependency wait, down/up
+/// The bench only, in a build with its stamping instances (stamps.hpp): per-CTA phase times (globaltimer ns) into dbg[nb][16]: start, after the dependency wait, down/up
 /// input ready, down/up done, router input ready, router rows done, top-10 done (last CTA), exit; [15] = 1 for a CTA
 /// that ran a down item, 2 for an up item.  nullptr = off.
 void hc_fused_set_debug(unsigned long long* dbg);

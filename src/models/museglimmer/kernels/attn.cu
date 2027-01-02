@@ -7,19 +7,18 @@
 
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
-#include "stq_pair_common.cuh"
+#include "../../../kernels/cuda/stq_pair_common.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/rotated_kv.cuh"
 #include "basalt/kernels/hybrid_kv.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -30,7 +29,7 @@ constexpr int D = kHeadDim / 32;   // dims a lane holds
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -64,8 +63,37 @@ __device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos
 }
 
 // ---- preparation: one warp per (row, item); items are the q heads, then the k heads, then the v heads
+// The cells of the keys before row blockIdx.y's position that its attention reads (the latest p.warm_keys of them) into L2,
+// when the row is the last of its segment: the blocks of the row split the cells' 128-byte lines. The keys are older than
+// the window's, written by earlier calls, so this runs before the wait.
+__device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
+    const int r = blockIdx.y;
+    if (r >= rows) return;
+    if (r + 1 < rows && (p.kv.at.n == 0 || bk::seg_of(p.kv.at, r + 1) == bk::seg_of(p.kv.at, r))) return;
+    const int64_t pos = p.pos[r];
+    int64_t lo = p.sh.window > 0 ? pos - p.sh.window + 1 : 0;
+    if (lo < pos - p.warm_keys) lo = pos - p.warm_keys;
+    if (lo < 0) lo = 0;
+    if (lo >= pos) return;
+    const SegKv& c = seg_kv(p.kv, r);
+    const int64_t len = kv_cell_bytes(p.kv_type, p.sh.n_kv, kHeadDim);
+    const int64_t codes = p.kv_type == KvType::N4 ? len : (int64_t) p.sh.n_kv * kHeadDim * (p.kv_type == KvType::F16 ? 2 : 1);
+    const int64_t ks = c.cs ? c.cs : codes, vs = c.vcs ? c.vcs : codes;
+    const int L = (int) ((len + 127) / 128) + 1;   // a cell's lines, one more for a cell across a line
+    const int64_t n = (pos - lo) * 2 * L;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t key = lo + i / (2 * L);
+        const int kind = (int) (i / L) & 1, j = (int) (i % L);
+        const int64_t cell = key % c.cap;
+        const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
+        const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
+    }
+}
+
 __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
-    bk::pdl_launch_dependents();
+    if (p.warm_keys > 0 && !hybrid_kv(p.kv_type)) warm_keys(p, rows);
+    bk::pdl_launch_dependents();   // the attention after it reads nothing before its own wait
     bk::pdl_wait();
     const int lane = threadIdx.x & 31;
     const int item = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
@@ -88,7 +116,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     }
     const float4 v4 = *reinterpret_cast<const float4*>(src + lane * D);
     x[0] = v4.x, x[1] = v4.y, x[2] = v4.z, x[3] = v4.w;
-    if (kind < 2) {   // eps inside the root, as the reference's pow(mean + eps, -0.5)
+    if (kind < 2) {   // the weightless norm (eps inside the root, as the reference's pow(mean + eps, -0.5))
         float ss = 0.f;
 #pragma unroll
         for (int i = 0; i < D; ++i) ss += x[i] * x[i];
@@ -109,8 +137,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         *reinterpret_cast<float4*>(o) = make_float4(x[0], x[1], x[2], x[3]);
         return;
     }
-    const int64_t stride = kind == 2 ? c.vcs : c.cs;
-    const int64_t cs = stride ? stride : kv_cell_bytes(p.kv_type, sh.n_kv, kHeadDim);
+    const int64_t cs = kind == 2 ? c.vcs : c.cs;
     uint8_t* base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
     if (rotated_kv(p.kv_type) && !hybrid_kv(p.kv_type)) {
         auto* out = reinterpret_cast<bk::rotated::Block*>(base + cell * cs + head * kHeadDim);
@@ -161,7 +188,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         uint32_t q[D];
 #pragma unroll
         for (int i = 0; i < D; ++i) q[i] = kv4_code(fminf(fmaxf(__fdiv_rn(x[i], sd), -6.0f), 6.0f));
-        uint8_t* cell0 = base + cell * cs;
+        uint8_t* cell0 = base + (cs ? cell * cs : cell * kv_cell_bytes(KvType::N4, sh.n_kv, kHeadDim));
         *reinterpret_cast<uint16_t*>(cell0 + head * rb + lane * 2) = (uint16_t) (q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12));
         if ((lane & 3) == 0) cell0[sh.n_kv * rb + head * (kHeadDim / kKvGroup4) + (lane >> 2)] = (uint8_t) sb;
         return;
@@ -174,13 +201,12 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         *reinterpret_cast<uint32_t*>(codes) = w;
         return;
     }
-    // I8: round the group scale to the stored fp16 before choosing the codes.
+    // I8: the 64-channel group's scale (lanes 0..15, 16..31) rounded to fp16, the codes against it
     float amax = 0.f;
 #pragma unroll
     for (int i = 0; i < D; ++i) amax = fmaxf(amax, fabsf(x[i]));
 #pragma unroll
-    for (int o = 1; o < 8; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    if (p.kv_type == KvType::I8) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    for (int o = 1; o < 16; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     const __half sh16 = __float2half_rn(amax / 127.0f);
     const float sd = __half2float(sh16), inv = sd > 0.f ? 1.0f / sd : 0.f;
     uint32_t w = 0;
@@ -190,10 +216,9 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         w |= (uint32_t) (uint8_t) (int8_t) q << (8 * i);
     }
     *reinterpret_cast<uint32_t*>(codes) = w;
-    const int shift = p.kv_type == KvType::I8G32 ? 3 : 4;
-    if ((lane & ((1 << shift) - 1)) == 0) {
-        __half* sc = reinterpret_cast<__half*>(base + cell * cs + (int64_t) sh.n_kv * kHeadDim);
-        sc[(head * 32 + lane) >> shift] = sh16;
+    if ((lane & 15) == 0) {
+        __half* sc = reinterpret_cast<__half*>(base + kv_elem(cs, cell, sh.n_kv, 0, kHeadDim, 1) + (int64_t) sh.n_kv * kHeadDim);
+        sc[head * (kHeadDim / kKvGroup) + (lane >> 4)] = sh16;
     }
 }
 
@@ -224,7 +249,8 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     __shared__ float inv_l;
     const LayerShape& sh = a.sh;
     constexpr int hd = kHeadDim;
-    const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head, d = threadIdx.x, lane = d & 31;
+    const int heads = a.first_group ? kPeerHeads : sh.n_head;
+    const int r = blockIdx.x / heads, head = blockIdx.x % heads, d = threadIdx.x, lane = d & 31;
     if (r >= rows) return;
     const Split sp = split_of(a.pos[r], sh.window);
     const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
@@ -262,12 +288,12 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
         if (c < sp.chunks) A += pv[c] * wt[c];
     float value = A * inv_l;
     if (rotated_kv(a.kv_type) && (!hybrid_kv(a.kv_type) || a.pos[r] >= seg_kv(a.kv, r).journal.shape(hd).native_rows()))
-        value = stq_detail::fwht128(value, fwht_sm, d);
+        value = bk::stq_detail::fwht128(value, fwht_sm, d);
     const float o = value * (1.0f / (1.0f + expf(-gt)));
     if (a.stq_suh) {
         const float sv = __half2float(__ushort_as_half(a.stq_suh[(size_t) head * hd + d]));
-        const float v = stq_detail::fwht128(o * sv, fwht_sm, d);
-        stq_detail::split128_hi(v, wmax, reinterpret_cast<__half*>(a.stq_hi), a.stq_inv, 0, a.stq_r0 + r, a.stq_T,
+        const float v = bk::stq_detail::fwht128(o * sv, fwht_sm, d);
+        bk::stq_detail::split128_hi(v, wmax, reinterpret_cast<__half*>(a.stq_hi), a.stq_inv, 0, a.stq_r0 + r, a.stq_T,
                                 sh.n_head * hd, head, (unsigned) d);
     } else {
         static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
@@ -293,10 +319,67 @@ __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     }
 }
 
+// Coalesced host NUMA VMM -> VRAM copy of global KV keys and values into device staging so attention reads from VRAM
+// instead of issuing uncached/repeated PCIe loads. Prefix copies `[0..first-1]` before attn_prep; Tail copies
+// `[first..last]` written by attn_prep; Full copies `[0..last]` (or `[0..max_cells-1]` when pos and tree are null).
+__device__ __forceinline__ void stage_host_kv_body(const StageHostKv& s) {
+    int64_t c0 = 0, c1 = 0;
+    if (!s.pos && !s.tree) {
+        c1 = s.max_cells;
+    } else {
+        int64_t first = 0, last = 0;
+        if (s.tree) {
+            first = (int64_t) s.tree[0];
+            last = first + s.rows - 1;
+        } else {
+            first = last = (int64_t) s.pos[0];
+            for (int r = 1; r < s.rows; ++r) {
+                const int64_t p = (int64_t) s.pos[r];
+                if (p < first) first = p;
+                if (p > last) last = p;
+            }
+        }
+        if (s.mode == StageHostMode::Prefix) {
+            c0 = 0;
+            c1 = first < s.max_cells ? first : s.max_cells;
+        } else if (s.mode == StageHostMode::Tail) {
+            c0 = s.from_cell >= 0 ? s.from_cell : (first > 0 ? first : 0);
+            c1 = last + 1 < s.max_cells ? last + 1 : s.max_cells;
+        } else {
+            c0 = 0;
+            c1 = last + 1 < s.max_cells ? last + 1 : s.max_cells;
+        }
+    }
+    if (c1 <= c0) return;
+    const uint4* src = static_cast<const uint4*>(blockIdx.y ? s.v_src : s.k_src);
+    uint4* dst = static_cast<uint4*>(blockIdx.y ? s.v_dst : s.k_dst);
+    const size_t epc = (size_t) (s.cell_bytes / 16);
+    const size_t n4 = (size_t) c1 * epc;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    size_t i = (size_t) c0 * epc + (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i + 3 * stride < n4; i += 4 * stride) {
+        const uint4 a0 = __ldg(src + i);
+        const uint4 a1 = __ldg(src + i + stride);
+        const uint4 a2 = __ldg(src + i + 2 * stride);
+        const uint4 a3 = __ldg(src + i + 3 * stride);
+        dst[i] = a0;
+        dst[i + stride] = a1;
+        dst[i + 2 * stride] = a2;
+        dst[i + 3 * stride] = a3;
+    }
+    for (; i < n4; i += stride) dst[i] = __ldg(src + i);
+}
+
+__global__ void __launch_bounds__(256) stage_host_kv_kernel(StageHostKv s) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    stage_host_kv_body(s);
+}
+
 void check_shape(const LayerShape& sh) {
     if (sh.hd != kHeadDim || sh.n_kv < 1 || sh.n_head % sh.n_kv || sh.n_head > kMaxHeads || sh.n_head / sh.n_kv > kMaxGroup ||
         sh.rot < 0 || sh.rot > sh.hd / 2)
-        throw std::invalid_argument("museglimmer attention: unsupported shape");
+        basalt::throw_invalid("museglimmer attention: unsupported shape");
 }
 
 }  // namespace
@@ -328,11 +411,21 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
 
 void tree_compact(const TreeCompact& t, void* stream) {
     if (t.len <= 1 || t.n <= 0) return;
-    if (t.n > kTreeLayers) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
+    if (t.n > kTreeLayers) basalt::throw_invalid("museglimmer tree_compact: unsupported caches");
     for (int l = 0; l < t.n; ++l)
-        if (t.cell_bytes[l] <= 0 || t.cell_bytes[l] % 4) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
+        if (t.cell_bytes[l] <= 0 || t.cell_bytes[l] % 4) basalt::throw_invalid("museglimmer tree_compact: unsupported caches");
     tree_compact_kernel<<<dim3((unsigned) t.n, 2), 256, 0, (cudaStream_t) stream>>>(t);
     check("tree_compact");
+}
+
+void stage_host_kv(const StageHostKv& s, void* stream) {
+    if (!s.k_src || !s.v_src || !s.k_dst || !s.v_dst || s.cell_bytes <= 0 || s.cell_bytes % 16 != 0 ||
+        ((s.pos || s.tree) && s.rows <= 0))
+        basalt::throw_invalid("museglimmer stage_host_kv: invalid staging parameters");
+    const unsigned gx = s.sm_blocks > 0 ? (unsigned) s.sm_blocks
+                                        : (s.mode == StageHostMode::Tail ? 32u : s.mode == StageHostMode::Prefix ? 64u : 256u);
+    bk::launch_pdl(stage_host_kv_kernel, dim3(gx, 2), dim3(256), 0, (cudaStream_t) stream, s);
+    check("stage_host_kv");
 }
 
 size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows * n_head * kMaxChunks * (hd + 2); }
@@ -342,8 +435,79 @@ void attn_decode(const Attn& a, int rows, void* stream) {
     check_shape(a.sh);
     cudaStream_t st = (cudaStream_t) stream;
     attn_chunks(a, rows, st);
-    bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(kHeadDim), 0, st, a, rows);
+    bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * (a.first_group ? kPeerHeads : a.sh.n_head))), dim3(kHeadDim), 0, st, a, rows);
     check("attn_merge");
+}
+
+namespace {
+// A warp transfers the 128 codes and two scales of one head. The staging area
+// keeps the codes contiguous and has one extra 32-bit word per head at the end.
+template<bool Send>
+__device__ __forceinline__ void head_cell(SegKv pool, int64_t pos, int j, unsigned* codes, unsigned* scales, int lane) {
+    auto* cell = reinterpret_cast<unsigned*>(static_cast<char*>(j ? pool.v : pool.k) + pos * (j ? pool.vcs : pool.cs));
+    if constexpr (Send) {
+        codes[lane] = cell[32 + lane];
+        if (lane == 0) *scales = cell[65];
+    } else {
+        cell[lane] = codes[lane];
+        if (lane == 0) cell[32] = *scales;
+    }
+}
+
+template<bool Send>
+__device__ __forceinline__ void seed_heads(SegKv pool, int64_t start, int rows, unsigned* packet, unsigned t) {
+    const int w = t >> 5;
+    if (w < 2 * rows)
+        head_cell<Send>(pool, start + (w >> 1), w & 1, packet + w * 32, packet + rows * 64 + w, t & 31);
+}
+template<bool Send>
+__global__ void seed_heads_kernel(SegKv pool, int64_t start, int rows, unsigned* packet) {
+    seed_heads<Send>(pool, start, rows, packet, blockIdx.x * blockDim.x + threadIdx.x);
+}
+
+static_assert(kHeadDim == 128 && kPeerWidth == 2048 && kPeerCellWords == 66);
+template<bool Send>
+__device__ __forceinline__ void exchange_heads(SegKv pool, int64_t gate_stride, const int32_t* pos, float* q, float* gate,
+                                               unsigned* packet, int r, int t) {
+    unsigned* row = packet + r * kPeerPacketWords;
+    constexpr int half = kPeerWidth / 4;
+    const int i = t % half;
+    auto* data = reinterpret_cast<uint4*>(row);
+    if constexpr (Send) {
+        const auto* from = t < half ? q + (size_t) r * 2 * kPeerWidth : gate + (size_t) r * gate_stride;
+        data[t] = reinterpret_cast<const uint4*>(from + kPeerWidth)[i];
+    } else {
+        auto* to = (t < half ? q : gate) + (size_t) r * kPeerWidth;
+        reinterpret_cast<uint4*>(to)[i] = data[t];
+    }
+    if (t < 64) {
+        unsigned* cells = row + 2 * kPeerWidth;
+        const int j = t >> 5;
+        head_cell<Send>(pool, pos[r], j, cells + 32 * j, cells + 64 + j, t & 31);
+    }
+}
+template<bool Send>
+__global__ void exchange_heads_kernel(SegKv pool, int64_t gate_stride, const int32_t* pos, float* q, float* gate, unsigned* packet) {
+    exchange_heads<Send>(pool, gate_stride, pos, q, gate, packet, blockIdx.y, blockIdx.x * blockDim.x + threadIdx.x);
+}
+}  // namespace
+
+void seed_peer_heads(bool send, SegKv pool, int64_t first, int rows, unsigned* packet, void* stream) {
+    const unsigned blocks = (rows * 2 + 7) / 8;
+    if (send) seed_heads_kernel<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(pool, first, rows, packet);
+    else seed_heads_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(pool, first, rows, packet);
+    check("seed_peer_heads");
+}
+
+void hand_off_heads(const Attn& a, int rows, unsigned* packet, void* stream) {
+    exchange_heads_kernel<true><<<dim3(kPeerWidth / 256, rows), 128, 0, (cudaStream_t) stream>>>(
+        a.kv.c[0], a.ld_gate, a.pos, const_cast<float*>(a.q), const_cast<float*>(a.gate), packet);
+    check("hand_off_heads");
+}
+void take_heads(SegKv pool, int rows, const int32_t* pos, float* q, float* gate, unsigned* packet, void* stream) {
+    exchange_heads_kernel<false><<<dim3(kPeerWidth / 256, rows), 128, 0, (cudaStream_t) stream>>>(
+        pool, kPeerWidth, pos, q, gate, packet);
+    check("take_heads");
 }
 
 }  // namespace basalt::models::museglimmer

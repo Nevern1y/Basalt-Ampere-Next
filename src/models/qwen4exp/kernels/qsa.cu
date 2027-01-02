@@ -44,6 +44,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
@@ -131,15 +132,18 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
     // `[page][kv_head][page_size][head_dim]`: one head's consecutive cells are contiguous inside a page.
     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident.
     const long long page = (long long) table[pos / page_size];
+    // the value is held to the finite half range, as the INT8 appends hold it: past fp16's max it would store inf
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+        k_pool[row * head_dim + d] = f16_from_f32(q8_1_finite(kcur[i]));
+        v_pool[row * head_dim + d] = f16_from_f32(q8_1_finite(vcur[i]));
     }
     if (host.k_pool != nullptr) {
-        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        host.k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        host.v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+        // the host copy is a circular ring in disk-backed mode (`ring_blocks` blocks): block -> block % ring_blocks
+        const long long blk = host.ring_blocks > 0 ? ((pos / page_size) % host.ring_blocks) : (pos / page_size);
+        const long long row = (blk * kv_heads + h) * page_size + (pos % page_size);
+        host.k_pool[row * head_dim + d] = f16_from_f32(q8_1_finite(kcur[i]));
+        host.v_pool[row * head_dim + d] = f16_from_f32(q8_1_finite(vcur[i]));
     }
 }
 
@@ -624,10 +628,8 @@ void topk_512_step(const float* cell_scores, const QsaShapes& s, int64_t cap, co
                    int32_t* ids, void* stream) {
     validate(s, "topk_512");
     if (step == nullptr) fail("topk_512: step is null");
-    // `cap` is checked against the GEOMETRY'S largest possible width rather than this token's, because this
-    // token's is a device value.  The two are the same guarantee: `width = min(n_kv, top_k + r - 1)` and
-    // `n_kv <= kTopkMaxCells`, so this is the most the kernel can ever write.
-    const int64_t width_max = qsa_selection_width(kTopkMaxCells, s);
+    // Allocate for the geometry's maximum width since each token supplies its live width on device.
+    const int64_t width_max = qsa_selection_capacity(s);
     if (cap < width_max) {
         basalt::log::error("basalt", "qsa: topk_512: cap %lld < the largest possible selection width %lld",
                      (long long) cap, (long long) width_max);
@@ -726,6 +728,7 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     if (pos_dev == nullptr) fail("indexer_key_append: pos_dev is null");
     if (b.tail == nullptr || b.dead == nullptr || b.pooled == nullptr || b.block_pos == nullptr)
         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
+    if (b.pooled_stride != s.idx_dim) fail("indexer_key_append: the reference append reads contiguous pooled rows");
     const int threads = (int) s.idx_dim;
     const size_t smem = (size_t) s.idx_dim * sizeof(double);
     // **ONE LAUNCH, NO HOST BRANCH ON THE POSITION.**  The completion rotation is inside the kernel now.  The
@@ -782,7 +785,7 @@ void qsa_attend(const float* q, const uint16_t* k_scratch, const uint16_t* v_scr
         // The empty selection goes through the kernel's own zero path; `max_ids` must still be positive, so the
         // wrapper gives it the geometry's capacity rather than 0.
         qsa_attend_step(q, k_scratch, v_scratch, step_upload_width(0, s),
-                        qsa_selection_width(kTopkMaxCells, s), s, attn, weights, stream);
+                        qsa_selection_capacity(s), s, attn, weights, stream);
         return;
     }
     qsa_attend_step(q, k_scratch, v_scratch, step_upload_width(n_ids, s), n_ids, s, attn, weights, stream);

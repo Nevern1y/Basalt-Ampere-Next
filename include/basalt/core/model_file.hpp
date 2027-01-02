@@ -1,7 +1,7 @@
 #pragma once
 // Reader for the .basalt model file (the layout is in model_format.hpp), and the byte ranges the loaders read.
 //
-// Every loader takes a FileRange: a path, an offset and a size; `--model` gives the sections of one file.
+// Every loader takes a FileRange: a path, an offset and a size; `--model` gives the sections of the pack's files.
 // A section is 2 MiB aligned in the file, so a range can be mapped, and read with O_DIRECT at its own offsets.
 //
 // The source tensors in the `gguf` section are served through the GGUF reader (basalt/artifact/gguf_reader.hpp):
@@ -20,21 +20,30 @@
 #include "basalt/core/model_format.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
+namespace basalt { struct VirtualGguf; }
+namespace basalt::platform { class OpenedFile; }
+
 namespace basalt::core {
 
-/// A byte range of a file.  `bytes == 0` means to the end of the file.
+/// A byte range of a file.  `bytes == 0` means to the end of the file.  A range whose bytes were read and checked
+/// before (`held`) answers from them, so every reader sees the same bytes whatever the file holds later.
 struct FileRange {
     std::string path;
     uint64_t offset = 0;
     uint64_t bytes = 0;
+    std::shared_ptr<const std::vector<uint8_t>> held;   ///< the whole range's bytes, when read once up front
+    std::shared_ptr<const platform::OpenedFile> file;     ///< the open pack part whose offsets were checked
 
     FileRange() = default;
-    explicit FileRange(std::string p, uint64_t off = 0, uint64_t n = 0) : path(std::move(p)), offset(off), bytes(n) {}
+    explicit FileRange(std::string p, uint64_t off = 0, uint64_t n = 0,
+                       std::shared_ptr<const platform::OpenedFile> f = {})
+        : path(std::move(p)), offset(off), bytes(n), file(std::move(f)) {}
 
     bool empty() const { return path.empty(); }
     /// Whether the file exists and, for a bounded range, holds the range.
@@ -77,47 +86,57 @@ struct Json {
 };
 
 /// Parses `text`.  False with `err` (and the position) on a syntax error.
-bool parse_json(const char* text, size_t n, Json& out, std::string& err);
+/// An optional filter keeps selected top-level object members. Every value is still validated.
+bool parse_json(const char* text, size_t n, Json& out, std::string& err,
+                const std::function<bool(const std::string&)>& keep = {});
 
 class ModelFile {
 public:
     struct Section {
         std::string name;
-        std::string path;        ///< backing file path (path_ for local, external part path for v3)
         uint64_t offset = 0;
         uint64_t bytes = 0;
-        uint32_t part = 1;       ///< 1-based part index (1 = master)
+        std::string path;   ///< the part file that holds it; `offset` is inside that file
+        uint8_t part = 0;
         uint8_t sha256[32] = {};
     };
 
-    /// Opens `path`: checks the magic, the version (v2 or v3), the size, sibling/manifest parts, and every section's
-    /// bounds.
-    bool open(const std::string& path, std::string& err);
+    /// Opens `path`, part 1 of the pack (the only part `--model` takes): checks the magic, the version, the size and
+    /// every section's bounds, reads the table, and finds the other parts beside it (NAME-02.basalt for NAME-01.basalt;
+    /// `err` is "<file>: not part 1", "<file>: missing" or "<file>: not this pack" when one is not right).
+    /// A loader that reads every tensor at an offset of one file (not each section from its own part) leaves
+    /// `allow_parts` false and a pack of several parts is refused; the ranges of `range()` name each section's own file.
+    bool open(const std::string& path, std::string& err, bool allow_parts = false);
     const std::string& path() const { return path_; }
-    uint32_t version() const { return version_; }
-    uint64_t file_bytes() const { return file_bytes_; }
+    uint64_t file_bytes() const { return file_bytes_; }   ///< part 1's size
+    uint64_t pack_bytes() const { return pack_bytes_; }   ///< every part's size together
+    /// Every part's path in order (one for a one-file pack).
     const std::vector<std::string>& part_paths() const { return part_paths_; }
+    /// The open first part, for readers that address a one-file pack directly.
+    std::shared_ptr<const platform::OpenedFile> file() const { return part_files_.empty() ? nullptr : part_files_.front(); }
     const std::vector<Section>& sections() const { return sections_; }
     const Section* find(const std::string& name) const;
-    /// The section as a range of its backing file; an empty range when there is no such section.
+    /// The section as a range of the file; an empty range when there is no such section.
     FileRange range(const std::string& name) const;
     bool read(const std::string& name, std::vector<uint8_t>& out, std::string& err) const;
-    /// Streams `name` from its backing file and checks its SHA-256 against the section table.
+
     bool verify_section(const std::string& name, std::string& err) const;
 
     /// Parses the `meta` section (once).
     bool load_meta(std::string& err);
     const Json& meta() const { return meta_; }
 
-    /// After load_meta: makes `GgufFile(path())` serve meta.gguf_kv and the tensors of `meta.tensors` across their
-    /// backing files.
+    /// After load_meta: makes `GgufFile(path())` serve meta.gguf_kv and the tensors of the `gguf` section (read from the
+    /// part that holds it) while a ModelFile owns the registration.
     bool register_gguf_view(std::string& err) const;
 
 private:
+    bool open_companion(const std::vector<uint8_t>& head, std::string& err);
     std::string path_;
-    uint32_t version_ = 0;
-    uint64_t file_bytes_ = 0;
+    uint64_t file_bytes_ = 0, pack_bytes_ = 0;
     std::vector<std::string> part_paths_;
+    std::vector<std::shared_ptr<const platform::OpenedFile>> part_files_;
+    mutable std::shared_ptr<const VirtualGguf> gguf_view_;
     std::vector<Section> sections_;
     Json meta_;
     bool meta_loaded_ = false;
@@ -128,9 +147,11 @@ struct ModelSources {
     FileRange dense, dense_index, experts, experts_layout, hc8;
     FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab;
     FileRange dflash2;   ///< a block drafter's safetensors, stored whole (meta.dflash2 maps it)
+    FileRange dmtp;      ///< the DMTP block drafter's safetensors, stored whole (meta.dmtp maps it)
     /// The vision projector GGUF (`vision/mmproj`), opened in place by the image encoders.
     FileRange vision;
-    /// The file that serves the source GGUF tensors and metadata when they come from a .basalt, else empty.
+    /// The file that serves the source GGUF tensors and metadata when they come from a .basalt (`--model`; the part that
+    /// holds the `gguf` section is mapped for it), else empty.
     std::string model_path;
 };
 
@@ -169,5 +190,23 @@ const Hc8Copy* hc8_find(const std::string& name, int rows, int cols);
 
 /// Reads a table from a range (the `hc8` section of a .basalt).
 bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::string& err);
+
+/// One matrix of the `hc_fp8` section (meta.hc_fp8): E4M3 codes [rows][cols] at `codes`, BF16 row scales at `scales`
+/// (file offsets).
+struct HcFp8Copy {
+    std::string path;
+    uint32_t rows = 0, cols = 0;
+    uint64_t codes = 0, scales = 0;
+    std::shared_ptr<const platform::OpenedFile> file;
+};
+/// Reads meta.hc_fp8 of `mf` into the process-wide table (empty when the pack has no section); false on a malformed
+/// record.
+bool hc_fp8_read(const ModelFile& mf, std::string& err);
+/// The copy of `name` when its shape is rows x cols, else nullptr.
+const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols);
+/// Whether the table holds any copy.
+bool hc_fp8_loaded();
+/// Every copy, by name.
+const std::map<std::string, HcFp8Copy>& hc_fp8_all();
 
 }  // namespace basalt::core

@@ -62,8 +62,8 @@ with or without it.
 
 | Part | Format |
 | --- | --- |
-| Feature projection (`dflash.fc.0` .. `dflash.fc.4`: the release's matrix over the five layers' outputs side by side, cut into its five column blocks, one per layer, codes and scales unchanged), attention (`attn_q`, `attn_k`, `attn_v`, `attn_output`) and MLP (`ffn_gate`, `ffn_up`, `ffn_down`) projections | NVFP4 (type 45, `NVFP4_PLANES`) as the model's, each with its FP32 `weight_scale_2` as `<name>.scale` |
-| Convolutions (`attn_conv` / `ffn_conv`: `.weight` the kernel projection, `.base` the base kernel), norms, selector (`selector.hidden.weight`, `selector.pred`, `selector.succ`) | BF16, as stored |
+| Feature projection (`dflash.fc.0` .. `dflash.fc.4`: the release's matrix over the five layers' outputs side by side, cut into its five column blocks, one per layer, codes and scales unchanged), attention (`attn_q`, `attn_k`, `attn_v`, `attn_output`) and MLP (`ffn_gate`, `ffn_up`, `ffn_down`) projections | NVFP4 (type 45, `NVFP4_PLANES`) as the model's, each with its FP32 `weight_scale_2` as `<name>.scale`; or opt-in `STQ_PAIR1` (types 192..212) |
+| Convolutions (`attn_conv` / `ffn_conv`: `.weight` the kernel projection, `.base` the base kernel), norms, selector (`selector.hidden.weight`, `selector.pred`, `selector.succ`) | BF16, as stored; `attn_conv.weight`, `ffn_conv.weight` and `selector.hidden.weight` also accept opt-in `STQ_PAIR1` (types 192..212) |
 
 ## Sections
 
@@ -91,47 +91,23 @@ vision tensor of the release is in the pack. A pack with the drafter takes `--dr
 everything agrees. `tools/convert/test_checkpoint_museglimmer.py` converts and verifies a small synthetic release and shows
 that a flipped byte is refused.
 
-## ATX Compact GGUF
-
-The [10 GB Compact release](https://huggingface.co/jakeatx/Muse-Glimmer-1.5-30B-ATX-10GB-Compact-GGUF)
-needs a one-time native import. Do not select the raw file in the generic llama.cpp backend. In the directory
-containing the downloaded files, verify the publisher's `SHA256SUMS.txt`. For a standalone target, pass only the main file:
-
-```sh
-python tools/convert/convert.py --gguf Muse-Glimmer-1.5-30B-ATX-10GB-Compact.gguf --out Compact.basalt
-python tools/convert/convert.py --gguf Muse-Glimmer-1.5-30B-ATX-10GB-Compact.gguf --verify Compact.basalt
-python launch.py --model Compact.basalt --max-running 1 --vision off --spec 0 --max-context 32768
-```
-
-The native text path keeps the Q8_0 embedding and the AIT2/3/4_U2_512, AI65NL, AIF25_V3 and AIF35_V3
-slabs as stored. Basalt applies the signed H256 transform to the input, uses FP16 operands with FP32 accumulation
-by default, and preserves the learned per-channel Q/K gains. The [source formats](https://github.com/JakeATX/llamAmpere/tree/v0.9.4/ggml)
-are not standard llama.cpp quantizers. Basalt defaults to full attention on global layers and sliding windows on local
-layers. The optional bounded sparse profiles score the keys directly, without the author's LSA map or speed claims.
-
-### Optional ATX DFlash 2 companion
-
-To keep an existing `Compact.basalt` unchanged, supply its source GGUF, the matching 2.0 bpw drafter and
-`--sections-from`. Use a **new** output name. Run both steps from the source checkout:
-
-```sh
-python tools/convert/convert.py --gguf Muse-Glimmer-1.5-30B-ATX-10GB-Compact.gguf --drafter dflash-Muse-Glimmer-1.5-30B-ATX-2.0bpw.gguf --sections-from Compact.basalt --out Compact-Draft.basalt
-python tools/convert/convert.py --gguf Muse-Glimmer-1.5-30B-ATX-10GB-Compact.gguf --drafter dflash-Muse-Glimmer-1.5-30B-ATX-2.0bpw.gguf --sections-from Compact.basalt --verify Compact-Draft.basalt
-```
-
-The v3 companion references the target by path and identity. Keep the original file at that path; rebuild the
-companion if the target moves. To make a standalone pack with a second copy of the target, omit `--sections-from`
-in both commands. The drafter retains AIT2 feature projections, S4G64 convolution projections and Q4_0 selector
-tables. It does not run until you select the combined pack and explicitly request [drafting](../models/museglimmer.md#atx-compact).
-
 ## STQ packs
 
 A dense STQ-Trellis (`PAIR1`) pack replaces any or all of the 52 layers' five dense projections (`attn_qgkv`,
-`attn_output`, `ffn_gate`, `ffn_up`, `ffn_down`) with `STQ_PAIR1` blobs while keeping the token embedding, output head,
-norms, vision tower, and DFlash 2 drafter unchanged:
+`attn_output`, `ffn_gate`, `ffn_up`, `ffn_down`) and/or the DFlash 2 drafter's 51 dense GEMM projections
+(`dflash.fc.0..4`, per-layer `attn_q`/`attn_k`/`attn_v`/`attn_output`/`ffn_gate`/`ffn_up`/`ffn_down`,
+`attn_conv.weight`/`ffn_conv.weight`, and `dflash.selector.hidden.weight`) with `STQ_PAIR1` blobs while keeping the
+token embedding, output head, norms, vision tower, drafter norms, convolution bases, and candidate lookup tables
+(`dflash.selector.pred`, `dflash.selector.succ`) in their original formats:
 
+- **Trunk-format independence:** STQ drafter tensors are detected per tensor independently of the trunk format and work
+  with NVFP4, MXFP8, and STQ trunks alike (no new CLI flags). Within a drafter layer, `ffn_gate` and `ffn_up` must use
+  the same format (`STQ_PAIR1` or NVFP4). Existing packs with stock NVFP4/BF16 drafters incur zero extra VRAM or runtime
+  overhead.
 - **Section & types:** STQ projection tensors live in the `stq` section under the same tensor names (`<name>.weight`)
   with type IDs `192..212` corresponding to `rate_n = 24..64` (step 2, 1.50 to 4.00 bpw) and shape `[K, rows]`.
+  All `STQ_PAIR1` drafter matrices are packed into a single 4 KiB-aligned device slab, and pure-STQ drafters skip the
+  cuBLAS prompt scratch (`wb_` and `blas_ws_`).
 - **Metadata:** `meta.stq` records the STQ format metadata and per-projection layout (`stq.layout`); `attn_qgkv` keeps the
   same stacked `[q, gate, k, v]` row layout as the NVFP4 pack.
 - **Verification:** `tools/convert/verify_museglimmer_stq.py` checks section hashes, tensor shapes, `STQ_PAIR1` byte

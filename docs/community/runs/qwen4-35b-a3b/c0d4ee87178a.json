@@ -1,0 +1,36 @@
+{
+  "submitter": "widenkam",
+  "date": "2026-12-21",
+  "commit": "a9e0d930af",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX A4000",
+      "vram_gib": 16,
+      "power_w": 140,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 12.3
+    }
+  ],
+  "ram_gib": 503,
+  "cpu": "Intel Xeon Gold 6130, 32 cores",
+  "ram_gbps": 138.7,
+  "os": "Linux",
+  "quant": "IQ3_XXS",
+  "kv": "int8",
+  "prefill_16k_tps": 3190.4,
+  "prefill_64k_tps": 3757.9,
+  "decode_tps": 171.4,
+  "decode_conv_tps": 113.7,
+  "decode_struct_tps": 216.6,
+  "decode_prose_tps": 93.6,
+  "accept_conv_pct": 66.1,
+  "accept_struct_pct": 93.9,
+  "accept_prose_pct": 61.3,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

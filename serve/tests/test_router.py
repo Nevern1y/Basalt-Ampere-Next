@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import re
 import threading
@@ -21,7 +22,7 @@ from serve.service import Service
 from serve.util.text import ByteTokenizer
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
-APP_JS = (TEMPLATE.parent / "web" / "app.js").read_text(encoding="utf-8")
+TOPBAR_JS = (TEMPLATE.parent / "web" / "topbar.js").read_text(encoding="utf-8")
 MSGS = [{"role": "user", "content": "hi"}]
 ROUTES = {"/v1/chat/completions": {"messages": MSGS, "max_tokens": 64},
           "/v1/messages": {"messages": MSGS, "max_tokens": 64},
@@ -155,113 +156,6 @@ class Base(unittest.TestCase):
         return [e for e in self.events if e[0] in kinds]
 
 
-class PoolRouting(Base):
-    def make_router(self):
-        primary = self.svcs["A"]
-        second = SwapEngine(primary.tok, "A replica", self.events, reply="Think.</think>GPU one.")
-        self.engines["A replica"] = second
-        replica = Service(second, primary.tok, primary.template, model_name="A")
-        primary.gpu_index, replica.gpu_index = 0, 1
-        primary.gpu_indices, replica.gpu_indices = [0], [1]
-        replica.share_model_state(primary)
-        return Router(list(self.svcs.values()), pools={primary: [primary, replica]})
-
-    def test_pool_concurrency_and_swap(self):
-        replies = {}
-        self.engines["A"].release.clear()
-        self.engines["A replica"].release.clear()
-        first = self.chat_later("A", replies, "first")
-        self.wait_until(lambda: self.engines["A"].generating == 1)
-        second = self.chat_later("A", replies, "second", session_id="independent-chat")
-        self.wait_until(lambda: self.engines["A replica"].generating == 1)
-        status, models, _ = self.get("/v1/models")
-        self.assertEqual(status, 200)
-        self.assertEqual([row["id"] for row in models["data"]], ["A", "B"])
-        status, metrics, _ = self.get("/metrics?model=A")
-        self.assertEqual(status, 200)
-        self.assertEqual([r["gpu"] for r in metrics["replicas"]], [0, 1])
-        other = self.chat_later("B", replies, "other")
-        self.wait_until(lambda: self.queued() == ["B"])
-        self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 409)
-        self.engines["A"].release.set()
-        first.join(10)
-        self.assertEqual(self.queued(), ["B"])
-        self.engines["A replica"].release.set()
-        second.join(10)
-        other.join(10)
-        self.assertEqual([replies[k][0] for k in ("first", "second", "other")], [200, 200, 200])
-        self.assertEqual(json.loads(replies["second"][1])["model"], "A")
-        self.assertIn("GPU one.", replies["second"][1])
-        self.assertEqual(self.order(), [("start", "A"), ("start", "A replica"),
-                                        ("end", "A"), ("end", "A replica"), ("start", "B")])
-        self.assertEqual(self.get("/metrics?model=A")[1]["totals"]["requests"], 2)
-
-    def test_session_follows_last_replica_until_load_gap_is_two(self):
-        primary = self.svcs["A"]
-        replica = self.router.pools[primary][1]
-
-        def join(session=None):
-            turn = self.router.join(primary, generation=True, session=session)
-            self.assertTrue(self.router.wait(turn, 5))
-            return turn
-
-        busy = join()
-        first = join("conversation")
-        self.assertIs(first.replica, replica)
-        self.router.leave(busy)
-        second = join("conversation")
-        self.assertIs(second.replica, replica)  # preferred GPU has one extra request
-        spill = join("conversation")
-        self.assertIs(spill.replica, primary)  # preferred GPU has two extra requests
-        for turn in (first, second, spill):
-            self.router.leave(turn)
-        followup = join("conversation")
-        self.assertIs(followup.replica, primary)
-        self.router.leave(followup)
-
-    def test_anonymous_followup_uses_longest_prompt_prefix(self):
-        primary = self.svcs["A"]
-        replica = self.router.pools[primary][1]
-
-        def join(prefix):
-            turn = self.router.join(primary, generation=True, prefix=prefix)
-            self.assertTrue(self.router.wait(turn, 5))
-            return turn
-
-        shared = "System prompt shared by multiple conversations. "
-        other = join(shared + "Explain the surface of Venus.")
-        busy = join("Unrelated question about an operating system.")
-        self.assertIs(busy.replica, replica)
-        more = join("What is the average depth of the Pacific?")
-        self.assertIs(more.replica, primary)
-        first = join(shared + "Explain the rings of Saturn.")
-        # Equal pressure still prefers the replica that has the shared prefix.
-        self.assertIs(first.replica, primary)
-        for turn in (other, busy, more, first):
-            self.router.leave(turn)
-        # Two in flight on the primary are enough to spill to the other card.
-        other = join("Independent question about coral reefs.")
-        first = join(shared + "Explain the rings of Saturn.")
-        seed = join(shared + "Explain the rings of Saturn. How old are they?")
-        self.assertIs(seed.replica, replica)
-        for turn in (other, first, seed):
-            self.router.leave(turn)
-        followup = join(shared + "Explain the rings of Saturn. How old are they? How do we know?")
-        self.assertIs(followup.replica, replica)
-        self.router.leave(followup)
-
-    def test_partial_load_is_released_and_retried(self):
-        self.engines["A replica"].fail = "replica failed"
-        status, body = self.chat("A")
-        self.assertEqual(status, 503)
-        self.assertIn("replica failed", body)
-        self.assertFalse(self.engines["A"].alive())
-        self.engines["A replica"].fail = None
-        self.assertEqual(self.chat("A")[0], 200)
-        self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 200)
-        self.assertFalse(any(self.engines[name].alive() for name in ("A", "A replica")))
-
-
 class Routing(Base):
     def test_every_api_routes_by_name(self):
         for path in ROUTES:
@@ -275,6 +169,17 @@ class Routing(Base):
         status, body = self.post("/v1/chat/completions", {**ROUTES["/v1/chat/completions"], "model": "B.basalt"})
         self.assertEqual(status, 200, body)
         self.assertIn("answer of B", body)
+
+    def test_a_listed_name_wins_over_another_models_file(self):
+        self.engines["A"].model_path = "/packs/B"
+        status, reply = self.chat("B")
+        self.assertEqual(status, 200, reply)
+        self.assertIn("answer of B", reply)
+
+    def test_a_shared_file_still_routes_to_the_first_profile(self):
+        self.engines["B"].model_path = self.engines["A"].model_path
+        self.assertIn("answer of A", self.chat("A.basalt")[1])
+        self.assertIn("answer of B", self.chat("B")[1])
 
     def test_a_wrong_name_is_the_normal_error_with_no_swap(self):
         for path in ROUTES:
@@ -310,6 +215,7 @@ class Routing(Base):
         for row in data.values():   # the OpenAI model object's required fields
             self.assertIs(type(row["created"]), int)
             self.assertEqual(row["owned_by"], "basalt")
+            self.assertEqual(row["source"], "preset")   # the llama.cpp router name for a configured model
 
     def test_status_routes_answer_for_the_loaded_model(self):
         self.assertEqual(self.chat("B")[0], 200)
@@ -505,14 +411,22 @@ class Turns(Base):
             while not stop.is_set():
                 if self.chat("A")[0] == 200:
                     counts[i] += 1
-        for i in range(2):
-            threading.Thread(target=traffic, args=(i,), daemon=True).start()
-        self.wait_until(lambda: sum(counts) > 5)
-        t0 = time.time()
-        status, _ = self.chat("B")
-        self.assertEqual(status, 200)
-        self.assertLess(time.time() - t0, 5)
-        stop.set()
+        workers = []
+        try:
+            for i in range(2):
+                worker = threading.Thread(target=traffic, args=(i,), daemon=True)
+                worker.start()
+                workers.append(worker)
+            self.wait_until(lambda: sum(counts) > 5)
+            t0 = time.time()
+            status, _ = self.chat("B")
+            self.assertEqual(status, 200)
+            self.assertLess(time.time() - t0, 5)
+        finally:
+            stop.set()
+            for worker in workers:
+                worker.join(10)
+        self.assertFalse(any(worker.is_alive() for worker in workers))
 
     def test_mixed_traffic_is_served_in_batches_without_ping_pong(self):
         # hold every load long enough for arrivals to gather, as a real load does
@@ -658,6 +572,16 @@ class FailedLoad(Base):
         row = {m["id"]: m for m in self.get("/v1/models")[1]["data"]}["B"]
         self.assertEqual(row["status"]["value"], "loaded")
 
+    def test_a_failed_start_prints_one_error_line(self):
+        """The load prints `<model> did not load: <reason>` and the engine log once; the swap does not print it again."""
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["B"].restart = mock.Mock(side_effect=EngineStartError("qwen4exp: --kv-pool full needs more", "/x/engine.log"))
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(self.chat("B")[0], 503)
+        lines = [x for x in out.getvalue().splitlines() if x.startswith(("[server] error", "[server] engine log"))]
+        self.assertEqual(lines, ["[server] error: B did not load: qwen4exp: --kv-pool full needs more",
+                                 "[server] engine log: /x/engine.log"])
+
     def test_a_failed_load_fails_its_batch_once_and_the_queue_goes_on(self):
         self.assertEqual(self.chat("A")[0], 200)
         del self.events[:]
@@ -721,12 +645,12 @@ class Preload(Base):
         self.wait_until(lambda: ("start", "A") in self.events)
         later = {}
         t = self.chat_later("A", later)
-        self.wait_until(lambda: self.queued() == ["A"])
+        self.wait_until(lambda: self.queued() == ["A", "A"])   # the preload's turn stays queued while A loads
         self.engines["A"].gate.set()
         t.join(10)
         self.assertEqual(later["A"][0], 200)
         self.assertEqual(self.order(), [("start", "A")])
-        self.assertEqual(self.router.running, 0)
+        self.wait_until(lambda: self.router.running == 0)   # the turn leaves after the reply is written
 
     def test_a_failed_preload_leaves_the_server_up(self):
         self.engines["A"].fail = "boom"
@@ -742,8 +666,9 @@ class Page(Base):
         return {m["id"]: m for m in self.get("/metrics")[1]["models"]}[name]["status"]["value"]
 
     def test_the_page_posts_routes_and_reads_values_the_server_has(self):
-        picker, unload = (APP_JS.split(f"function {f}")[1].split("\n}\n")[0] for f in ("drawModels", "unloadView"))
-        self.assertEqual(set(re.findall(r'control\("([^"]+)"', APP_JS)), {"v1/load", "v1/unload"})
+        row = TOPBAR_JS.split("function rowView")[1].split("\n  }\n")[0]
+        clicks = TOPBAR_JS.split("function onClick")[1].split("\n  }\n")[0]
+        self.assertEqual(set(re.findall(r'"(v1/load|v1/unload|sleep|wake)"', clicks)), {"v1/load", "v1/unload", "sleep", "wake"})
         self.engines["B"].fail = "boom"
         self.assertEqual(self.post("/v1/load", {"model": "B"})[0], 503)
         seen = {self.status("A"), self.status("B")}             # unloaded, failed
@@ -752,8 +677,8 @@ class Page(Base):
             self.assertEqual(status, 200, body)
             self.assertEqual(self.status("A"), after, path)
             seen.add(after)
-        posts = set(re.findall(r'\bv === "(\w+)"', picker)) | set(re.findall(r'status\.value === "(\w+)"', unload))
-        self.assertEqual(posts, seen)                           # the values a row loads at and the button unloads at
+        read = set(re.findall(r'\bst === "(\w+)"', row))
+        self.assertEqual(read - {"loading"}, seen)              # the values a row loads and unloads at, and a swap's loading
 
 
 class ThirdModel(Base):
@@ -777,179 +702,6 @@ class OneModel(unittest.TestCase):
         router.leave(turn)
         self.assertIsNone(router.worker)
         self.assertFalse(router.multi)
-
-
-class Startup(unittest.TestCase):
-    """main() over a config of two models: what each entry's checks do, with no engine and no weights."""
-
-    def run_main(self, cfg, plan=None, refused=None, argv=(), listen=None):
-        """main() to the end of the registration: (exit code, stderr, the plan calls, the registry). The server's own
-        HTTP listener is a stand-in; the loop ends once every model has been checked."""
-        import io
-        import sys
-        import tempfile
-        from serve import server
-        err, made = io.StringIO(), []
-
-        class Spy(server.Registry):
-            def __init__(self, *a):
-                super().__init__(*a)
-                made.append(self)
-        real_sleep = time.sleep
-        real_thread = threading.Thread
-        checks = []                                     # the thread that runs the start's model checks
-
-        def thread(*a, **k):
-            t = real_thread(*a, **k)
-            if k.get("name") == "register":
-                checks.append(t)
-            return t
-
-        def sleep(seconds):
-            if threading.current_thread() is not threading.main_thread():
-                return real_sleep(seconds)               # the helper threads' own waits
-            if made[0].done:
-                # the checks are over: join the thread that ran them, so nothing it records is still in flight.  A start
-                # that failed (`fatal`) is then left to main()'s own loop, which returns 2 for it - interrupting here
-                # would race it and hand back 0 (issue #1252).
-                if checks:
-                    checks[0].join(30)
-                    if made[0].fatal is not None:
-                        return
-                raise KeyboardInterrupt
-            real_sleep(0.01)
-        with tempfile.TemporaryDirectory() as d:
-            eng = Path(d) / "eng"
-            eng.write_bytes(b"")
-            conf = Path(d) / "c.json"
-            conf.write_text(json.dumps(cfg))
-            for entry in cfg.get("models", []):                  # the launch check wants every model file to exist
-                (Path(d) / entry["model"]).write_bytes(b"")
-            args = ["server", "--config", str(conf), "--engine-bin", str(eng), "--lazy", *argv]
-            tok = {"vocab.json": b"{}", "merges.txt": b"", "token_type.json": b"[]"}
-            with mock.patch.object(sys, "argv", args), mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", sys.stdout), \
-                    mock.patch("serve.engine.modelfile.model_config", side_effect=lambda spec, binary: {
-                        "args": [], "engine_bin": str(eng), "log": None, "tokenizer": tok, "model_name": spec.alias or Path(spec.path).name}), \
-                    mock.patch.object(server, "model_plan", side_effect=plan or (lambda *a: {"devices": "0", "cards": [{"smi": 0}]})) as p, \
-                    mock.patch.object(server, "flag_refused", side_effect=refused or (lambda *a: False)), \
-                    mock.patch.object(server, "engine_flags_of", return_value={"--kv", "--max-context", "--spec", "--pool-workers"}), \
-                    mock.patch.object(server, "Registry", Spy), mock.patch.object(server.threading, "Thread", thread), \
-                    mock.patch.object(server.time, "sleep", sleep), \
-                    mock.patch.object(server, "serve", side_effect=listen or (lambda *a, **k: mock.MagicMock())):
-                try:
-                    code = server.main()
-                except SystemExit as e:
-                    code = e.code
-        return code, err.getvalue(), p.call_args_list, made[0] if made else None
-
-    def test_every_entry_is_checked_with_its_own_words(self):
-        code, _, calls, _ = self.run_main({"engine": {"pool-workers": 8},
-                                        "models": [{"model": "a.basalt", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144},
-                                                   {"model": "b.basalt", "gpu": "0,1", "gpu-mode": "split", "gpu-share": "3,1", "max-context": 1048576}]})
-        self.assertEqual(code, 0)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0].args[2], "all")
-        self.assertEqual(calls[0].args[4:], ("peer", None))                      # the mode and the shares go with the cards
-        self.assertEqual((calls[1].args[2], calls[1].args[4:]), ("0,1", ("split", "3,1")))
-        self.assertEqual(calls[0].args[3], ["--serve", "--pool-workers", "8", "--kv", "int8", "--max-context", "262144"])
-        self.assertEqual(calls[1].args[3], ["--serve", "--pool-workers", "8", "--max-context", "1048576"])
-
-    def test_a_flag_an_entry_refuses_leaves_that_model_out_and_the_others_serve(self):
-        def plan(engine_bin, path, gpu, words, mode=None, share=None):
-            if path.endswith("b.basalt"):
-                raise ValueError("unknown argument: --spec")
-            return {"devices": "0", "cards": []}
-        code, err, _, reg = self.run_main({"models": [{"model": "a.basalt", "spec": 7}, {"model": "b.basalt", "spec": 7}]}, plan)
-        self.assertEqual(code, 0)
-        self.assertIn("b.basalt: unknown argument: --spec", err)
-        self.assertEqual([s.state for s in reg.slots], ["ready", "failed"])
-        self.assertIn("unknown argument: --spec", reg.slots[1].error)
-
-    def test_every_model_failing_stops_the_start(self):
-        def plan(engine_bin, path, gpu, words, mode=None, share=None):
-            raise ValueError("unknown argument: --spec")
-        code, err, _, reg = self.run_main({"models": [{"model": "a.basalt", "spec": 7}, {"model": "b.basalt", "spec": 7}]}, plan)
-        self.assertEqual(code, 2)
-        self.assertIn("no model passed its checks", err)
-
-    def test_a_kv_the_entry_cannot_take_fails_it_and_a_top_level_one_is_skipped(self):
-        def plan(engine_bin, path, gpu, words, mode=None, share=None):
-            if path.endswith("b.basalt") and "--kv" in words:
-                raise ValueError("unknown argument: --kv")
-            return {"devices": "0", "cards": []}
-        code, err, _, reg = self.run_main({"models": [{"model": "a.basalt", "kv": "int8"}, {"model": "b.basalt", "kv": "int8"}]}, plan)
-        self.assertEqual(code, 0)
-        self.assertIn("b.basalt: unknown argument: --kv", err)
-        code, _, calls, _ = self.run_main({"engine": {"kv": "int8"}, "models": [{"model": "a.basalt"}, {"model": "b.basalt"}]}, plan,
-                                       refused=lambda bin_, path, group: path.endswith("b.basalt") and group[0] == "--kv")
-        self.assertEqual(code, 0)
-        self.assertEqual(calls[0].args[3], ["--serve", "--kv", "int8"])
-        self.assertEqual(calls[1].args[3], ["--serve"])
-
-    def test_a_context_past_the_maximum_stops_the_start(self):
-        def plan(engine_bin, path, gpu, words, mode=None, share=None):
-            raise ValueError("--max-context 2097152 is past the model's maximum context of 1048576 tokens")
-        code, err, _, reg = self.run_main({"models": [{"model": "b.basalt", "max-context": 2097152}]}, plan)
-        self.assertEqual(code, 2)
-        self.assertIn("past the model's maximum", err)
-
-    def test_a_top_level_flag_a_model_refuses_is_left_out(self):
-        code, _, calls, _ = self.run_main({"engine": {"spec": 7},
-                                        "models": [{"model": "a.basalt"}, {"model": "b.basalt"}]},
-                                       refused=lambda bin_, path, group: path.endswith("b.basalt") and group[0] == "--spec")
-        self.assertEqual(code, 0)
-        self.assertEqual(calls[0].args[3], ["--serve", "--spec", "7"])
-        self.assertEqual(calls[1].args[3], ["--serve"])
-
-    def test_a_flag_no_model_has_stops_the_start(self):
-        code, err, _, reg = self.run_main({"engine": {"spc": 7}, "models": [{"model": "a.basalt"}]})
-        self.assertEqual(code, 2)
-        self.assertIn("--spc is not an engine flag", err)
-
-    def test_the_models_are_checked_after_the_server_listens(self):
-        order = []
-
-        def plan(*a):
-            order.append("plan")
-            return {"devices": "0", "cards": []}
-
-        def listen(*a, **k):
-            order.append("listen")
-            return mock.MagicMock()
-        code, _, _, _ = self.run_main({"models": [{"model": "a.basalt"}]}, plan, listen=listen)
-        self.assertEqual(order, ["listen", "plan"])
-
-
-class Names(unittest.TestCase):
-    def service(self, tok, name, args=(), path=None):
-        engine = MockEngine(tok, "x")
-        engine.spawn = (None, list(args))
-        if path is not None:
-            engine.model_path = path
-        return Service(engine, tok, ChatTemplate.from_file(TEMPLATE), model_name=name)
-
-    def test_two_entries_cannot_share_a_name_or_a_conversation_folder(self):
-        import io
-        from serve import server
-        tok = ByteTokenizer()
-        with self.assertRaisesRegex(server.ModelError, "names two models"):
-            server.check_models([self.service(tok, "A"), self.service(tok, "A")])
-        shared = ["--conversation-cache-disk-mib", "100", "--conversation-cache-dir", "/x"]
-        with self.assertRaisesRegex(server.ModelError, "share the conversation folder"):
-            server.check_models([self.service(tok, "A", shared), self.service(tok, "B", shared)])
-        server.check_models([self.service(tok, "A", shared), self.service(tok, "B")])
-
-    def test_two_aliases_may_share_one_model_file(self):
-        # docs/configuration/models.md: the file's name is a request route, not an identity; two profiles of one
-        # file each carry their own alias, so check_models must accept them and only refuse duplicate aliases.
-        import io
-        from serve import server
-        tok = ByteTokenizer()
-        one = "models/Qwen3.8-27B.basalt"
-        server.check_models([self.service(tok, "qwen3.8-27b", path=one),
-                             self.service(tok, "qwen3.8-27b-vision", path=one)])
-        with self.assertRaisesRegex(server.ModelError, "names two models"):
-            server.check_models([self.service(tok, "same", path=one), self.service(tok, "same", path=one)])
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -320,6 +321,33 @@ private:
     cudaStream_t stream_ = nullptr;
     const uint8_t* ptr_ = nullptr;
     bool held_ = false;
+};
+
+// Only the target feed-forward matrices participate. IDs follow execution order, never file order.
+// A grouped launch can retain gate, up and down at once, even on the smallest ring.
+struct DenseProjectionPlan {
+    std::vector<DenseTensorDesc> tensors;
+    std::unordered_map<std::string, uint32_t> ids;
+    DenseOffloadPlan placement;
+    void add(const std::string& name, uint64_t bytes, uint64_t charge, bool packed);
+    bool fit(uint64_t free, uint64_t required, uint64_t weights, uint64_t host, std::string& err);
+    uint32_t id(const std::string& name) const {
+        const auto it = ids.find(name);
+        return it == ids.end() ? kNoStreamId : it->second;
+    }
+};
+
+template<class Matrix>
+class DenseLease {
+    ScopedStreamWeight lease_;
+    Matrix view_;
+public:
+    DenseLease(const Matrix& m, DenseWeightStreamer* stream, cudaStream_t st)
+        : lease_(stream, m.stream_id, static_cast<const uint8_t*>(m.w), st), view_(m) {
+        if (m.stream_id != kNoStreamId && !lease_) throw std::runtime_error("no dense DMA slot available");
+        view_.w = lease_.get();
+    }
+    const Matrix& get() const { return view_; }
 };
 
 }  // namespace basalt::core

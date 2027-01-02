@@ -102,13 +102,11 @@ int main(int argc, char** argv) {
     rope.theta = 1e7f;
     std::vector<int32_t> pos((size_t) T * 3, 0);
     ck(cudaMemcpy(d_pos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice), "pos");
-    // the norms are device tensors: the kernel reads them per thread, so upload the host tables first. Upstream
-    // handed the kernel raw host pointers; a kernel reading pageable host memory is undefined, and the Blackwell
-    // CI hosts happened not to trap it while Windows raises the illegal access.
-    float* d_qn = dalloc<float>(HD);
-    float* d_kn = dalloc<float>(HD);
-    ck(cudaMemcpy(d_qn, qn.data(), (size_t) HD * 4, cudaMemcpyHostToDevice), "qn");
-    ck(cudaMemcpy(d_kn, kn.data(), (size_t) HD * 4, cudaMemcpyHostToDevice), "kn");
+    // the norm weights on the card: a host pointer is readable from a kernel only where the driver pages host memory in
+    float* d_qn = dalloc<float>(qn.size());
+    float* d_kn = dalloc<float>(kn.size());
+    ck(cudaMemcpy(d_qn, qn.data(), qn.size() * 4, cudaMemcpyHostToDevice), "qn");
+    ck(cudaMemcpy(d_kn, kn.data(), kn.size() * 4, cudaMemcpyHostToDevice), "kn");
     k::attn_qk_prepare(d_qf, d_K, d_V, d_qn, d_kn, 1e-6f, rope, d_pos, T, NH, NKV, d_qo, nullptr, nullptr, 0,
                        nullptr, 256, true, 0, nullptr, q8);
     ck(cudaDeviceSynchronize(), "prepare");

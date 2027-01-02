@@ -254,13 +254,13 @@ static void check_q4_selector() {
         }
     }
     bk::candidate_path(lp, bk::kLogprobStride, TOP, h, pred_q4, succ_q4, R, anchor, N, ids_q4, conf_q4,
-                       bk::CandidateDraw{}, nullptr, nullptr, nullptr, pairs_q4, true);
+                       bk::CandidateDraw{}, nullptr, nullptr, nullptr, pairs_q4, {}, nullptr, true);
     bk::candidate_path(lp, bk::kLogprobStride, TOP, h, pred_bf, succ_bf, R, anchor, N, ids_bf, conf_bf,
-                       bk::CandidateDraw{}, nullptr, nullptr, nullptr, pairs_bf, false);
+                       bk::CandidateDraw{}, nullptr, nullptr, nullptr, pairs_bf, {}, nullptr, false);
     bk::candidate_tree(lp, bk::kLogprobStride, TOP, h, pred_q4, succ_q4, R, anchor, N, 12, tree_q4, nullptr,
-                       nullptr, nullptr, true);
+                       nullptr, nullptr, nullptr, true);
     bk::candidate_tree(lp, bk::kLogprobStride, TOP, h, pred_bf, succ_bf, R, anchor, N, 12, tree_bf, nullptr,
-                       nullptr, nullptr, false);
+                       nullptr, nullptr, nullptr, false);
     need(cudaDeviceSynchronize() == cudaSuccess, "Q4_0 selector sync");
     for (int p = 0; p < N; ++p) {
         need(ids_q4[p] == ids_bf[p], "Q4_0 candidate_path id mismatch");

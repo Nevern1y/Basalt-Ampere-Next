@@ -63,11 +63,27 @@ bool pipe_wait_readable(int fd, int timeout_ms);
 /// code; Windows leaves the handle until `child_close`.
 int child_wait(Child& c, int timeout_ms);
 
+/// A diagnostic for a status from `child_wait`, or empty when no status was obtained.
+std::string child_exit_diagnostic(int status);
+
 /// Stops a child that will not end by itself. It is still a child until it is waited on.
 void child_terminate(Child& c);
 
 /// Lets go of what the Child holds. Safe to call twice.
 void child_close(Child& c);
+
+/// Terminates this process immediately with exit status `code`, bypassing C++ static destructors, `atexit` handlers,
+/// and (on Windows) `LdrShutdownProcess` / `DllMain(DLL_PROCESS_DETACH)`. MSVC UCRT `std::_Exit` calls `ExitProcess`,
+/// which runs `DllMain` on loaded CUDA/WDDM DLLs after abruptly killing sibling threads and can deadlock the process
+/// into an unkillable kernel zombie; `TerminateProcess(GetCurrentProcess(), code)` avoids loader/driver teardown while
+/// still delivering `code` cleanly to the parent.
+[[noreturn]] void hard_exit(int code) noexcept;
+
+/// Arms a one-shot backup timer that calls `hard_exit(code)` after `timeout_ms` milliseconds on a detached thread
+/// that touches no locks, stdio streams, or GPU APIs. Subsequent calls after the first are no-ops. Guarantees an
+/// abrupt exit path still terminates the process if a diagnostic or GPU-release hook blocks inside a wedged driver
+/// call or lock.
+void arm_hard_exit_deadline(int code, int timeout_ms) noexcept;
 
 /// Names the child a stop signal should end (the run's engine), or says there is none.
 void set_stop_child(const Child& c);
@@ -86,6 +102,9 @@ void ignore_broken_pipe();
 /// `basalt crash: error: ...` line with the fault kind, address and `basalt::core::progress()` stage before exiting.
 void install_crash_handler();
 
+/// A fatal handler has claimed the crash report. Background guards must leave the exit to that handler.
+bool crash_in_progress() noexcept;
+
 /// Sets an environment variable of this process, which a child started from it inherits. The two platforms spell the
 /// call differently; neither keeps a value that is already there, so a caller that means "only when unset" asks
 /// `getenv` first.
@@ -95,6 +114,10 @@ void set_env(const std::string& name, const std::string& value);
 /// returns the child's exit code. -1 when the child could not be started, with errno set: ENOENT for a program that
 /// is not there, EINVAL for an empty argv.
 int spawn_and_wait(const std::vector<std::string>& argv);
+
+/// Windows: runs `fn` when the console asks this process to end (Ctrl+C, Ctrl+Break, its window closed, a log-off or shut-down), before
+/// the system ends it - about 5 s at most. The process then ends as it would have. Elsewhere the system cleans up after a signal.
+void on_console_end(void (*fn)());
 
 /// Gives `argv` this process's place. It does not return when it works. -1 with errno set when the program cannot
 /// be run, which is the caller's message. Linux replaces the process; Windows has no exec, so the child is run,

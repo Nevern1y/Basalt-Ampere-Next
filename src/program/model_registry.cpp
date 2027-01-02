@@ -3,6 +3,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
@@ -15,10 +16,13 @@ namespace {
 const ModelShape* g_shapes = nullptr;
 size_t g_count = 0;
 
-bool shape_matches(int64_t want, const core::Json& kv, const std::string& key) {
-    if (want == kAnyShape) return true;
+int64_t kv_int(const core::Json& kv, const std::string& key) {
     const core::Json* v = kv.get(key);
-    return v ? v->type == core::Json::Type::Int && !v->neg && v->u64() == (uint64_t) want : want == 0;
+    return v != nullptr && v->is_number() ? v->i64() : 0;
+}
+
+bool shape_matches(int64_t want, const core::Json& kv, const std::string& key) {
+    return want == kAnyShape || kv_int(kv, key) == want;
 }
 
 // A tensor type name as the format is written: NVFP4_PLANES is NVFP4 in planes, F8_E4M3 is FP8, EXL3_2_5 is EXL3 at 2.5 bits.
@@ -31,26 +35,53 @@ std::string format_label(const std::string& type) {
             if (c == '_') c = '.';
         return "EXL3-" + bits;
     }
-    if (type.rfind("FITQ_", 0) == 0) {
-        return "FITQ-" + type.substr(5);
-    }
     return type;
 }
 
 bool full_precision(const std::string& type) { return type == "F32" || type == "F16" || type == "BF16"; }
 
-// The type holding the most weight in `bytes`.
+// The type holding the most weight in `bytes`; an exact tie takes the alphabetically first name, so a label is a
+// function of the bytes alone and two runs of one pack name it the same.
 std::string heaviest(const std::map<std::string, uint64_t>& bytes) {
     std::string best;
     uint64_t most = 0;
     for (const auto& [type, n] : bytes)
-        if (n > most || (n == most && best.empty())) best = type, most = n;
+        if (n > most) best = type, most = n;
     return best;
 }
 
-// The routed experts' format: the gate/up type with the most bytes over the layers of experts.layout
-// ("layer gate_up_type down_type offset bytes" per line).
-std::string experts_quant(const std::string& layout) {
+// The UD tag in a pack's name: the converter names a UD pack "<model> UD-<quant>" after the source GGUF's file name,
+// and that tag is the one quant that names the pack - its blocks are mixed, so no expert type does. Empty when the
+// name carries no "UD-" tag.
+std::string ud_tag(const core::Json& meta) {
+    const core::Json* name = meta.get("name");
+    if (name == nullptr || !name->is_string()) return {};
+    const std::string s = name->s;
+    const size_t at = s.find("UD-");
+    if (at == std::string::npos) return {};
+    std::string tag = s.substr(at + 3);
+    const size_t sp = tag.find_first_of(" \t");
+    if (sp != std::string::npos) tag.erase(sp);
+    return tag;
+}
+
+// The label of a mix the converter chose by layer: the main expert type the meta records, then the other stored types
+// (Q6_K-Q5_K). Empty when the meta records none of the pack's types.
+std::string recorded_mix(const core::Json& meta, const std::map<std::string, uint64_t>& bytes) {
+    const core::Json* from = meta.get("quantized_from");
+    const core::Json* chosen = from != nullptr ? from->get("expert_variant") : nullptr;
+    if (chosen == nullptr || !chosen->is_string() || bytes.count(chosen->s) == 0) return {};
+    std::string label = chosen->s;
+    for (const auto& [type, n] : bytes)
+        if (type != chosen->s) label += "-" + type;
+    return label;
+}
+
+// The routed experts' format, from experts.layout ("layer gate_up_type down_type offset bytes" per line). A plain pack
+// stores its experts in one type and that type names it. A UD pack quantizes its blocks by difficulty, so several
+// types share the experts and no one type names the pack: its quant is the UD tag in its name. Any other mix takes the
+// label its meta records, else the majority type, and stays unnamed when no type holds the majority.
+std::string experts_quant(const std::string& layout, const core::Json& meta) {
     std::map<std::string, uint64_t> bytes;
     std::istringstream in(layout);
     for (std::string line; std::getline(in, line);) {
@@ -67,10 +98,21 @@ std::string experts_quant(const std::string& layout) {
         const uint64_t n = std::strtoull(blob.c_str(), nullptr, 10);
         bytes[name] += n != 0 ? n : 1;
     }
+    if (bytes.size() > 1) {
+        const std::string tag = ud_tag(meta);
+        if (!tag.empty()) return tag;
+        const std::string mix = recorded_mix(meta, bytes);
+        if (!mix.empty()) return mix;
+    }
+    uint64_t total = 0, most = 0;
+    for (const auto& [type, n] : bytes) total += n, most = std::max(most, n);
+    if (total == 0 || 2 * most <= total) return {};
     return heaviest(bytes);
 }
 
-// The dense weights' format: the quantized type with the most bytes among the tensors, else the heaviest full-precision one.
+// The dense weights' format: a UD pack with several quantized tensor types takes the UD tag in its name (as
+// experts_quant does); otherwise the quantized type with the most bytes among the tensors, else the heaviest
+// full-precision one.
 std::string dense_quant(const core::Json& meta) {
     const core::Json* tensors = meta.get("tensors");
     if (tensors == nullptr || !tensors->is_object()) return {};
@@ -81,6 +123,10 @@ std::string dense_quant(const core::Json& meta) {
         if (type == nullptr || !type->is_string()) continue;
         const uint64_t n = nb != nullptr && nb->is_number() ? nb->u64() : 1;
         (full_precision(type->s) ? full : quantized)[type->s] += n;
+    }
+    if (quantized.size() > 1) {
+        const std::string tag = ud_tag(meta);
+        if (!tag.empty()) return tag;
     }
     return quantized.empty() ? heaviest(full) : heaviest(quantized);
 }
@@ -110,13 +156,25 @@ PackIdentity identify_pack_meta(const core::Json& meta, const std::string& exper
         if (!shape_matches(e.layers, *kv, p + "block_count") || !shape_matches(e.width, *kv, p + "embedding_length") ||
             !shape_matches(e.experts, *kv, p + "expert_count"))
             continue;
+        if (e.config_key) {
+            const core::Json* config = meta.get("hf_config");
+            if (!config || kv_int(*config, e.config_key) != e.config_value) continue;
+        }
         id.known = true;
         id.model = e.model;
         id.community_kv = e.community_kv;
         break;
     }
-    std::string q = experts_layout.empty() ? std::string() : experts_quant(experts_layout);
-    if (q.empty()) q = dense_quant(meta);
+    std::string q;
+    if (!experts_layout.empty()) {
+        q = experts_quant(experts_layout, meta);
+        if (q.empty()) {   // a mixed pack with no UD tag and no majority type: the dense weights do not name it
+            id.quant = kUnknownLabel;
+            return id;
+        }
+    } else {
+        q = dense_quant(meta);
+    }
     if (!q.empty()) id.quant = format_label(q);
     return id;
 }

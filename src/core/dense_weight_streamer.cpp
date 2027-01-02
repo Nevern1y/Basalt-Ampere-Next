@@ -201,13 +201,20 @@ uint64_t safe_dense_host_budget(int device, uint64_t user_limit) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
             std::string why;
-            pin_known = platform::pin_budget(pin_lim, why, prop.luid, prop.luidDeviceNodeMask, false, false);
+            pin_known = platform::pin_budget(pin_lim, why, prop.luid, prop.luidDeviceNodeMask, platform::PinMapping::Shared);
         } else {
             (void) cudaGetLastError();
         }
     }
     return compute_dense_host_budget(ram_lim, ram_known, pin_lim, pin_known, user_limit);
 }
+
+namespace {
+uint64_t available_for_dense() {
+    size_t free = 0, total = 0;
+    return gpu_mem_info(&free, &total) == cudaSuccess ? free : 0;
+}
+}  // namespace
 
 bool measure_dense_room(uint64_t working_set, uint64_t& room, std::string& err) {
     if constexpr (!platform::kBoundHostRegistration) return true;
@@ -222,17 +229,18 @@ bool measure_dense_room(uint64_t working_set, uint64_t& room, std::string& err) 
     cudaError_t status = cudaMalloc(&probe, (size_t) working_set);
     if (status == cudaSuccess) status = cudaMemset(probe, 0, 1);
     if (status == cudaSuccess) status = cudaStreamSynchronize(nullptr);
-    const auto active = status == cudaSuccess ? gpu_placement_budget() : GpuBudget{};
+    size_t free = 0, total = 0;
+    if (status == cudaSuccess) status = gpu_mem_info(&free, &total);
     if (probe) {
         const auto released = cudaFree(probe);
         if (status == cudaSuccess) status = released;
     }
-    if (status != cudaSuccess || !active.total) {
+    if (status != cudaSuccess || !total) {
         err = "cannot measure resident VRAM";
         if (status != cudaSuccess) err += std::string(": ") + cudaGetErrorString(status);
         return false;
     }
-    room = std::min(room, sat_add(working_set, active.spendable));
+    room = std::min(room, sat_add(working_set, free));
     return true;
 }
 
@@ -496,16 +504,6 @@ void DenseWeightStreamer::profile_collect() noexcept {
     if (auto* w = window_trace::active) {
         w->w.dense.generation = generation_;
         w->w.dense.loan = loan_charge_;
-        if constexpr (platform::kBoundHostRegistration) {
-            cudaDeviceProp props{};
-            if (cudaGetDeviceProperties(&props, device_) == cudaSuccess) {
-                uint64_t unused = 0;
-                std::string why;
-                auto& d = w->w.dense;
-                (void) platform::pin_budget(unused, why, props.luid, props.luidDeviceNodeMask, false, true, &d.local, &d.local_budget);
-                (void) platform::pin_budget(unused, why, props.luid, props.luidDeviceNodeMask, false, false, &d.shared, &d.shared_budget);
-            }
-        }
     }
     profile_->collect();
 }
@@ -535,7 +533,7 @@ bool DenseWeightStreamer::init(int device, const DenseOffloadPlan& plan, const s
                                std::string& err) {
     release();
     if (plan.streamed_ids.empty()) {
-        if (diagnostics().profile && !diagnostics().draft_log.empty()) {
+        if (diagnostics().profile) {
             device_ = device;
             profile_ = std::make_unique<Profile>(all_descs.size());
         }
@@ -574,7 +572,7 @@ bool DenseWeightStreamer::init(int device, const DenseOffloadPlan& plan, const s
 
     const OnDevice on(device);
     const uint64_t expected_ring_vram = ring_charge(plan.ring_slot_bytes, plan.ring_slots);
-    if (expected_ring_vram == UINT64_MAX || plan.ring_slot_bytes % 256 || !gpu_room_for(expected_ring_vram)) {
+    if (expected_ring_vram == UINT64_MAX || plan.ring_slot_bytes % 256 || expected_ring_vram > available_for_dense()) {
         err = "dense weight streamer: insufficient spendable VRAM for " +
               std::to_string(static_cast<unsigned long long>(expected_ring_vram >> 20)) + " MiB staging ring";
         return false;
@@ -614,7 +612,7 @@ bool DenseWeightStreamer::init(int device, const DenseOffloadPlan& plan, const s
     pending_.reserve(sorted_ids.size());
     loans_.reserve(sorted_ids.size());
     selected_.reserve(sorted_ids.size());
-    if (diagnostics().profile && !diagnostics().draft_log.empty()) profile_ = std::make_unique<Profile>(all_descs.size());
+    if (diagnostics().profile) profile_ = std::make_unique<Profile>(all_descs.size());
     entries_.reserve(sorted_ids.size());
     id_to_idx_.reserve(sorted_ids.size());
     for (uint32_t id : sorted_ids) {
@@ -873,7 +871,7 @@ cudaError_t DenseWeightStreamer::promote(uint8_t* dst, size_t region, cudaStream
 cudaError_t DenseWeightStreamer::reclaim_if_needed(uint64_t budget, uint64_t reserve) {
     if (loans_.empty()) return cudaSuccess;
     if (platform::gpu_memory_pages()) {
-        const auto free = gpu_placement_budget().spendable;
+        const auto free = available_for_dense();
         budget = std::min(budget, PhaseBudget{free, reserve}.keep(loan_charge_));
     }
     if (loan_charge_ <= budget) return cudaSuccess;
@@ -884,7 +882,7 @@ cudaError_t DenseWeightStreamer::reclaim_if_needed(uint64_t budget, uint64_t res
 cudaError_t DenseWeightStreamer::borrow(uint64_t budget, uint64_t reserve, uint64_t headroom, cudaStream_t st) {
     if (budget <= loan_charge_ || pending_.size() <= (size_t) n_slots_ || (loan_charge_ && !region_bytes_))
         return reclaim_if_needed(budget, reserve);
-    const PhaseBudget device{gpu_placement_budget().spendable, reserve};
+    const PhaseBudget device{available_for_dense(), reserve};
     if (loan_charge_ && platform::gpu_memory_pages() && device.shortfall()) {
         ++stats_.pressure_returns;
         return trim(device.keep(loan_charge_));
@@ -1122,6 +1120,31 @@ bool DenseWeightStreamer::sync() {
     if (device_ < 0 || dma_stream_ == nullptr) return true;
     const OnDevice on(device_);
     return cudaStreamSynchronize(dma_stream_) == cudaSuccess && dma_error_ == cudaSuccess;
+}
+
+void DenseProjectionPlan::add(const std::string& name, uint64_t bytes, uint64_t charge, bool packed) {
+    const auto id = (uint32_t) tensors.size();
+    ids.emplace(name, id);
+    tensors.push_back({id, bytes, charge, 1, false, false, packed});
+}
+
+bool DenseProjectionPlan::fit(uint64_t free, uint64_t required, uint64_t weights, uint64_t host, std::string& err) {
+    uint64_t candidates = 0;
+    for (const auto& d : tensors) candidates = sat_add(candidates, d.vram_bytes);
+    const uint64_t fixed = weights > candidates ? weights - candidates : 0;
+    placement = plan_dense_offload(tensors, {free, sat_add(required, fixed), host, 3, 3});
+    if (!placement.fits) {
+        err = "dense projections: short by " + std::to_string((placement.vram_shortfall + 1048575) >> 20) +
+              " MiB VRAM and " + std::to_string((placement.host_shortfall + 1048575) >> 20) + " MiB pinned RAM";
+        return false;
+    }
+    placement.vram_weights_bytes += fixed;
+    placement.loan_region_bytes = placement.ring_slot_bytes;
+    for (auto it = ids.begin(); it != ids.end();) {
+        if (!std::binary_search(placement.streamed_ids.begin(), placement.streamed_ids.end(), it->second)) it = ids.erase(it);
+        else ++it;
+    }
+    return true;
 }
 
 }  // namespace basalt::core

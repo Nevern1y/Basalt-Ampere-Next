@@ -12,9 +12,24 @@
 #include <unordered_set>
 #include <vector>
 
+#include "basalt/program/grammar/tool_form.hpp"
 #include "json_value.hpp"
 
 namespace basalt::program::grammar {
+
+/// Splits str at every occurrence of delimiter (an empty str gives one empty part).
+inline std::vector<std::string> split(const std::string& str, const std::string& delimiter) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    size_t end = str.find(delimiter);
+    while (end != std::string::npos) {
+        parts.push_back(str.substr(start, end - start));
+        start = end + delimiter.length();
+        end = str.find(delimiter, start);
+    }
+    parts.push_back(str.substr(start));
+    return parts;
+}
 
 /// Unescapes one RFC 6901 JSON Pointer reference token (~1 -> /, ~0 -> ~) in a single left-to-right pass.
 inline bool json_pointer_unescape(std::string_view token, std::string& out) {
@@ -101,7 +116,8 @@ struct SchemaDocument {
 
 /// Builds the tree for `schema`; `root` is the document that local $refs point into (the schema itself when null).
 /// Throws std::runtime_error with llama.cpp's message when the schema is outside the supported subset.
-SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root = nullptr);
+// tool_params: the schema is a tool's whole parameter list, where "properties": {} means it takes none (#3492)
+SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root = nullptr, bool tool_params = false);
 
 /// GBNF text for a literal string, quoted and escaped.
 std::string gbnf_format_literal(const std::string& literal);
@@ -112,8 +128,16 @@ public:
 
     /// Adds a rule (the name is made safe; an existing rule with other content gets a numeric suffix); returns the name.
     std::string add_rule(const std::string& name, const std::string& rule);
+    /// Adds an XML tool parameter name rule that excludes the schema's declared names.
+    std::string add_extra_parameter_name(const std::string& name, const JsonValue* properties);
     /// Adds the rules for a schema under `name` ("" for the root) and returns the rule name.
     std::string add_schema(const std::string& name, const SchemaNode& schema);
+    /// Excludes `tag` (a tool parameter's closing delimiter) from JSON string terminals emitted by subsequent
+    /// add_schema() calls; an empty string (or a tag containing a character already forbidden raw in JSON strings)
+    /// restores the standard JSON string rules.
+    void set_excluded_string_tag(const std::string& tag);
+    /// Sets how many required keys of a keys_any_order object may come in any order; more keep the declared order.
+    void set_max_permute(size_t n);
     /// Throws std::invalid_argument when the schema produced errors.
     void check_errors();
     std::string format_grammar() const;
@@ -125,5 +149,8 @@ private:
 
 /// The grammar for a whole document (rule `root`), as llama.cpp's json_schema_to_grammar. Throws std::invalid_argument.
 std::string schema_document_to_gbnf(const SchemaDocument& doc);
+
+/// Free-text rule for raw parameters. Strict mode requires later parameters; reserve_object gives leading '{' to JSON.
+std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict = false, bool reserve_object = false);
 
 }  // namespace basalt::program::grammar

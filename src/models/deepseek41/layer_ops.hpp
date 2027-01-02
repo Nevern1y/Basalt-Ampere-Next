@@ -4,9 +4,13 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/places.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 
 namespace basalt::core {
@@ -16,6 +20,25 @@ class ExpertTier;
 namespace basalt::models::deepseek41 {
 
 class DsModel;
+
+// True for the expert types that run through the EXL3 / STQ kernels.
+inline bool is_exl3_type(int t) {
+    return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+}
+inline bool layer_is_exl3(const ExpertLayer& el) {
+    if (is_exl3_type(el.gu_type)) return true;
+    for (int t : el.expert_gu_type)
+        if (is_exl3_type(t)) return true;
+    return false;
+}
+
+// The latest index source at or below layer il (-1 before the first).
+inline int index_source(int il) {
+    int s = -1;
+    for (int c : {2, 8, 14, 20, 24, 28, 32, 36})
+        if (c <= il) s = c;
+    return s;
+}
 
 class LayerOps {
 public:
@@ -55,10 +78,15 @@ public:
         err = "deepseek41: this layer ops implementation has no batched compressor";
         return false;
     }
+    /// Windows of `layer` and the ones after it start at `floor` at the earliest, in decode and in prompt chunks
+    /// (--prompt-replay; 0 = whole windows).
+    virtual void window_floor(int64_t floor, int layer) { (void) floor; (void) layer; }
     /// The workspaces of attention_batch and compress_batch for chunks of up to `max_tokens`: a prompt's, opened and
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
     virtual void close_batch() {}
+    /// Pre-allocates the card's small pinned expert staging buffers before any card's ExpertTier pins host RAM.
+    virtual bool ensure_staging(std::string& err) { (void) err; return true; }
     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.
     virtual core::ExpertTier* expert_tier(std::string& err) { (void) err; return nullptr; }
     /// Backs the per-position state (the compressed caches) for positions below `positions`; the layer calls need it
@@ -67,7 +95,7 @@ public:
         (void) positions; (void) err;
         return true;
     }
-    /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
+    /// The last ensure_positions failed because the pool or device lacked room; existing cells are unchanged.
     virtual bool kv_pool_short() const { return false; }
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
     /// again as positions arrive).
@@ -76,8 +104,14 @@ public:
     virtual void trim_to(int64_t positions) { (void) positions; }
     /// The device bytes the caches map now.
     virtual uint64_t kv_backing() const { return 0; }
+    /// The bytes trim_to(0) returns to this card's KV pool.
+    virtual uint64_t kv_pool_held() const { return kv_backing(); }
+    /// The pool bytes ensure_positions(positions) would add beyond what is backed now.
+    virtual uint64_t kv_growth(int64_t positions) const { (void) positions; return 0; }
     /// The compressed caches below `positions`, to and from the host; ensure_positions backs them first.
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }
+    /// Copy the completed compressed rows of another slot on the same card.
+    virtual bool copy_prefix(const LayerOps&, int64_t, void*, void*, std::string& err) { (void) err; return false; }
     virtual bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) positions; (void) kv; (void) err; return true; }
     virtual bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) kv; (void) err; return true; }
     /// The rolling attention state (window rings, compressor partial groups): its bytes and where it lives.
@@ -117,7 +151,9 @@ public:
     virtual void* fixed_extra() const = 0;
     /// Enqueues what the routed experts read of `n_tokens` normed rows x [n_tokens][n_embd]: their copy in pinned host
     /// memory and the cards' input. stage_ids of the same rows runs after it on the stream or behind it through an event.
-    virtual void stage_rows(int n_tokens, const float* x, void* stream) = 0;
+    virtual bool stage_rows(int n_tokens, const float* x, void* stream, std::string& err) = 0;
+    /// Records the device input pointer staged for the current layer's routed experts (used on captured graph replay).
+    virtual void set_staged_act(const float* x) { (void) x; }
     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
     /// the rows too.
     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
@@ -126,8 +162,26 @@ public:
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
     virtual bool routed_shared_window(int layer, int n_tokens, const float* weights, float* out, float* shared_out, void* stream,
                                       std::string& err) = 0;
+    /// Registers a one-shot host callback fired inside the next routed_shared_window / routed_and_shared_staged once
+    /// the GPU, peer, and CPU expert work is in flight and before waiting on peer/CPU joins.
+    virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
+
+    // ---- adapters: low-rank steps beside the projections (places.hpp), y [rows][out] behind what read x [rows][in]
+    /// The adapter of the conversation (an index into the model's bank, -1: none): what its prompt chunks run with.
+    virtual void set_adapter(int adapter) { (void) adapter; }
+    /// The adapters of a window's rows (host, -1: none), before its layers.
+    virtual void stage_adapters(std::span<const int32_t> rows, void* stream) { (void) rows; (void) stream; }
+    /// The step of a window's rows, each by its staged adapter; for At::Stream `x` is [rows][streams][n_embd].
+    virtual void adapt_window(int layer, At at, const float* x, float* y, int rows, void* stream) {
+        (void) layer; (void) at; (void) x; (void) y; (void) rows; (void) stream;
+    }
+    /// The same for rows that are all the conversation's, of a prompt chunk or its own Engram; adapts_chunk: there is one.
+    virtual bool adapts_chunk(int layer, At at) const { (void) layer; (void) at; return false; }
+    virtual void adapt_chunk(int layer, At at, const float* x, float* y, int64_t rows, void* stream) {
+        (void) layer; (void) at; (void) x; (void) y; (void) rows; (void) stream;
+    }
 };
 
 /// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers

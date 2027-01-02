@@ -20,6 +20,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "basalt/kernels/e4m3.cuh"
+
 namespace basalt::kernels::mma_f16 {
 
 /// the largest finite FP16 value: wider input is saturated to it before conversion
@@ -64,7 +66,7 @@ __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
 /// two E4M3 codes (one uint32_t, the low byte the lower half) times a packed FP16 scale as packed FP16.  E4M3 peaks at
 /// 448, so the product only needs the clamp when the scale itself is large.
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) {
-    const __half2 h = __hmul2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) codes, __NV_E4M3)), scale);
+    const __half2 h = __hmul2(basalt::kernels::e4m3x2_f16x2(codes), scale);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
@@ -72,7 +74,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) 
 /// 2^-14 keeps every code in FP16's normal range, a smaller one rounds through FP16 subnormals (which `e4m3x2_to_h2`
 /// with a scale already rounded to FP16 loses entirely), and 448 times a large scale saturates instead of overflowing.
 __device__ __forceinline__ uint32_t e4m3x2_to_h2_f32scale(uint32_t codes, float scale) {
-    const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) codes, __NV_E4M3)));
+    const float2 f = __half22float2(basalt::kernels::e4m3x2_f16x2(codes));
     const __half2 h = __float22half2_rn(make_float2(
         fminf(fmaxf(f.x * scale, -kFp16Max), kFp16Max), fminf(fmaxf(f.y * scale, -kFp16Max), kFp16Max)));
     return *reinterpret_cast<const uint32_t*>(&h);

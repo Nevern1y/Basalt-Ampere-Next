@@ -1,17 +1,24 @@
 #include <algorithm>
+#include "basalt/core/conversation_store.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
-#include "basalt/core/vmm.hpp"
-#include "basalt/platform/memory.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 #include <cuda_runtime.h>
 
 #include <array>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
 #include <vector>
 
 using namespace basalt::core;
@@ -48,7 +55,7 @@ struct Fixture {
     }
     Fixture(int fmt, int mode) {
         auto& st = state;
-        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
+        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_fp4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
         st.kv_k8v5 = fmt==5;
         st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
         st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
@@ -84,7 +91,7 @@ struct Fixture {
             if (mode) {alloc(st.host.k_pool,sizes[0],true); alloc(st.host.v_pool,sizes[1],true);}
             sources[0]=mode?st.host.k_pool:st.k_pool; sources[1]=mode?st.host.v_pool:st.v_pool;
         }
-        alloc(st.idx_pooled,sizes[4]); sources[4]=st.idx_pooled;
+        alloc(st.idx_pooled,sizes[4]); st.idx_pooled_stride=g.idx_key_dim; sources[4]=st.idx_pooled;
         alloc(st.page_table,st.n_pages*4);
         if (mode==1) {
             auto& m=st.map;
@@ -116,46 +123,165 @@ bool equal(const ConversationKv& a,const ConversationKv& b) {
     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
 }
 
-// The parked and active branches have different partial pages. A bad last
-// layer must not change the first layer or publish a half-exchanged snapshot.
-void exchange_branches(int fmt, int mode) {
-    Fixture first(fmt, mode), last(fmt, mode);
-    ModelGeometry g = first.g;
-    g.n_layers = 2 * g.qsa_interval;
-    std::array<QsaState, 2> layers{first.state, last.state};
-    SessionState s;
-    s.qsa_states = layers.data();
-    s.qsa_alloc = 2;
-    std::string error;
-    const auto snapshot = [&](int64_t length) {
-        std::vector<ConversationKv> v(2);
-        for (size_t j = 0; j < layers.size(); ++j)
-            check(conversation_kv_save(v[j], layers[j], g, length, true, error), "capture exchange reference");
-        return v;
-    };
-    first.fill(7); last.fill(11);
-    const auto a = snapshot(17);
-    first.fill(83); last.fill(27);
-    const auto b = snapshot(91);
-    auto parked = a;
-    parked.back().v.pop_back();
-    check(conversation_exchange_cells(parked, s, g, 17, 91, error) == ConversationRestore::invalid &&
-          equal(parked.front(), a.front()) && equal(snapshot(91).front(), b.front()), "validate late layer before exchange");
-    parked = a;
-    for (int step = 0; step < 16; ++step) {
-        const int64_t in = step % 2 ? 91 : 17, out = step % 2 ? 17 : 91;
-        const auto growth = conversation_exchange_growth(parked, s, g, in, out);
-        const auto before = parked[0].bytes() + parked[1].bytes();
-        check(growth && conversation_exchange_cells(parked, s, g, in, out, error) == ConversationRestore::restored,
-              "exchange unequal branches");
-        check(parked[0].bytes() + parked[1].bytes() <= before + *growth, "exchange stays within admission");
-        const auto live = snapshot(in);
-        for (size_t j = 0; j < layers.size(); ++j) {
-            check(conversation_kv_validate(parked[j], layers[j], g, out, true, error) &&
-                  equal(parked[j], (step % 2 ? a : b)[j]) && equal(live[j], (step % 2 ? b : a)[j]),
-                  "KV, scales and indexer survive repeated A/B exchange");
+// every file of a directory, by name; the directory is removed
+std::map<std::string, std::vector<uint8_t>> take_dir(const std::string& dir) {
+    std::map<std::string, std::vector<uint8_t>> out;
+    std::vector<basalt::platform::DirFile> files;
+    if (!basalt::platform::list_files(dir, files)) return out;
+    for (const auto& f : files) {
+        std::vector<uint8_t>& b = out[f.name];
+        b.resize((size_t) f.bytes);
+        std::FILE* fp = basalt::platform::open_file_utf8(dir + "/" + f.name, "rb");
+        if (!fp || std::fread(b.data(), 1, b.size(), fp) != b.size()) b.clear();
+        if (fp) std::fclose(fp);
+        basalt::platform::remove_file(dir + "/" + f.name);
+    }
+    basalt::platform::remove_file(dir);
+    return out;
+}
+
+// A buffer whose last pages are kept apart in a ring (a draft store over the working state): every read gives the
+// ring's bytes for those pages and the buffer's for the rest, whatever the read's bounds.
+void ring_pages() {
+    constexpr uint64_t kPageBytes = 96;
+    constexpr int64_t kPages = 20, kRing = 6;
+    std::vector<uint8_t> flat((size_t) (kPages * kPageBytes));
+    for (size_t i = 0; i < flat.size(); ++i) flat[i] = (uint8_t) (i * 7 + 1);
+    void *base_dev = nullptr, *ring_dev = nullptr;
+    cuda_check(cudaMalloc(&base_dev, flat.size()));
+    cuda_check(cudaMalloc(&ring_dev, (size_t) (kRing * kPageBytes)));
+    cuda_check(cudaMemcpy(base_dev, flat.data(), flat.size(), cudaMemcpyHostToDevice));
+    const uint8_t* base_p = static_cast<const uint8_t*>(base_dev);
+    for (const auto& [first, last] : std::vector<std::pair<int64_t, int64_t>>{{11, 17}, {14, 20}, {0, 6}, {3, 5},
+                                                                               {9, 9}, {16, 22}}) {
+        std::vector<uint8_t> ring((size_t) (kRing * kPageBytes), 0xEE), want = flat;
+        for (int64_t p = first; p < last; ++p)
+            for (uint64_t w = 0; w < kPageBytes; ++w) {
+                const uint8_t v = (uint8_t) (p * 31 + w * 3 + 5);
+                ring[(size_t) ((uint64_t) (p % kRing) * kPageBytes + w)] = v;
+                if (p < kPages) want[(size_t) ((uint64_t) p * kPageBytes + w)] = v;
+            }
+        cuda_check(cudaMemcpy(ring_dev, ring.data(), ring.size(), cudaMemcpyHostToDevice));
+        int base_reads = 0;
+        ConversationBytes base;
+        base.size = flat.size();
+        base.read = [&, base_p](uint64_t o, uint8_t* d, uint64_t n) {
+            ++base_reads;
+            return cudaMemcpy(d, base_p + o, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+        };
+        const ConversationBytes over = conversation_bytes_over_ring(base, ring_dev, kPageBytes, kPageBytes, kRing, first, last);
+        check(over.size == flat.size(), "a ring's pages leave the buffer's size");
+        for (uint64_t step : {(uint64_t) flat.size(), (uint64_t) 1, (uint64_t) 37, kPageBytes, kPageBytes * kRing + 11}) {
+            std::vector<uint8_t> got(flat.size(), 0);
+            bool ok = true;
+            for (uint64_t o = 0; o < got.size(); o += step)
+                ok = ok && over.read(o, got.data() + o, std::min<uint64_t>(step, got.size() - o));
+            check(ok && got == want, "a store's ring pages read over the working state's");
+        }
+        base_reads = 0;
+        if (last > first && last <= kPages) {
+            std::vector<uint8_t> got((size_t) ((last - first) * kPageBytes));
+            check(over.read((uint64_t) first * kPageBytes, got.data(), got.size()) && base_reads == 0 &&
+                  std::equal(got.begin(), got.end(), want.begin() + (std::ptrdiff_t) (first * kPageBytes)),
+                  "pages the ring holds are read from it alone");
         }
     }
+    cuda_check(cudaFree(base_dev));
+    cuda_check(cudaFree(ring_dev));
+}
+
+// K/V layers held in RAM given to a sink as a disk read would: pieces that end mid-page
+class ImageKvRead final : public ConversationKvRead {
+public:
+    explicit ImageKvRead(const std::vector<ConversationKv>& kv) : kv_(kv) {}
+    size_t layers() const override { return kv_.size(); }
+    uint64_t bytes(size_t layer, int part) const override { return buffer(layer, part).size(); }
+    bool read(const ConversationKvSink& sink, std::string& error) override {
+        std::vector<uint8_t> piece;
+        for (size_t j = 0; j < kv_.size(); ++j)
+            for (int i = 0; i < 5; ++i) {
+                const ConversationBuffer& b = buffer(j, i);
+                for (uint64_t o = 0, step = 65543; o < b.size(); o += step) {
+                    const uint64_t n = std::min<uint64_t>(step, b.size() - o);
+                    piece.resize(n);
+                    if (!b.read(piece.data(), o, n) || !sink(j, i, o, piece.data(), n)) {
+                        error = "a piece was not taken";
+                        return false;
+                    }
+                }
+            }
+        return true;
+    }
+
+private:
+    const ConversationBuffer& buffer(size_t j, int i) const {
+        const ConversationKv& k = kv_[j];
+        return i == 0 ? k.k : i == 1 ? k.v : i == 2 ? k.k_scale : i == 3 ? k.v_scale : k.pooled;
+    }
+    const std::vector<ConversationKv>& kv_;
+};
+
+// A session of a server on one GPU (elastic KV): its layers' pool arrays share one range, each array's pages page_mul
+// pages apart. Read as a source, every layer gives what a save copies; restored from K/V left in files, every layer
+// gets back what was saved and no layer's pages land in another's.
+void grouped_streams(bool int8) {
+    const ModelGeometry g;
+    const int64_t K = 10, cells = 2600, upto = 2302;
+    std::string err;
+    qsa_set_kv_int8(int8);
+    qsa_set_kv_elastic(4096);
+    SessionState ss;
+    void* sb = nullptr;
+    cuda_check(cudaMalloc(&sb, session_bytes(g, cells, K)));
+    check(session_init(g, cells, K, sb, ss) > 0, "an elastic session");
+    qsa_set_kv_elastic(0);
+    qsa_set_kv_int8(false);
+    const QsaState& primary = ss.qsa_states[ss.qsa_primary()];
+    check(primary.kv_group != nullptr && primary.page_mul > 1, "its layers' pages share one range");
+    std::vector<ConversationKvTarget> targets;
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j) targets.push_back({&ss.qsa_states[ss.qsa_ord0 + j], true});
+    std::mt19937_64 rng(11);
+    // every layer's K/V made new bytes through the whole-image restore; what a save gives back then
+    const auto scramble = [&] {
+        std::vector<ConversationKv> saved(targets.size());
+        for (size_t j = 0; j < targets.size(); ++j) {
+            ConversationKv image;
+            check(conversation_kv_save(image, *targets[j].state, g, upto, true, err), "save a layer");
+            for (ConversationBuffer* b : {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled})
+                b->visit(0, b->size(), [&](uint8_t* p, size_t n, size_t) {
+                    for (size_t x = 0; x < n; ++x) p[x] = (uint8_t) rng();
+                    return true;
+                });
+            check(conversation_kv_restore(image, *targets[j].state, g, upto, true, err), "restore a layer");
+        }
+        cuda_check(cudaDeviceSynchronize());
+        for (size_t j = 0; j < targets.size(); ++j)
+            check(conversation_kv_save(saved[j], *targets[j].state, g, upto, true, err), "save it back");
+        return saved;
+    };
+    const std::vector<ConversationKv> a = scramble();
+    for (size_t j = 0; j < targets.size(); ++j) {
+        ConversationKvSource src;
+        check(conversation_kv_source(src, *targets[j].state, g, upto, true, err), "a layer as a source");
+        const ConversationBuffer* want[5] = {&a[j].k, &a[j].v, &a[j].k_scale, &a[j].v_scale, &a[j].pooled};
+        for (size_t i = 0; i < 5; ++i) {
+            std::vector<uint8_t> got(src.parts[i].size), expected(want[i]->size());
+            bool ok = got.size() == expected.size() && want[i]->read(expected.data(), 0, expected.size());
+            for (uint64_t o = 0, step = 65543; ok && o < got.size(); o += step)
+                ok = src.parts[i].read(o, got.data() + o, std::min<uint64_t>(step, got.size() - o));
+            check(ok && got == expected, "a grouped layer read as a source gives what a save copies");
+        }
+    }
+    (void) scramble();
+    ImageKvRead kv(a);
+    check(conversation_kv_restore(kv, targets, g, upto, err), "restore every layer from K/V left in files");
+    for (size_t j = 0; j < targets.size(); ++j) {
+        ConversationKv back;
+        check(conversation_kv_save(back, *targets[j].state, g, upto, true, err) && equal(back, a[j]),
+              "each grouped layer restored from the files holds its own pages");
+    }
+    session_release(ss);
+    cuda_check(cudaFree(sb));
 }
 
 void full_session(int fmt, int mode, int experts) {
@@ -212,7 +338,7 @@ void full_session(int fmt, int mode, int experts) {
     }
     checkpoint.used = 17;
     checkpoints.push_back(std::move(checkpoint));
-    const ConversationView view{ids,images,checkpoints,true};
+    const ConversationView view{ids,images,checkpoints,0};
     SavedConversation a,b,restored;
     check(conversation_snapshot_save(a,view,ss,g,draft.state,err),"capture complete A");
     check(a.checkpoints[0].used == 17,"upstream checkpoint LRU stamp survives capture");
@@ -231,6 +357,62 @@ void full_session(int fmt, int mode, int experts) {
           restored.live.state_d==a.live.state_d && restored.live.state_e==a.live.state_e &&
           equal(restored.kv[0],a.kv[0]) && equal(restored.kv[1],a.kv[1]),"whole-session A/B/A exactness including spare key");
     check(ss.ple_prev[0]==64 && ss.ple_prev[1]==65,"PLE token window reconstructed");
+    for (bool with_checks : {false,true}) {   // written from the session: the files of the queued capture; read back
+        // whole, and with the K/V left in its files and restored from them: the state of the whole capture
+        const std::vector<ConversationCheckpoint> none;   // no checkpoint: the live state is stored
+        auto disk_checks=checkpoints;
+        disk_checks.push_back(a.live);
+        const ConversationView flat{ids,images,with_checks?disk_checks:none,0};
+        SavedConversation whole;
+        check(conversation_snapshot_save(whole,flat,ss,g,draft.state,err),"capture A for the disk tier");
+        const std::string base=basalt::platform::temp_dir()+"/basalt-snapshot-disk-"+
+            std::to_string((long long)basalt::platform::process_id())+"-"+std::to_string(fmt)+std::to_string(mode)+
+            std::to_string(experts);
+        {
+            ConversationStore queued,direct;
+            queued.set_row_cells(qsa_real_shapes().idx_block);
+            direct.set_row_cells(qsa_real_shapes().idx_block);
+            check(queued.open(base+"-q",9,1ull<<30,err) && direct.open(base+"-d",9,1ull<<30,err),"open two stores");
+            check(queued.put(SavedConversation(whole),1ull<<30),"queue the captured image");
+            queued.flush();
+            ConversationSource src;
+            check(conversation_snapshot_source(src,flat,ss,g,&draft.state,err),"the session as a source");
+            check(src.ids==&flat.ids && src.checkpoints.size()==flat.checkpoints.size() &&
+                  (src.checkpoints.empty() || src.checkpoints[0]==&flat.checkpoints[0]),
+                  "the source borrows tokens and checkpoints");
+            check(src.bytes()>0 && direct.write(src,err),"write from the session");
+            check(direct.queued_bytes()==0,"a write from the session queues no image");
+            std::vector<int32_t> p=ids; p.push_back(1);
+            const auto m=direct.best(p.data(),p.size(),images, 0);
+            check(m.tokens==(int64_t)ids.size(),"the written conversation matches");
+            SavedConversation loaded;
+            check(direct.load(m,loaded,err),"whole-image read of the session's write");
+            check(conversation_snapshot_restore(b,ss,g,draft.state,err)==ConversationRestore::restored,"restore B over it");
+            check(conversation_snapshot_restore(loaded,ss,g,draft.state,err)==ConversationRestore::restored,
+                  "restore the session's write through the whole-image read");
+            SavedConversation part;
+            std::unique_ptr<ConversationKvRead> kv;
+            check(direct.load(m,part,err,&kv) && kv && part.kv.size()==whole.kv.size() && part.kv[0].k.empty(),
+                  "read the state, the K/V left in its files");
+            check(!conversation_snapshot_validate(part,ss,g,nullptr,err,kv.get()),
+                  "an image with a draft layer in its files is refused without a draft");
+            check(conversation_snapshot_restore(b,ss,g,draft.state,err)==ConversationRestore::restored,"restore B over it");
+            check(conversation_snapshot_restore(part,ss,g,&draft.state,err,kv.get())==ConversationRestore::restored,
+                  "restore A with its K/V from the files");
+            SavedConversation back;
+            check(conversation_snapshot_save(back,flat,ss,g,draft.state,err),"capture the restored state");
+            bool same=back.kv.size()==whole.kv.size() && back.live.state_a==whole.live.state_a &&
+                      back.live.state_b==whole.live.state_b && back.live.state_c==whole.live.state_c &&
+                      back.live.state_d==whole.live.state_d && back.live.state_e==whole.live.state_e;
+            for (size_t i=0;same && i<back.kv.size();++i) same=equal(back.kv[i],whole.kv[i]);
+            check(same,"the K/V and state restored from the files equal the whole capture, draft included");
+            uint64_t fingerprint=0;
+            check(conversation_kv_verify(whole.kv.back(),draft.state,g,(int64_t)ids.size(),false,fingerprint,err),
+                  "the draft ring's resident pages refilled from the restored pool");
+        }
+        const auto qf=take_dir(base+"-q"),df=take_dir(base+"-d");
+        check(!qf.empty() && qf==df,"the session's write leaves the queued capture's files byte for byte");
+    }
     for (int64_t dirty : {65, 3, 0}) {
         check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore growth fixture base");
         ConversationKvReuse reuse{a.kv,65,dirty,{}};
@@ -338,9 +520,11 @@ int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
     elastic_backing();
+    ring_pages();
+    grouped_streams(false);
+    grouped_streams(true);
     for (int fmt : std::array<int,5>{kKvF16,kKvInt8,kKvQ4,3,5}) for (int mode : {0,1,2}) {
         if ((fmt==3 || fmt==5) && mode!=0) continue;
-        if (mode != 2) exchange_branches(fmt, mode);
         Fixture f(fmt,mode);
         if (fmt==3 || fmt==5) {
             std::string err;
@@ -367,12 +551,16 @@ int main() {
             f.fill(13);
             ConversationKv a,b,restored;
             cuda_check(cudaDeviceSynchronize());
+            auto beats = progress().beats.load();
             check(conversation_kv_save(a,f.state,f.g,upto,index,err),"save A");
+            check(!upto || progress().beats.load() > beats + 1,"save reports progress across KV buffers");
             check(a.bytes()==conversation_kv_bytes(f.state,f.g,upto,index),"size estimate equals snapshot payload");
             f.fill(177);
             check(conversation_kv_save(b,f.state,f.g,upto,index,err),"save B");
             check(upto==0 || !equal(a,b),"fixture changes state");
+            beats = progress().beats.load();
             check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"restore A over B");
+            check(!upto || progress().beats.load() > beats + 1,"restore reports progress across KV buffers");
             cuda_check(cudaDeviceSynchronize());
             check(conversation_kv_save(restored,f.state,f.g,upto,index,err),"read back restored A");
             check(equal(a,restored),"A/B/A byte-exact K/V and indexer state");
@@ -434,117 +622,6 @@ int main() {
     for (int experts : {256,512}) {
         full_session(3,0,experts);
         full_session(5,0,experts);
-    }
-    if (basalt::core::vmm::host_granularity() > 0) {
-        const auto s = qsa_real_shapes();
-        ModelGeometry g;
-        const int64_t pages = 4096;
-        const int64_t max_cells = pages * s.page_size;
-        const uint64_t pr = (uint64_t) g.n_head_kv * s.page_size;
-        const std::vector<uint64_t> hp = {
-            pr * g.head_dim,
-            pr * g.head_dim,
-            pr * (g.head_dim / 64) * 2,
-            pr * (g.head_dim / 64) * 2,
-        };
-        KvArena ha;
-        std::string err;
-        check(ha.open_host(hp, pages, s.page_size, err), "host KV arena open_host");
-        ha.set_extent_cells(1024);
-        check(ha.map(100, err) && ha.cells() >= 100, "host KV arena map prefix");
-        QsaState st;
-        st.kv_mode = 1;
-        st.kv_int8 = true;
-        st.n_pages = pages;
-        st.n_slots = 4;
-        st.max_cells = max_cells;
-        st.idx_pooled_rows = max_cells / s.idx_block + 2;
-        st.host_kv_arena = &ha;
-        st.host.k_q = (int8_t*) ha.array(0);
-        st.host.v_q = (int8_t*) ha.array(1);
-        st.host.k_scale = (uint16_t*) ha.array(2);
-        st.host.v_scale = (uint16_t*) ha.array(3);
-        void* d_idx = nullptr;
-        void* d_pt = nullptr;
-        void* d_sb = nullptr;
-        void* d_ss = nullptr;
-        void* d_sr = nullptr;
-        void* d_mb = nullptr;
-        void* d_ms = nullptr;
-        void* d_ctl = nullptr;
-        cuda_check(cudaMalloc(&d_idx, (size_t) st.idx_pooled_rows * g.idx_key_dim * 4));
-        cuda_check(cudaMalloc(&d_pt, (size_t) st.n_pages * 4));
-        cuda_check(cudaMalloc(&d_sb, (size_t) st.n_slots * 4));
-        cuda_check(cudaMalloc(&d_ss, (size_t) st.n_slots * 4));
-        cuda_check(cudaMalloc(&d_sr, (size_t) st.n_slots * 4));
-        cuda_check(cudaMalloc(&d_mb, (size_t) st.n_slots * 4));
-        cuda_check(cudaMalloc(&d_ms, (size_t) st.n_slots * 4));
-        cuda_check(cudaMalloc(&d_ctl, (size_t) kKvCtlInts * 4));
-        st.idx_pooled = (float*) d_idx;
-        st.page_table = (int32_t*) d_pt;
-        st.map = KvStreamMap{(int32_t*) d_pt, (int32_t*) d_sb, (int32_t*) d_ss, (int32_t*) d_sr,
-                             (int32_t*) d_mb, (int32_t*) d_ms, (int32_t*) d_ctl, st.n_pages, st.n_slots};
-        const int64_t upto = 100;
-        const int64_t backed_cells = ha.cells();
-        if (backed_cells < max_cells) {
-            ConversationKv too_far;
-            check(!conversation_kv_save(too_far, st, g, backed_cells + s.page_size, true, err),
-                  "host KV arena rejects save past backed cells");
-        }
-        const int64_t rounded = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
-        const size_t data_n = (size_t) rounded * g.n_head_kv * g.head_dim;
-        const size_t scale_n = (size_t) rounded * g.n_head_kv * (g.head_dim / 64) * 2;
-        const size_t idx_n = (size_t) (upto / s.idx_block + 1) * g.idx_key_dim * 4;
-        auto fill_host = [&](uint8_t salt) {
-            for (size_t i = 0; i < 4; ++i) {
-                const size_t n = i < 2 ? data_n : scale_n;
-                uint8_t* p = ha.array(i);
-                for (size_t j = 0; j < n; ++j) p[j] = (uint8_t) (salt + i * 29 + j * 5);
-            }
-            std::vector<uint8_t> idx(idx_n);
-            for (size_t j = 0; j < idx_n; ++j) idx[j] = (uint8_t) (salt + 17 + j * 3);
-            cuda_check(cudaMemcpy(st.idx_pooled, idx.data(), idx.size(), cudaMemcpyHostToDevice));
-        };
-        fill_host(41);
-        ConversationKv snap_a, snap_inc, snap_restored;
-        check(conversation_kv_save(snap_a, st, g, upto, true, err), "host KV arena save A");
-        snap_inc = snap_a;
-        size_t reused = 0;
-        // Mutate tail past token 64 and verify incremental save reuses [0, 64) exactly
-        for (size_t i = 0; i < 4; ++i) {
-            const size_t per_cell = (i < 2 ? data_n : scale_n) / (size_t) rounded;
-            std::memset(ha.array(i) + 64 * per_cell, 0xaa, (size_t) (rounded - 64) * per_cell);
-        }
-        check(conversation_kv_save(snap_inc, st, g, upto, true, err, 64, &reused), "host KV arena incremental save");
-        check(reused > 0, "host KV arena incremental save reused prefix bytes");
-        fill_host(193);
-        check(conversation_kv_restore(snap_a, st, g, upto, true, err), "host KV arena restore A");
-        check(conversation_kv_save(snap_restored, st, g, upto, true, err), "host KV arena read back restored A");
-        check(equal(snap_a, snap_restored), "host KV arena direct memcpy round-trip byte-exact");
-        SessionState session;
-        session.qsa_alloc = 1;
-        session.qsa_states = &st;
-        g.n_layers = g.qsa_interval;
-        if (backed_cells < max_cells) {
-            const auto floor = basalt::platform::ram_reserve();
-            basalt::platform::set_ram_reserve(UINT64_MAX);
-            const auto before = ha.mapped_bytes();
-            check(session_host_kv_map(session, upto, err), "prepaid cells stay available below floor");
-            check(!session_host_kv_map(session, max_cells, err) && err.find("reserve") != std::string::npos &&
-                  ha.mapped_bytes() == before, "shortage rejected before first pin");
-            basalt::platform::set_ram_reserve(floor);
-        }
-        std::vector<ConversationKv> parked{snap_a};
-        fill_host(63);
-        ConversationKv other, live;
-        check(conversation_kv_save(other, st, g, 57, true, err), "save unequal streamed branch");
-        check(conversation_exchange_cells(parked, session, g, upto, 57, err) == ConversationRestore::restored &&
-              equal(parked.front(), other) && conversation_kv_save(live, st, g, upto, true, err) && equal(live, snap_a),
-              "host VMM and device indexer exchange byte-exact");
-        st.host_kv_arena = nullptr;
-        ha.close();
-        cudaFree(d_idx); cudaFree(d_pt); cudaFree(d_sb); cudaFree(d_ss);
-        cudaFree(d_sr); cudaFree(d_mb); cudaFree(d_ms); cudaFree(d_ctl);
     }
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

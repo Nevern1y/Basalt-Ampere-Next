@@ -7,13 +7,13 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 
 namespace basalt::prefill::mmq {
 
 /// This build has the MMQ path (the ggml sources were available to the build).
 bool built();
-/// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, the K-quants Q2_K to Q6_K, and Q5_0 / Q5_1 / Q8_0).
+/// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, MXFP4, the K-quants Q2_K to Q6_K, and Q5_0 / Q5_1 / Q8_0), and
+/// MXFP8 (type 46) on prefill/moe_mxfp8.hpp's FP8 block-scaled GEMM: its activations are MXFP8 planes in the same buffers.
 bool supported(int ggml_type);
 /// `supported`, and on every visible GPU llama.cpp's MMQ has a tile for this type and a weight matrix of
 /// `w_rows` rows that fits the card's shared memory - the same test its tile choice makes, which aborts the process
@@ -49,6 +49,7 @@ void gather_q8(const void* xq, int64_t src_rows, const int32_t* ids, void* dst, 
 /// dst rows of the same indices (`ld_dst` floats apart, via `ids`: dst row = ids[row], an identity table works).
 /// `total_rows`: the rows of xq; `max_rows`: the most rows one expert has (the launch grid).
 struct Product {
+    /// MXFP4: every expert's matrix starts at a multiple of 8 bytes, here and through `w_ptrs`.
     const void* w = nullptr;
     int type = -1;
     int64_t w_rows = 0, w_cols = 0;
@@ -64,6 +65,13 @@ struct Product {
     int64_t opt_rows = 0;
     /// Optional device array of `n` weight matrix pointers (one per expert); when set, overrides `w` + `expert_bytes`.
     const void* const* w_ptrs = nullptr;
+    /// MXFP4 only: the squared ReLU of the outputs under the soft clamp `relu2_cap`, relu(cap tanh(y / cap))^2, goes to these
+    /// `total_rows` quantized activation rows (row i of xq to row i) instead of dst.
+    void* relu2_q8 = nullptr;
+    float relu2_cap = 0.0f;
+    /// MXFP4 only: the down matrix uses mxfp4_permute_down_colmajor's layout. The int8 kernel stages and transposes it
+    /// before the same MMA path as the row-major product; other MMQ formats must not set this flag.
+    bool colmajor_w4 = false;
 };
 
 /// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.
@@ -86,8 +94,8 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 /// the card.
 void load(int ggml_type, int64_t w_rows);
 
-/// Upper bound of the stream-k fixup scratch buffer on `device` (-1: current device).
-size_t max_fixup_bytes(int device = -1);
+/// The most matrices one MXFP8 product takes.
+constexpr int kMxfp8Experts = 1024;
 
 /// The launch context (llama.cpp's MMQ keeps a small scratch pool for its stream-k fixup).  One per prompt path.
 class Context {
@@ -96,18 +104,14 @@ public:
     ~Context();
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
-    /// Same upper bound as `max_fixup_bytes` (kept for cross-model adapter compatibility).
-    static size_t fixup_bytes(int device) { return max_fixup_bytes(device); }
-    /// Pre-allocate the stream-k fixup scratch buffer so first prefill never calls late cudaMalloc.
-    /// Returns false on OOM without aborting (launches fall back to zero-scratch xy-tiling).
-    bool reserve(std::string* err = nullptr);
-    bool reserve_fixup() { return reserve(); }
-    /// Expose raw pool allocation test hook (returns nullptr on failure without aborting).
-    bool try_alloc_scratch_for_test(size_t bytes);
+    /// One partial tile per planned SM. Reserve before the first product on a memory-constrained card.
+    static size_t fixup_bytes(int device);
+    bool reserve_fixup();
     void run(const Product& p, void* stream);
 
 private:
     void* ctx_ = nullptr;
+    void* blk_off_ = nullptr;   // MXFP8 products' block plan (kMxfp8Experts + 1 entries)
 };
 
 /// A GGUF-native expert (gate at `gate`, up at `up`, down at `down`, each its GGUF rows) into a group buffer's
@@ -126,12 +130,14 @@ struct GatherGroup {
     const uint8_t* blob[kGatherGroupMax] = {};
     int first = 0, n = 0;
 };
-/// Publish GPU-resident, contiguous gate/up and down matrices as two Product::w_ptrs tables.
-/// The blobs must remain live through both products; neither matrix may need tail padding.
-void group_pointers(const GatherGroup& g, size_t down_off, const void** gu, const void** down, void* stream);
 bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes, size_t down_off, size_t d_bytes,
                          void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream,
                          size_t tail_off = 0, void* tail_dst = nullptr, size_t up_bytes = 0);
+/// The MMQ group's experts [first, n) read in place (Product::w_ptrs): expert q's gate matrix pointer to ptrs[q], its up
+/// matrix's (+up_off) to ptrs[kGatherGroupMax + q] and its down matrix's (+down_off) to ptrs[2 kGatherGroupMax + q], in ONE
+/// launch.  With `tail_dst`, expert q's 16-byte scale tail (at +tail_off in its blob) goes to tail_dst + 16 q.
+void point_group(const GatherGroup& g, size_t up_off, size_t down_off, const void** ptrs, void* stream,
+                 size_t tail_off = 0, void* tail_dst = nullptr);
 /// A the engine-pack Q2_0 expert blob (codes and fp16 scales in separate planes, gate/up rows interleaved) into GGUF
 /// Q2_0 blocks: gate/up [1280, 2560] at `gu_dst` (rows stay interleaved), down [2560, 640] at `d_dst`.  Same values.
 void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream);
@@ -149,6 +155,8 @@ struct SwigluForm {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     const int32_t* row_expert = nullptr;
     size_t tail_stride = 0;
+    // A mixed expert stores the full tail, but only the scaled projections consume their entries.
+    bool scale_gu = true, scale_down = true;
 };
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
             const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {});

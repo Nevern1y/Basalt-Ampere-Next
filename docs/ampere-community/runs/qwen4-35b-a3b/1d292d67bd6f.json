@@ -1,0 +1,39 @@
+{
+  "submitter": "DonGlover",
+  "date": "2026-12-31",
+  "commit": "223fe496f0",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX A5000 Laptop GPU",
+      "vram_gib": 16,
+      "power_w": 115,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 12.5,
+      "sm_mhz": 1815,
+      "mem_mhz": 7001
+    }
+  ],
+  "ram_gib": 127,
+  "cpu": "Intel Xeon W-11855M, 6 cores",
+  "ram_gbps": 42.4,
+  "os": "Windows",
+  "quant": "Q4_K_XL",
+  "kv": "int8",
+  "prefill_16k_tps": 3461.4,
+  "prefill_64k_tps": 3897.0,
+  "decode_tps": 187.4,
+  "decode_conv_tps": 129.1,
+  "decode_struct_tps": 234.1,
+  "decode_prose_tps": 107.1,
+  "accept_conv_pct": 57.9,
+  "accept_struct_pct": 91.8,
+  "accept_prose_pct": 51.2,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Dell laptop, 115 W base TGP plus 15 W Dynamic Boost, Windows 11, prebuilt release zip. Pack: Qwen4-35B-A3B-UD-Q4_K_XL-q8ple.basalt."
+}

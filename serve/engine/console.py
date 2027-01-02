@@ -1,11 +1,13 @@
 """The engine's console lines, sent once the server asks with STATS (src/program/serve/console_stats.hpp), and what
 /slots and /metrics show of them.
 
-    XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,...
+    XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,... <peer>
         the counts of the slot's current or last request run, from its start
-    XMAP <total> <homes> <routed>,...
-        the expert map's sample: one home digit per sampled expert (0 VRAM, 1 peer card, 2 RAM, 3 file) and its
-        lookups since the last XMAP line
+    XMAP <kind> <total> <homes> <routed>,...
+        the map's cells (576, or one per pair when fewer): one home digit per cell (0 VRAM, 1 peer card, 2 RAM,
+        3 file) and its lookups since the last XMAP line.  kind "experts": a cell is a slice of the model's
+        (layer, expert) pairs, its home the slowest tier serving over a quarter of its lookups; kind "weights" (a
+        dense model): a slice of the layers' weight bytes, its home where most of them live, all counts 0
     XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
         decode_tokens=... last=... slots=...
         the decode-gap warnings (src/program/serve/decode_gaps.hpp): the over-bar gap counts by cause, the latest
@@ -27,7 +29,7 @@ STALE_S = 2.5           # no line for this long: no window runs (a prompt read, 
 RATE_MAP_S = 1.0        # the expert map's lookups a second are over about this many seconds of XMAP lines
 DECAY = 0.85            # a sampled expert's recent lookups fade by this much a second
 
-COUNTS = ("windows", "tokens", "hits", "lookups", "offloaded", "files")
+COUNTS = ("windows", "tokens", "hits", "lookups", "offloaded", "files", "peer")
 
 GAP_COUNTS = ("window_gpu", "cpu_offload", "kv", "emit", "idle", "command", "other")
 
@@ -38,24 +40,29 @@ def parse_xslot(line: str) -> tuple[int, dict] | None:
     if len(f) < 9 or f[0] != "XSLOT":
         return None
     try:
-        counts = dict(zip(COUNTS, (int(x) for x in f[2:8])))
+        counts = dict(zip(COUNTS, (int(x) for x in f[2:8])), peer=int(f[9]) if len(f) > 9 else 0)
         accept = [] if f[8] == "-" else [tuple(int(v) for v in p.split("/")) for p in f[8].split(",")]
         return int(f[1]), {**counts, "accept": accept}
     except ValueError:
         return None
 
 
-def parse_xmap(line: str) -> tuple[int, list[int], list[int]] | None:
-    """An XMAP line as (total, homes, routed); None when it is not one."""
+MAP_KINDS = ("experts", "weights")
+
+
+def parse_xmap(line: str) -> tuple[str, int, list[int], list[int]] | None:
+    """An XMAP line as (kind, total, homes, routed); None when it is not one.  The kind is "experts" (total pairs,
+    routed their lookups) or "weights" (a dense model: total bytes of its layers, routed all 0)."""
     f = line.split()
-    if len(f) < 4 or f[0] != "XMAP":
+    if len(f) < 5 or f[0] != "XMAP" or f[1] not in MAP_KINDS:
         return None
     try:
-        homes = [int(c) for c in f[2]]
-        routed = [int(x) for x in f[3].split(",")]
+        homes = [int(c) for c in f[3]]
+        routed = [int(x) for x in f[4].split(",")]
+        total = int(f[2])
     except ValueError:
         return None
-    return (int(f[1]), homes, routed) if len(homes) == len(routed) else None
+    return (f[1], total, homes, routed) if len(homes) == len(routed) else None
 
 
 def parse_xgap(line: str) -> dict | None:
@@ -112,7 +119,7 @@ class ConsoleLines:
         self.per_s: dict[int, collections.deque] = {}       # slot -> (second, d tokens, d windows)
         self.map: dict | None = None
         self.gap: tuple[dict, float] | None = None       # the latest XGAP and the time it was received
-        self._expert_totals = {"vram": 0, "peer": 0, "ram": 0, "ssd": 0}
+        self._expert_totals = {"vram": 0, "peer": 0, "bus": 0, "ram": 0, "ssd": 0}
         self._has_expert_lookups = False
         self._accept_pos: list[list[int]] = []           # [accepted, offered] per 0-based draft position
 
@@ -154,7 +161,9 @@ class ConsoleLines:
                 miss = max(0, d["lookups"] - d["hits"])
                 ssd = min(d["files"], miss)
                 self._expert_totals["vram"] += d["hits"]
-                self._expert_totals["peer"] += d["offloaded"]
+                peer = min(d["peer"], d["offloaded"])
+                self._expert_totals["peer"] += peer
+                self._expert_totals["bus"] += d["offloaded"] - peer
                 self._expert_totals["ssd"] += ssd
                 self._expert_totals["ram"] += max(0, miss - ssd)
             acc = c.get("accept") or ()
@@ -174,7 +183,7 @@ class ConsoleLines:
                 else:
                     q.append((sec, d["tokens"], d["windows"]))
 
-    def _map(self, total: int, homes: list[int], routed: list[int], now: float) -> None:
+    def _map(self, kind: str, total: int, homes: list[int], routed: list[int], now: float) -> None:
         with self.lock:
             m = self.map
             if m is None or len(m["recent"]) != len(routed):
@@ -185,7 +194,7 @@ class ConsoleLines:
                 recent = [r * k for r in m["recent"]]
             lines = m["lines"] if m is not None and len(m["recent"]) == len(routed) else collections.deque(maxlen=16)
             lines.append((now, dt, routed))
-            self.map = {"t": now, "total": total, "homes": homes, "lines": lines,
+            self.map = {"t": now, "kind": kind, "total": total, "homes": homes, "lines": lines,
                         "recent": [r + n for r, n in zip(recent, routed)]}
 
     def slot(self, b: int, since: float | None = None) -> dict:
@@ -221,17 +230,20 @@ class ConsoleLines:
         if routed <= 0:
             return None                         # a dense model, or no window yet
         cpu = c["lookups"] - c["hits"]
-        out = {"vram": round(c["hits"] / routed, 3), "peer": round(c["offloaded"] / routed, 3),
-               "cpu": round(cpu / routed, 3), "lookups_s": None, "peer_s": None, "ram_s": None}
+        peer = min(c["peer"], c["offloaded"])          # the second card's own; the rest of `offloaded` crossed a bus
+        out = {"vram": round(c["hits"] / routed, 3), "peer": round(peer / routed, 3),
+               "bus": round((c["offloaded"] - peer) / routed, 3), "cpu": round(cpu / routed, 3),
+               "lookups_s": None, "peer_s": None, "bus_s": None, "ram_s": None}
         recent = [(t, d) for t, d in deltas if now - t <= RATE_SPAN_S]
         if deltas and now - deltas[-1][0] > STALE_S:
-            out.update(lookups_s=0, peer_s=0, ram_s=0)          # the slot's windows stopped
+            out.update(lookups_s=0, peer_s=0, bus_s=0, ram_s=0)          # the slot's windows stopped
         elif len(recent) >= 2:
             span = recent[-1][0] - recent[0][0]
             if span > 0:
-                d = {k: sum(x[1][k] for x in recent[1:]) for k in ("hits", "lookups", "offloaded")}
-                out.update(lookups_s=round((d["lookups"] + d["offloaded"]) / span),
-                           peer_s=round(d["offloaded"] / span), ram_s=round((d["lookups"] - d["hits"]) / span))
+                d = {k: sum(x[1][k] for x in recent[1:]) for k in ("hits", "lookups", "offloaded", "peer")}
+                peer_d = min(d["peer"], d["offloaded"])
+                out.update(lookups_s=round((d["lookups"] + d["offloaded"]) / span), peer_s=round(peer_d / span),
+                           bus_s=round((d["offloaded"] - peer_d) / span), ram_s=round((d["lookups"] - d["hits"]) / span))
         return out
 
     def expert_map(self) -> dict | None:
@@ -242,7 +254,7 @@ class ConsoleLines:
             m = self.map
             if m is None:
                 return None
-            t_map, total, homes, recent = m["t"], m["total"], list(m["homes"]), list(m["recent"])
+            t_map, kind, total, homes, recent = m["t"], m["kind"], m["total"], list(m["homes"]), list(m["recent"])
             lines = list(m["lines"])
         age = max(0.0, now - t_map)
         k = DECAY ** age
@@ -255,7 +267,7 @@ class ConsoleLines:
                     break
                 span += dt
                 sums = [a + n for a, n in zip(sums, routed)]
-        return {"total": total, "window_s": 1, "tier": homes,
+        return {"kind": kind, "total": total, "window_s": 1, "tier": homes,
                 "routed": [round(n / span, 2) if span > 0 else 0 for n in sums],
                 "recent": [round(r * k, 2) for r in recent]}
 
@@ -302,11 +314,8 @@ def parse_cards(words) -> dict[str, dict]:
         if len(f) != 5:
             continue
         try:
-            bus = norm_bus(f[0])
-            if not bus or not all(v.isdecimal() for v in (f[1], f[3])) or (f[4] != "-" and not f[4].isdecimal()):
-                continue
-            out[bus] = {"expert_slots": int(f[1]), "h2d_gbps": None if f[2] == "-" else float(f[2]),
-                        "experts": int(f[3]) << 20, "kv": None if f[4] == "-" else int(f[4]) << 20}
+            out[norm_bus(f[0])] = {"expert_slots": int(f[1]), "h2d_gbps": None if f[2] == "-" else float(f[2]),
+                                   "experts": int(f[3]) << 20, "kv": None if f[4] == "-" else int(f[4]) << 20}
         except ValueError:
             continue
     return out
@@ -346,11 +355,6 @@ def engine_facts(info: dict) -> tuple[dict, list[list[int]]]:
     """Takes the per-card and CPU words out of the engine's INFO facts; with cards, the engine's expert slots are
     their sum, the one count every view shows."""
     cards = parse_cards(info.pop("cards", None))
-    for entry in str(info.pop("local_mib", None) or "").split(";"):
-        address, _, value = entry.partition("/")
-        card = cards.get(norm_bus(address))
-        if card and value.isdecimal():
-            card["local"] = int(value) << 20
     for bus, slots in parse_peer_slots(info.pop("peer_slots", None)).items():
         if bus in cards:
             cards[bus]["peer_slots"] = slots
@@ -361,9 +365,9 @@ def engine_facts(info: dict) -> tuple[dict, list[list[int]]]:
 
 
 def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[list[int]]) -> dict:
-    """Join engine allocations to machine telemetry by PCI address, not device order.
-    NVML and the placement reports are asynchronous. Omit impossible breakdowns
-    rather than making up a smaller allocation or a negative remainder."""
+    """The sampler's reading with what needs the engine: each card's experts, measured link and VRAM split (the expert
+    slots, the KV cache when the engine says, and the rest of what is in use: weights, workspaces, other processes), the
+    load of each L3 group of processors (a CCD), and used RAM split into the engine's expert tier and the rest."""
     hw = dict(now)
     bus = {g.get("index"): norm_bus(g.get("bus")) for g in static.get("gpus") or []}
     gpus = []
@@ -371,14 +375,8 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
         c = cards.get(bus.get(g.get("index")), {})
         used, parts = g.get("mem_used"), None
         if c and isinstance(used, int):
-            known = c["experts"] + (c["kv"] or 0)
-            local = c.get("local")
-            if not known <= used <= (g.get("mem_total") or used):
-                c = {}
-            else:
-                parts = {"experts": c["experts"], "kv": c["kv"], "other": used - known}
-                if local is not None and known <= local <= used:
-                    parts.update(engine=local - known, other=used - local)
+            kv = c["kv"] or 0
+            parts = {"experts": c["experts"], "kv": c["kv"], "other": max(0, used - c["experts"] - kv)}
         gpu = {**g, "expert_slots": c.get("expert_slots"), "h2d_gbps": c.get("h2d_gbps"), "vram_parts": parts}
         if "peer_slots" in c:
             gpu["peer_slots"] = c["peer_slots"]
@@ -391,11 +389,7 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
         hw["cpu_ccd"] = [round(sum(v) / len(v), 1) if v else None for v in loads]
     cached, used = hw.pop("ram_cached", None), hw.get("ram_used")
     hw["ram_parts"] = None
-    if isinstance(used, int) and (isinstance(cached, int) or "ram_experts_mib" in info or "ram_kv_mib" in info):
-        experts = int(info.get("ram_experts_mib") or 0) << 20
-        kv = int(info.get("ram_kv_mib") or 0) << 20
-        if min(experts, kv) >= 0 and experts + kv <= used:
-            hw["ram_parts"] = {"experts": experts, "page_cache": cached, "other": used - experts - kv}
-            if "ram_kv_mib" in info:
-                hw["ram_parts"]["kv"] = kv
+    if isinstance(cached, int) and isinstance(used, int):
+        experts = min(used, int(info.get("ram_experts_mib") or 0) << 20)
+        hw["ram_parts"] = {"experts": experts, "page_cache": cached, "other": used - experts}
     return hw

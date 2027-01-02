@@ -10,8 +10,9 @@ import threading
 
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'deps'), str(ROOT / 'tools')]
-from serve.config import SCENARIOS, config_name, option_words, read_config, server_options
-from serve.local import Problem
+from serve import adapters
+from serve.config import config_dir, config_name, option_words, read_config
+from serve.local import KV_FORMATS, SCENARIOS, Problem, resident
 from serve.local.catalog import RUNNERS, plan, runner, select
 
 
@@ -32,8 +33,8 @@ def _configured(parser, args, overrides):
     matches = [e for e in entries if not args.entry or e.get('alias') == args.entry]
     if len(matches) != 1:
         raise ValueError('Choose one configured alias with --entry, or use basalt serve for native multi-model routing')
-    known = server_options(parser)
-    base = args.config.resolve().parent
+    known = {flag[2:]: action for action in parser._actions for flag in action.option_strings if flag.startswith('--')}
+    base = config_dir(str(args.config))
     argv = []
     merged = {}
     for where, section in [('server', raw.get('server', {})), ('engine', raw.get('engine', {})), ('models', matches[0])]:
@@ -45,7 +46,7 @@ def _configured(parser, args, overrides):
                 continue
             if (name not in known or name in ('install', 'examples', 'repo', 'download', 'allow-downloads', 'revision',
                     'engine-bin', 'components', 'state', 'download-dir', 'entry', 'inspect', 'plan', 'json', 'library')
-                    or (where == 'server') != (name == 'port') or (name in ('alias', 'model') and where != 'models')
+                    or (where == 'server') != (name == 'port') or (name in ('alias', 'model', 'adapter') and where != 'models')
                     or (name == 'artifact' and where == 'engine')):
                 raise ValueError(f'{where}.{key} is not a launcher option; use basalt serve --config for native server settings')
             merged[name] = (where, key, value)
@@ -54,6 +55,10 @@ def _configured(parser, args, overrides):
             if not value:
                 continue
             value = str(base / Path(value).expanduser())
+        if name == 'adapter':
+            words, _ = adapters.read(f'{where}.{key}', value, base)
+            argv.extend(words)
+            continue
         if name == 'vision' and value == 'dynamic':
             value = 'on'
         if name == 'vision' and value in ('on', 'auto'):
@@ -74,39 +79,24 @@ def arguments(argv=None):
                         help='Use fixed costs instead of live timings. Match resources across runs.')
     parser.add_argument('--model', default=os.environ.get('BASALT_MODEL'), help='local file or directory (no network)')
     parser.add_argument('--alias', default=os.environ.get('BASALT_ALIAS'), help='API model alias; default: pack metadata name')
-    parser.add_argument('--expert-profile', default=os.environ.get('BASALT_EXPERT_PROFILE', ''), help='optional profile; default: matching shipped profile')
+    parser.add_argument('--expert-profile', default=os.environ.get('BASALT_EXPERT_PROFILE', ''), help='optional profile; default: engine selection')
     parser.add_argument('--gpu', default=os.environ.get('BASALT_GPU'), help='0, 1,0, all or cpu; default depends on backend')
-    parser.add_argument('--vram-tier', default=os.environ.get('BASALT_VRAM_TIER', 'auto'),
-                        help='auto, or a lower planning capacity in GiB; does not emulate hardware')
-    for key in ('kv-resident', 'spec', 'vram-reserve-mib', 'min-free-vram-mib', 'min-free-ram-gib', 'ram-reserve-mib', 'pool-workers', 'port'):
+    parser.add_argument('--no-ui', action='store_true', help='Serve API routes only')
+    parser.add_argument('--adapter', action='append', default=[], help='Native LoRA or control vector, FILE[,options]')
+    parser.add_argument('--kv-resident', type=resident, default=os.environ.get('BASALT_KV_RESIDENT'))
+    for key in ('spec', 'vram-reserve-mib', 'min-free-vram-mib', 'min-free-ram-gib', 'ram-reserve-mib', 'pool-workers', 'port'):
         parser.add_argument('--' + key, type=int, default=os.environ.get('BASALT_' + key.upper().replace('-', '_')))
     parser.add_argument('--resident-budget-gib', type=float,
                         default=os.environ.get('BASALT_RESIDENT_BUDGET_GIB'),
                         help='cap RAM expert tier at N GiB (hottest first, native Basalt only)')
-    parser.add_argument('--max-context', type=int, default=os.environ.get('BASALT_MAX_CONTEXT', '0'), help='0: size for this pack and available memory')
-    parser.add_argument('--kv', choices=('fp16', 'compressed', 'int8', 'fp8', 'nvfp4', 'rotated', 'rotated-lsa', 'fp16-lsa',
-                                         'hybrid-kvarn4', 'hybrid-kvarn4-lsa', 'hybrid-kvarn3-qjl', 'hybrid-kvarn7v6'),
-                        help='Muse / dense Qwen: compressed selects hybrid-kvarn7v6; omit for model default. '
-                             'Rotated KV and sparse attention (-lsa) are approximate.')
-    parser.add_argument('--dense-draft', choices=('auto', 'lookup', 'dflash2'),
-                        help='Muse: choose before loading; auto avoids new target spill, lookup uses no neural weights')
-    parser.add_argument('--dense-prefill', choices=('fp16', 'int8'),
-                        help='All-ATX prompt gate/up only; int8 is approximate, decode stays A16')
-    parser.add_argument('--atx-activations', choices=('fp16', 'int8'),
-                        help='Muse Glimmer ATX activations (default: fp16; int8 may change the output)')
+    parser.add_argument('--max-context', type=int, default=os.environ.get('BASALT_MAX_CONTEXT', '0'), help='0: scenario limit within the native memory plan')
+    parser.add_argument('--kv', choices=KV_FORMATS, default=os.environ.get('BASALT_KV'),
+                        help='Native model profile; compressed selects K7/V6. Omit for the model default.')
     parser.add_argument('--vision', choices=('auto', 'on', 'off'), default=os.environ.get('BASALT_VISION', 'auto'))
     parser.add_argument('--adapt-swaps', type=int, help='manual expert migration limit per base round, 0 disables swaps')
     parser.add_argument('--max-running', type=int, help='requested GPU sessions; the loader checks available memory')
-    parser.add_argument('--dm-a3b', action='store_true')
-    parser.add_argument('--queue-cost', action=argparse.BooleanOptionalAction, default=None,
-                        help='Balance CPU and PCIe work. --no-queue-cost keeps the original placement rule.')
-    parser.add_argument('--vram-value', action='store_true', help='rank expert swaps by saved service time')
-    parser.add_argument('--q8-index', action='store_true', help='indexed Q8_0 candidates and adaptive verification length')
-    parser.add_argument('--scenario', choices=SCENARIOS,
-                        default=os.environ.get('BASALT_SCENARIO', 'agent'),
-                        help='resource profile; limits adapt to total and available RAM')
-    parser.add_argument('--ampere-top8', action='store_true', help='use the experimental 256-expert CUDA warp reduction')
-    parser.add_argument('--no-branch-cache', action='store_true', help='keep turn/root checkpoints only')
+    parser.add_argument('--scenario', choices=SCENARIOS, default=os.environ.get('BASALT_SCENARIO', 'agent'),
+                        help='Default context when --max-context is omitted')
     parser.add_argument('--short-read', default=os.environ.get('BASALT_SHORT_READ'),
                         help='auto or a fixed text threshold in tokens (0 disables verify reads)')
     parser.add_argument('--backend', choices=['auto', *RUNNERS.values()], default='auto')
@@ -137,8 +127,10 @@ def arguments(argv=None):
             parser.error(str(exc))
     elif args.entry:
         parser.error('--entry requires --config')
-    if args.kv == 'compressed':
-        args.kv = 'hybrid-kvarn7v6'
+    if args.spec is not None and args.spec < 0:
+        parser.error('--spec cannot be negative')
+    if args.no_ui and not args.model and not (args.repo or args.examples or args.install):
+        parser.error('--no-ui requires --model')
     if args.vram_reserve_mib is not None and args.vram_reserve_mib < 0:
         parser.error('--vram-reserve-mib cannot be negative')
     if (args.repo or args.examples or args.install) and args.inspect:
@@ -155,12 +147,10 @@ def arguments(argv=None):
         parser.error('--adapt-swaps must be a nonnegative base round size')
     if args.max_running is not None and not 1 <= args.max_running <= 64:
         parser.error('--max-running must be 1..64')
-    if args.reproducible and (args.queue_cost or args.vram_value):
-        parser.error('--reproducible cannot be used with --queue-cost or --vram-value')
+
     if args.port is not None and not 1 <= args.port <= 65535:
         parser.error('--port must be 1..65535')
-    if args.vram_tier != 'auto' and (not args.vram_tier.isdecimal() or int(args.vram_tier) < 1):
-        parser.error('--vram-tier must be auto or a positive capacity in GiB')
+
     if args.short_read not in (None, 'auto'):
         if not args.short_read:
             parser.error('--short-read needs a threshold or auto')
@@ -168,8 +158,7 @@ def arguments(argv=None):
         if (not args.short_read.isascii() or not args.short_read.isdecimal() or len(rows) > 10 or int(rows) > 2**31 - 1):
             parser.error('--short-read must be auto or a nonnegative token count up to 2147483647')
         args.short_read = rows
-    if args.dm_a3b and (args.queue_cost or args.vram_value):
-        parser.error('host expert scheduling requires device planning off')
+
     if args.plan and args.inspect:
         parser.error('choose --plan or --inspect')
     if args.download and not (args.repo and args.revision and args.artifact):
@@ -245,7 +234,8 @@ def _serve(args, selection):
                 client.close()
             return dict(status='registered', loaded=False, plan=selection.facts)
         threading.Thread(target=manager.idle, name='worker-idle', daemon=True).start()
-        print(f'Basalt Ampere Next  http://127.0.0.1:{port}/library  API: http://127.0.0.1:{port}/v1', flush=True)
+        ui = '' if args.no_ui else f'http://127.0.0.1:{port}/library  '
+        print(f'Basalt Ampere Next  {ui}API: http://127.0.0.1:{port}/v1', flush=True)
         if selection:
             print(f"{selection.args.alias} | {selection.backend} | context {selection.facts['context']} | first request loads weights", flush=True)
         while not stop.wait(.5):
@@ -267,6 +257,8 @@ def run(args):
         return result or {'installed': args.install}
     if args.repo:
         return _remote(args)
+    if not args.model and not args.library and not args.plan and not args.inspect:
+        args.download_dir.mkdir(parents=True, exist_ok=True)
     if args.download_dir.is_dir() and not args.library and (args.allow_downloads or not args.model):
         args.library.append(args.download_dir)
     selection = None
@@ -286,7 +278,7 @@ def main():
         if result is not None:
             if args.inspect and not args.json:
                 print('PASS /health /v1/status unloaded')
-            print(json.dumps(result, indent=None if args.json else 2, ensure_ascii=False, default=str))
+            print(json.dumps(result, indent=None if args.json else 2, ensure_ascii=args.json, default=str))
         return 0
     except KeyboardInterrupt:
         return 130

@@ -9,15 +9,6 @@
 
 namespace basalt::prefill {
 
-/// A drafter ring is observed only at a saved prefix and at the part's end. Drop whole chunks that
-/// are overwritten before either point. Never clip a surviving GEMM: its arithmetic stays identical.
-struct DraftTapPlan {
-    int64_t window = 0, checkpoint = 0, end = 0;
-    bool needs(int64_t done) const {
-        return window == 0 || (done <= checkpoint ? checkpoint : end) - done < window;
-    }
-};
-
 /// Rows per hand-off buffer to retain a finite draft window across two buffers; zero means no finite window.
 inline int64_t split_hand_rows(int64_t chunk, int64_t draft_window) {
     return std::max(chunk, draft_window / 2 + draft_window % 2);

@@ -1,7 +1,6 @@
 // src/models/hy4flash/vision_encoder.cpp - see vision_encoder.hpp.
 #include "models/hy4flash/vision_encoder.hpp"
 
-#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/vision/mmproj.hpp"
 
@@ -39,14 +38,6 @@ bool ImageEncoder::stage(const core::FileRange& section, int n_embd, std::string
 // sized for this picture and no smaller than a typical one, so a few pictures of a request share one region
 static int region_tokens(const ImagePlan& plan) { return std::min(std::max(plan.n_merged(), 1024), vision_geometry().max_tokens); }
 
-// Windows (WDDM) does not refuse a cudaMalloc that runs past the free VRAM: the driver backs it with shared system
-// memory, so the region would "succeed" on a card with no room and the picture would page. The free memory is asked
-// first, giving the same refusal Linux's allocator produces. A query that fails leaves the decision to the
-// allocator: never refuse what could not be measured.
-static bool room_for(size_t bytes) {
-    return basalt::core::gpu_room_for(bytes);
-}
-
 size_t ImageEncoder::region_bytes(const ImagePlan& plan) const { return enc_ ? enc_->arena_bytes(region_tokens(plan)) : 0; }
 
 bool ImageEncoder::reserve(const ImagePlan& plan, std::string& err) {
@@ -54,10 +45,6 @@ bool ImageEncoder::reserve(const ImagePlan& plan, std::string& err) {
     cudaGetDevice(&device_);
     const int tokens = region_tokens(plan);
     const size_t bytes = enc_->arena_bytes(tokens);
-    if (!room_for(bytes)) {
-        err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
-        return false;
-    }
     if (cudaMalloc(&region_, bytes) != cudaSuccess) {
         cudaGetLastError();
         region_ = nullptr;

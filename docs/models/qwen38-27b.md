@@ -13,12 +13,8 @@ DFlash 2 block drafter ([z-lab/Qwen3.8-27B-DFlash2](https://huggingface.co/z-lab
 - Output head: QUASAR's BF16 head as FP8 rows (E4M3 codes, an FP32 scale per row), rounded once by the converter.
 - The MTP layer and the block drafter: BF16 projections as Q8_0; at load the block drafter's projections are rounded to
   NVFP4 (drafts only: the target model checks every draft). Vision: the BF16 tower, as stored.
-- The BF16 token embedding stays in page-locked RAM (2.4 GiB). Fully resident weights take 16.0 GiB on the card with
-  the block drafter, 14.0 GiB without it. On one card, projections that do not fit can stream from pinned RAM.
-  Decode reuses idle prompt buffers to avoid repeated transfers. With streamed weights, incoming prompts run between
-  decode rounds, not concurrently with them. Neither the weights nor the requested KV format change.
-- On one GPU, long text prompts can reuse a late chunk after an edit and a middle chunk when two spare checkpoints
-  fit. The turn end keeps its own slot. `--prompt-cache 1` disables these extra saves.
+- The BF16 token embedding stays in page-locked RAM (2.4 GiB); everything else sits on the main card (16.0 GiB with
+  the block drafter, 14.0 GiB without a drafter).
 
 Download it from [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) (`hf download jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt --local-dir models`),
 or build the same file yourself: [model file](../model-file/qwen38-27b.md). NVIDIA's NVFP4 checkpoint converts with the
@@ -34,24 +30,21 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
 
 - **Context:** `--max-context`, default 8,192, up to the model's 262,144; past it with `--rope-scaling yarn --rope-scale F`
   (up to 262,144 x F; [configuration](../configuration/index.md#context-and-kv-cache)), which also changes short prompts'
-  output, so leave it off below 262,144 ([precision](../precision/qwen38-27b.md#context-past-262144)). The KV cache is allocated at start for every slot:
+  output, so leave it off below 262,144 ([precision](../precision/qwen38-27b.md#context-past-262144)).
   `--kv fp16` (default) takes 64 KiB per position over the 16 attention layers, `--kv int8` 33 KiB (int8 codes with an fp16
   scale per 64 values), `--kv nvfp4` 18 KiB (E2M1 codes with an E4M3 scale per 16 values, keys turned by a Hadamard
   transform) and the experimental `--kv k8v5` 29 KiB (Q8_0 K and Q5_1 V, both turned by the Hadamard transform;
   [precision](../precision/qwen38-27b.md)). On a 32 GB card one slot holds about 190K positions in fp16 and the
   full 262,144 in int8. `--kv nvfp4` adds one int8 copy of a layer's positions that prompt chunks read (2 KiB per position
-  of `--max-context`); it and `--kv k8v5` run on one card (a second card in either `gpu-mode` is refused with the reason) and
-  not with `--kv-resident`. The start refuses a context that does not fit and names the free memory.
-- **Experimental dense profiles:** `--kv rotated` uses 32 KiB per target position, a head-wise rotation and
-  mixed FP16/INT8/INT4 cells. `--kv rotated-lsa` adds [bounded value-tile skipping](museglimmer.md#memory).
-  One GPU, no `--kv-resident`, no routed experts. Both can change tokens. MTP's own KV stays FP16.
-  `--kv hybrid-kvarn4` uses a [rotated journal](museglimmer.md#memory) with full attention, 128 FP16 sink
-  positions and at least 4,096 recent positions in FP16. Each sealed 128-position K/V record takes 35,072 bytes
-  per head, including scales. Same restrictions; the GDN state is not quantized.
-  `--kv compressed` requests `--kv hybrid-kvarn7v6` explicitly; omitting `--kv` still selects FP16.
-  K7/V6 keeps the 128-position FP16 sink but stores recent rows in rotated INT8 with
-  an FP16 scale per 32 channels. Older pages use 7-bit keys and 6-bit values (55,552 bytes per head per
-  128 positions). These are experimental full-attention formats. Neither changes the precision of GDN or MTP.
+  of `--max-context`). Both `gpu-mode`s accept `--kv nvfp4`: in `split` each card holds its layers' cells, and in `peer` the
+  stage hands a chunk's cells back whole (1,152 B each). `--kv k8v5` is checked on one card only (its rotated blocks are not
+  part of the prompt split's copies), so a second card is refused in either mode with the reason, and neither format runs
+  with `--kv-resident`.
+- On one card or with a peer, the default **elastic KV pool** maps pages as conversations grow. A split allocates each
+  slot's KV at startup. The engine sizes the pool after allocating the prompt workspace, keeping `--vram-reserve-mib`
+  and a separate 1,024 MiB (1,536 MiB with vision enabled) outside the pool for later allocations. If the pool budget
+  cannot hold one conversation at the requested context, startup reports the required and available amounts.
+  The “free with everything loaded” line reads the device again and may include capacity the pool will back later.
 - **K/V streaming:** `--kv-resident N` (default 0, off) keeps each attention layer's first N positions on the card and the
   rest in page-locked RAM, so a context or slots whose cache does not fit the card still starts. Attention reads every
   position for every token, so each decoded token reads all positions past N over the bus: decode slows with every position
@@ -75,9 +68,9 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   (default drafting, a book's summary, an RTX 5090 at 400 W, interleaved runs): 108 to 122 tok/s at
   131K and 70 to 86 at 250K with `--kv int8`, 107 to 116 at 131K with `--kv fp16`; `--spec 0` at 250K, 44 to 51. The tokens are
   identical.
-- **Slots:** served on one card or with a peer, up to 64 requests run at once with no setting: a slot's cells and recurrent state come
-  from the KV pool while it holds a conversation, beside one conversation of the whole context ([running](../running.md#concurrent-requests);
-  `--max-running` caps them). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
+- **Slots:** one request runs at a time unless `--max-running N` asks for up to 64; served on one card or with a peer, a slot's
+  cells and recurrent state come from the KV pool while it holds a conversation, beside one conversation of the whole context,
+  and the window scratch is sized for N slots ([running](../running.md#concurrent-requests)). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
 - **Cards:** one card by default; a second Blackwell card is `gpu-mode peer` (it reads long prompts) or `split` (it holds the
   later layers). `split` also runs on three to eight cards ([cards](#cards)).
 
@@ -89,16 +82,16 @@ every draft of the block; the draft policy reads each draft's confidence to pick
 token per step. `--suffix-draft N` (default 3, `0` = off)
 also fills a window from an earlier repeat of at least N tokens in the context, where the draft policy expects it to pay.
 Output is exactly plain decoding's: a row's arithmetic does not depend on the window's rows, drafted or not, alone or batched.
-A sampled request without a `seed` draws the block drafter's drafts and keeps them by speculative sampling: its tokens follow the
-model's distribution exactly, and more drafts are kept than the drafter's best guesses would give
+With DFlash 2, a sampled request without a `seed` draws the block drafter's drafts and keeps them by speculative sampling:
+its tokens follow the model's distribution exactly, and more drafts are kept than the drafter's best guesses would give
 ([precision](../precision/qwen38-27b.md#sampling-with-drafts)).
 
 The optional [UBTree drafter](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree) converts with the same `--drafter`
 option ([conversion](../model-file/qwen38-27b.md#ubtree-drafter)). Its trained block has 16 positions and 64 candidates
 per depth. The selector builds a tree of 16 verification nodes by default; `--spec` caps that budget, up to 32.
 A tree consisting of one chain uses the ordinary causal verifier; branches use ancestor-masked attention and recurrent
-state updates. Sampled requests use causal chains; narrow lists without a seed use rejection sampling.
-The draft backbone batches across slots; pending trees verify individually. Tree arithmetic can change rounding and
+state updates. Sampled requests keep a branch where the sampler's own draw at a node picks it.
+The draft backbone batches across slots, and their trees verify in one window. Tree arithmetic can change rounding and
 greedy output ([precision](../precision/qwen38-27b.md#ubtree-verification)).
 
 One RTX 5090 at 475 W, int8 KV, default windows, ABBA followed by BAAB (four cold engine runs per pack,
@@ -128,7 +121,9 @@ warns once.
 | `split` | holds the later layers with their KV cache and recurrent state and runs them in every window and prompt chunk | they do not fit the main card |
 
 Both give the same tokens as one card (greedy, checked at 65,536 context on conversation, struct, prose and a 16,672-token prompt).
-`--kv nvfp4` refuses a second card in either mode, and `--kv-resident` below the context refuses `peer`.
+With `--kv nvfp4` both modes matched one card at 32,768 context on the same four fixtures.
+`--kv-resident` below the context refuses `peer`. A receiving card needs workspace for a full 4,096-row chunk.
+If it runs short, reduce its share with `--gpu-share`.
 
 ## Peer: long prompts on a second card
 
@@ -169,8 +164,8 @@ Three or more cards (up to eight) each hold one band; the residual is handed fro
   fit, layers move onto a card that has room. `gpu-share` and `--diag-gpu-cut` stay as given and are not moved. A part that
   still does not fit is refused with its numbers (lower that card's `gpu-share`, `--max-context` or `--max-running`). Nothing is
   priced: a model that fits one card splits only when you say so.
-- **Checkpoints** do not record which layers each card held. Restoring one after the cut has moved reads each card's GDN state
-  and the drafter rings at the sizes of the old cut, so those bytes are swapped.
+- **A conversation on disk** belongs to the cut that saved it when a drafter is on: under another one its drafter state would lie
+  between other layers' GDN state, so it is not used there and the prompt is read again.
 - **Decode:** each card runs its layers of every window as its own CUDA graph; the residual crosses through page-locked RAM that both
   graphs read and write with kernels, and the main card reads the block drafter's rows of the later layers back. Every product on the
   second card is planned as on the main card, so the output is the main card's alone to the bit, at every window width, with

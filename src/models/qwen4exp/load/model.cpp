@@ -16,7 +16,6 @@ int model(Context& context) {
     basalt::core::LoadProgress::planning();
     basalt::core::ModelGeometry g;   // the model file's metadata sets it below
     int64_t K = 10;
-    int64_t embed_vocab = 248320;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -34,8 +33,10 @@ int model(Context& context) {
                     return 1;
                 }
                 select_shape(g);
+                g.native_dense = o.native_dense;
+                g.hc_bf16 = o.hc_bf16;
+                g.bf16_dense = o.bf16_dense;
                 K = g.n_expert_used;
-                if (const auto d = describe_meta(model_gguf); d.n_vocab > 0) embed_vocab = d.n_vocab;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
                 basalt::log::error("basalt generate", "reading the model's expert shape from %s: %s",
@@ -49,6 +50,9 @@ int model(Context& context) {
         }
         basalt::kernels::rope_scaling_set(rope_cfg);
     }
+    basalt::adapter::Bank adapters;
+    if (const int code = read_adapters(o, *context.split_same, context.tp != nullptr && context.tp->active, *context.multi_gpu, g, adapters)) return code;
+    if (g.adapters != nullptr) context.adapters = &adapters;
     basalt::core::LoadPlan reads;
     std::vector<std::function<bool(std::string&)>> after;
     basalt::core::Loader loader;
@@ -56,6 +60,7 @@ int model(Context& context) {
         // split's stages), before anything is sized there; a tier card's come with its experts, after its slots are sized
         std::vector<int> devices;
         if (*context.multi_gpu) devices = o.gpus.peers();   // (the cut comes later; every card runs a stage)
+        else if (context.tp != nullptr && context.tp->active) devices.push_back(context.tp->dev);
         devices.push_back(0);
         std::sort(devices.begin(), devices.end());
         devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
@@ -72,7 +77,7 @@ int model(Context& context) {
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g.n_embd, embed_vocab, reads, err)) {
+        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err)) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);
@@ -85,17 +90,7 @@ int model(Context& context) {
     }
     // Tensors served from the source tensors are not also loaded into the weight arena.
     std::set<std::string> skip;
-    {
-        if (!basalt::core::NativeDense::served_names(o.native_shards, true, skip, err)) {
-            return fatal_start_error(err);
-        }
-        skip.insert("output.weight");
-        // a PLE key the dense index holds in BF16 stays in the arena
-        if (!basalt::core::NativeDense::keep_unquantized_ple_key(pack_files, skip, err)) {
-            return fatal_start_error(err);
-        }
-        skip.insert("token_embd.weight");
-    }
+    if (!arena_skip(o.native_shards, context.model_file->meta(), pack_files, skip, err)) return fatal_start_error(err);
     std::vector<std::pair<int32_t, int32_t>> profile;
     double peer_hot_share = 0;   // the peer's share of the hot pairs the profile was reordered for (0: none)
     if (!o.expert_profile.empty()) {
@@ -144,6 +139,7 @@ int model(Context& context) {
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     if (!o.expert_profile_save.empty()) profile_loaded = profile;
 
+    if (context.tp != nullptr && context.tp->active) context.tp->g_full = g;
     context.g = &g;
     context.K = &K;
     context.skip = &skip;

@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.util.logbuf import CAPACITY, MAX_LINE, ColorStream, LogBuffer, TeeStream, tail_file
+from serve.tests.support import Tty
 from serve.util.loglevel import LevelReader, engine_line
 
 
@@ -211,16 +212,14 @@ class Tail(unittest.TestCase):
     def test_on_line_reports_exact_byte_offsets(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "events.log"
-            # Bytes, not text: a text-mode write turns each LF into CRLF on Windows, so the byte offsets below
-            # would follow the platform's line ending instead of the contract under test.
-            log.write_bytes(b"before\n")
+            log.write_text("before\n", encoding="utf-8")
             b = LogBuffer()
             seen = []
             threading.Thread(target=tail_file, args=(b, str(log), "eng", 0.02),
                              kwargs={"on_line": lambda text, pos: seen.append((text, pos))}, daemon=True).start()
             time.sleep(0.1)
-            with open(log, "ab") as f:
-                f.write(b"basalt serve: warning: hot\n")
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("basalt serve: warning: hot\n")
             self.wait_for(b, 1)
             self.assertEqual(seen, [("basalt serve: warning: hot", log.stat().st_size)])
 
@@ -252,47 +251,17 @@ class Tail(unittest.TestCase):
             self.wait_for(b, 1)
             self.assertEqual([x["msg"] for x in b.since(0)[0]], ["basalt: system: Linux"])
 
-    def test_tail_file_stops_when_event_set(self):
-        with tempfile.TemporaryDirectory() as d:
-            log = Path(d) / "stop.log"
-            log.write_text("", encoding="utf-8")
-            b = LogBuffer()
-            stop = threading.Event()
-            t = threading.Thread(target=tail_file, args=(b, str(log), "eng", 0.5),
-                                 kwargs={"stop": stop}, daemon=True)
-            t.start()
-            stop.set()
-            t.join(timeout=1.0)
-            self.assertFalse(t.is_alive())
-
-    def test_telemetry_stop_joins_thread(self):
-        from serve.util.telemetry import Telemetry
-
-        class FakeGpu:
-            def ok(self):
-                return False
-
-        tel = Telemetry(gpu_indices=[0], gpu_factory=lambda _i: FakeGpu())
-        self.assertTrue(tel._thread.is_alive())
-        tel.stop(timeout=2.0)
-        self.assertFalse(tel._thread.is_alive())
-
-
-class Tty(io.StringIO):
-    def isatty(self):
-        return True
-
 
 LINES = ("[server] warning: model 76.9 GiB\nbasalt generate: error: boom\n[server] error: refused Host 'x'\n"
          "[server] listening\nbasalt serve: warning: low\nbasalt serve: no error here\n")
 
 
 class Color(unittest.TestCase):
-    def wrapped(self, stream, env=None):
-        with mock.patch.dict(os.environ, env or {}, clear=False):
+    def wrapped(self, stream, env=None, mode="auto"):
+        with mock.patch.dict(os.environ, {"TERM": "xterm", "COLORTERM": "", **(env or {})}, clear=False):
             if env is None:
                 os.environ.pop("NO_COLOR", None)
-            return ColorStream.wrap(stream)
+            return ColorStream.wrap(stream, mode=mode)
 
     def test_plain_off_a_terminal(self):
         out = io.StringIO()
@@ -307,10 +276,20 @@ class Color(unittest.TestCase):
         for ch in LINES:                                 # print() style: pieces, newline apart
             w.write(ch)
         w.flush()
-        y, r, z = "\x1b[33m", "\x1b[31m", "\x1b[0m"
+        y, r, g, z = "\x1b[1;93m", "\x1b[1;91m", "\x1b[90m", "\x1b[0m"
         self.assertEqual(out.getvalue(), f"{y}[server] warning: model 76.9 GiB{z}\n{r}basalt generate: error: boom{z}\n"
-                         f"{r}[server] error: refused Host 'x'{z}\n[server] listening\n{y}basalt serve: warning: low{z}\n"
-                         f"basalt serve: no error here\n")
+                         f"{r}[server] error: refused Host 'x'{z}\n{g}[server]{z} listening\n"
+                         f"{y}basalt serve: warning: low{z}\nbasalt serve: no error here\n")
+
+    def test_the_repeated_prefix_is_dimmed_and_a_painted_line_is_left_alone(self):
+        out = Tty()
+        w = self.wrapped(out)
+        w.write("[server] engine log: /tmp/e.log\n")
+        w.write("\x1b[31mbasalt serve: error: stall\x1b[0m\n")
+        w.write("\x1b[32m[server] s1 done  tg=20\x1b[0m\n")     # the writer's color: green, not dimmed
+        self.assertEqual(out.getvalue(), "\x1b[90m[server]\x1b[0m \x1b[1mengine log:\x1b[0m /tmp/e.log\n"
+                         "\x1b[31mbasalt serve: error: stall\x1b[0m\n"
+                         "\x1b[32m[server] s1 done  tg=20\x1b[0m\n")
 
     def test_no_color_disables(self):
         out = Tty()
@@ -318,6 +297,21 @@ class Color(unittest.TestCase):
 
     def test_empty_no_color_still_colors(self):
         self.assertIsInstance(self.wrapped(Tty(), {"NO_COLOR": ""}), ColorStream)
+
+    def test_on_forces_wrapping_and_off_bypasses(self):
+        out = io.StringIO()
+        w = self.wrapped(out, {"TERM": "dumb", "NO_COLOR": "1"}, mode="on")
+        self.assertIsInstance(w, ColorStream)
+        w.write("[server] warning: x\n")
+        self.assertEqual(out.getvalue(), "\x1b[1;93m[server] warning: x\x1b[0m\n")
+        b = LogBuffer()
+        t = TeeStream(self.wrapped(io.StringIO(), {"NO_COLOR": "1"}, mode="on"), b, "srv")
+        t.write("[server] warning: x\n")
+        self.assertEqual(b.since(0)[0][0]["msg"], "warning: x")
+        tty = Tty()
+        self.assertIs(self.wrapped(tty, mode="off"), tty)
+        with self.assertRaises(ValueError):
+            ColorStream.wrap(io.StringIO(), mode="bogus")
 
     def test_redraw_passes_through_at_once(self):
         out = Tty()

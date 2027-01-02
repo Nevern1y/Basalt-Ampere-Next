@@ -1,39 +1,47 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <thread>
 
 namespace basalt::prefill::detail {
 
-// Single publisher, ordered ring. Cancellation must change the word the reader
-// sleeps on: notifying an unchanged atomic does not unblock atomic::wait.
-class StreamProgress {
-public:
-    void reset() { count_.store(0, std::memory_order_relaxed); }  // after the previous readers have drained
-    void publish(size_t count) {
-        count_.store(count, std::memory_order_release);
-        count_.notify_all();  // staging workers may be waiting for different slots
-    }
-    void cancel() { publish(SIZE_MAX); }
-    bool cancelled() const { return count_.load(std::memory_order_acquire) == SIZE_MAX; }
-    bool reached(size_t count) const { return count_.load(std::memory_order_acquire) >= count; }
-    bool wait_for(size_t count) const {
-        for (;;) {
-            const size_t n = count_.load(std::memory_order_acquire);
-            if (n >= count) return n != SIZE_MAX;
-            count_.wait(n, std::memory_order_relaxed);
-        }
-    }
-private:
-    std::atomic<size_t> count_{0};
-};
+// A fully resident layer has nothing to copy ahead. Its speculative router and host readback can be skipped.
+inline bool needs_route_guess(const int32_t* slots, int64_t layer, int64_t experts) {
+    const auto* first = slots + layer * experts;
+    return std::any_of(first, first + experts, [](int32_t slot) { return slot < 0; });
+}
 
 struct StreamEntry {
     int32_t l, e;
     const uint8_t* blob;
     int job;
     const uint8_t* pdev;
+};
+
+// The issuer publishes each entry after its final slot access, including skipped copies.
+// A failed submission wakes consumers waiting for any later entry in the same group.
+class CopyProgress {
+public:
+    void publish(size_t count) { issued_.store(count, std::memory_order_release); }
+    void fail(const std::string& error) {
+        error_ = error;
+        publish(SIZE_MAX);
+    }
+    bool wait(size_t index, std::string& error) const {
+        size_t n;
+        while ((n = issued_.load(std::memory_order_acquire)) <= index) std::this_thread::yield();
+        if (n != SIZE_MAX) return true;
+        error = error_;
+        return false;
+    }
+
+private:
+    std::atomic<size_t> issued_{0};
+    std::string error_;
 };
 
 class PinnedCopyDecision {
@@ -46,8 +54,9 @@ public:
             layer_ = entry.l;
             counts_ = nullptr;
         }
-        // A reused slot already depends on its previous consumer. Wait there before probing routing.
-        if (!counts_ && slot_live) wait_for_slot();
+        // A reused slot already depends on its previous consumer. Probe its event without blocking the
+        // issuer thread: a still-running consumer falls back to the copy path instead of stalling the host.
+        if (!counts_ && slot_live && !wait_for_slot()) return false;
         if (!counts_ && layer_ <= recorded_layer()) counts_ = ready_counts(layer_);
         return counts_ && counts_[entry.e] == 0;
     }

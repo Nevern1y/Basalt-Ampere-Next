@@ -1,0 +1,39 @@
+{
+  "submitter": "SVWebo",
+  "date": "2026-12-31",
+  "commit": "223fe496f0",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3060",
+      "vram_gib": 12,
+      "power_w": 170,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 24.8,
+      "sm_mhz": 1920,
+      "mem_mhz": 7301
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "12th Gen Intel Core i5-12400, 6 cores",
+  "ram_gbps": 38.8,
+  "os": "Linux",
+  "quant": "Q8_0",
+  "kv": "int8",
+  "prefill_16k_tps": 1541.6,
+  "prefill_64k_tps": 2625.2,
+  "decode_tps": 115.5,
+  "decode_conv_tps": 69.1,
+  "decode_struct_tps": 142.1,
+  "decode_prose_tps": 72.7,
+  "accept_conv_pct": 65.0,
+  "accept_struct_pct": 92.8,
+  "accept_prose_pct": 59.6,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "unsloth UD-Q8_K_XL GGUF with MTP + DFlash2 heads (MTP pack, #55) as .basalt; bench says Q8_0. Pack read from a ZFS dataset with recordsize=16K."
+}

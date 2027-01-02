@@ -1,0 +1,68 @@
+name: pages
+
+on:
+  push:
+    branches: [ampere-sm86]
+    paths:
+      - "docs/index.html"
+      - "docs/bench/**"
+      - "docs/ampere-community/**"
+      - "docs/community/runs/**"
+      - "docs/ampere-benchmarks.md"
+      - "tools/check_benchmarks.py"
+      - "tools/build_ampere_bench_index.py"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0  # --history reads the earlier versions of the run files
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Validate runs and build Ampere + reference benchmark indexes
+        run: |
+          mkdir -p docs/ampere-community/runs docs/ampere-community/ada-ref/runs
+          python3 tools/check_benchmarks.py docs/ampere-community
+          python3 tools/build_ampere_bench_index.py --dir docs/ampere-community --out docs/ampere-community/index.json --release-tags origin --history .
+          python3 tools/check_benchmarks.py docs/ampere-community/ada-ref
+          python3 tools/build_ampere_bench_index.py --dir docs/ampere-community/ada-ref --out docs/ampere-community/ada-index.json
+          python3 tools/build_ampere_bench_index.py --reference-blackwell docs/community --ampere-dir docs/ampere-community --out docs/ampere-community/blackwell-index.json
+          touch docs/.nojekyll
+
+      - name: Configure Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: docs
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

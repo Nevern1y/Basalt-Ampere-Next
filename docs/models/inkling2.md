@@ -23,6 +23,11 @@ block-scaled MXFP8 tensor cores, at level quality ([precision](../precision/inkl
 Build it from the release directory: `tools/convert/convert.py --checkpoint DIR` reads both safetensors files, the quant config,
 the tokenizer and the template, and writes the MX8 form.
 
+The released pack supplies a sampling temperature of `1.0`. Without an override, `top_p=1.0` and `top_k=0` leave both tail
+filters off. If a sampled reply loses coherence after adding a repetition penalty, repeat the same request and seed with
+`repetition_penalty=1.0`. To keep the penalty, try either `top_p=0.95` or `top_k=40`.
+See [sampling defaults](../configuration/sampling.md#the-model-files-defaults).
+
 ## Architecture
 
 The `inkling2` architecture (code in `src/models/inkling2`): 24 physical layers, 2,304 wide, no rotary positions anywhere in
@@ -41,21 +46,31 @@ the text model.
 
 ## Memory
 
+All experts spilled from the main card need physical RAM at load.
+There is no file-backed fallback for that allocation. The GPU plan checks the
+spill against available RAM when known. Basalt tries page-locked RAM first and
+falls back to 4 KiB-aligned pageable RAM if CUDA refuses pinning. Increasing a
+page file adds commit capacity, not physical RAM; freeing VRAM reduces the spill.
+
 - **One card.** The main card holds the weights: 1.10 GiB dense, 14.71 GiB experts, the drafter 0.48 GiB. The token
   embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards: [peer or split](#two-cards).
 - **Context:** `--max-context` from 1,024 to 1,048,576, default 8,192.
 - **Per position:** the 8 full-attention visits keep every position, 32 KiB with `--kv fp16`, 18 KiB with `--kv int8`, 16 KiB
   with `--kv fp8`, or 10 KiB with `--kv nvfp4` (E2M1 codes with an E4M3 scale per 16 channels, keys and queries turned by a
   normalized 128-point Hadamard transform; the 40 fixed-size sliding-window rings stay FP8 at 84.5 MiB total), plus the drafter's
-  full layer (4 KiB fp16, 2.06 KiB int8 with `--kv int8`); the window layers' rings do not grow.
+  full layer (4 KiB fp16 with `--kv fp16`, 2.06 KiB int8 with the others); the window layers' rings do not grow.
 - **What the plan charges beside the experts:** the card's spare (1 GiB, or `--vram-reserve-mib N`, less the image
   encoder's modules), each slot's own buffers, and what the slots share: 768 MiB for the prompt path and the kernels'
   books, the batch-width scratch (128 MiB at a window of 320 rows, scaled down to the rows a lone slot can hold), the
   drafter's tap and the sampler's list, plus a VMM margin of 16 MiB and 2% of the bytes the pool backs, capped at
   128 MiB. Lowering `--vram-reserve-mib` trades the spare for context one for one, and a context refused for want of
   room names the largest one that fits.
+- **Startup reconciliation:** with automatic expert placement on one card, a KV-budget shortfall after mapping the
+  experts triggers up to three replans. Each releases the rejected expert placement, reads free memory again and
+  moves more fixed experts to RAM, retaining the requested context and elastic copies. Exhausted retries, a CUDA
+  error or a cleanup failure refuse startup. Explicit expert caps and multi-card placement do not retry.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
-  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,
+  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into RAM (page-locked, or pageable if pinning fails), just enough,
   and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows
   those experts need to mapped memory, then rings the CPU coordinator. The CPU pool (`--pool-workers`) runs those pairs
   while the card runs the rest. The card takes the CPU's rows only when the completion ticket matches the visit. Visits
@@ -67,12 +82,12 @@ the text model.
   `--max-context 1048576 --kv fp8` keeps every expert on the card. The copies leave the card's spare
   free: 1 GiB at the start, and after a cache grow a counted headroom for what loads later that placement does not
   count. That headroom is a target built from estimates, not a bound: one slot's 16 window graphs at an estimated
-  10 MiB each, a batch's 128 graphs at an estimated 3 MiB each with two slots or more, and 32 MiB for kernels at their
+  10 MiB each, a batch's graphs at an estimated 3 MiB each (16 a slot up to 128, with two slots or more), and 32 MiB for kernels at their
   first launch, over the free VRAM below which the driver pages GPU memory (128 MiB on native Linux, 256 MiB on Windows
-  and WSL2): 320 MiB on native Linux and 448 MiB on Windows and WSL2 with one slot, 704 and 832 MiB with more. Each slot
+  and WSL2): 320 MiB on native Linux and 448 MiB on Windows and WSL2 with one slot; with two or more, 48 MiB more for each slot, 704 and 832 MiB from 8 slots. Each slot
   that takes a conversation beside another one counts its own window graphs (160 MiB) while it holds it, and drops them
   when its conversation leaves the card, so the start's placement does not depend on how many slots it made.
-  `--vram-reserve-mib N` sets both (at least that floor); with the flag they also leave 256 MiB for what loads after
+  `--vram-reserve-mib N` sets both (a smaller value is raised to that floor); with the flag they also leave 256 MiB for what loads after
   them (kernels at their first launch, the windows' graphs), a promotion policy of the flag alone. The flag is a
   load-time promise, not just a runtime floor: the load sizes the sessions and the spill so the card holds the asked
   reserve after loading — the fit check refuses a `--max-context` that cannot leave it room, and a load that still
@@ -168,6 +183,8 @@ small or held back (a desktop, another process).
   - **Exact:** the crossings change no bit: the same tokens and logit rows as one card (a diagnostic with both halves on one card,
     drafting on or off). A second card of another model can round differently, so greedy tokens may part: layers 12 to 23 on an
     RTX 5060 Ti score 0.00304 KLD and 97.70 % top-1 over 100 chunks, level with one card ([precision](../precision/inkling2.md)).
+  A conversation on disk belongs to the cut that saved it (one card is a cut too): under another one its rings would lie in another
+  order, so it is not used there and the prompt is read again.
 - `--diag-gpu-cut L` (diagnostic) forces the cut at layer L.
 - **Pictures and sleep:** a picture borrows its room from the first card's experts; a sleep moves both cards' state.
 
@@ -207,15 +224,17 @@ about 14,100, 13,300, 12,200 and 8,900 tok/s.
 On when the pack has the DSpark drafter. One block pass drafts up to seven tokens: three dense layers over the anchor and seven
 mask rows, reading keys and values made from the target's visits 5, 23 and 41 and its final state, then a recurrent Markov
 head over the target's head (screened through 2-bit copies of its rows). The draft policy picks each window by expected
-tokens per millisecond (`include/basalt/spec/draft_policy.hpp`). `--spec N` caps the window (default 8: the last accepted token
-plus the block); `--spec 1` turns it off. The target checks every draft: output is plain decoding's.
-A window also takes a draft copied from an earlier repeat of at least 3 tokens of the context when the policy expects
-more from it than from the block: a 2,405-token copy prompt decodes 13 % faster. The model takes no `--suffix-draft` flag, so the
-threshold stays 3.
+tokens per millisecond (`include/basalt/spec/draft_policy.hpp`). `--spec N` caps the window (default 16; 8, the last accepted
+token plus the block, with `--suffix-draft 0`). The target checks every draft. Turning drafting off with `--spec 1` frees VRAM and can [change expert placement and greedy output](../precision/inkling2.md#drafting).
+A window also takes a draft copied from an earlier repeat of at least `--suffix-draft` tokens (default 3) of the context when
+the policy expects more from it than from the block: a 2,405-token copy prompt decodes 13 % faster.
 
 ## Parallel slots
 
-A served pack runs up to 64 slots on one card or two (`--max-running N` caps them), each with its own caches, rings and drafter context;
+A served pack runs one request at a time unless `--max-running N` asks for up to 64 slots, on one card or two, each with its own
+caches, rings and drafter context, its batch windows sized for N (16 rows a slot up to 320);
+outside `gpu-mode split`, the slots whose own buffers and the batch's shared ones do not fit beside one conversation of the whole `--max-context`
+(with every expert that must leave in RAM) are not made, and the start log says how many were;
 the forward's scratch, the prompt path and the drafter's tap are one for all of them. A slot's rings come from the KV pool
 while it holds a conversation, so idle slots leave the card to the expert copies. A slot alone drafts as the solo loop does
 (prompt lookup beside the drafter, a long match taking the window, confident drafts continued from the conversation). The busy slots decode together, one pass through the weights of up to 8 rows
@@ -254,8 +273,8 @@ checkerboard (8 x 8 squares of 204 and 153), as the model saw in training; the m
   (`<invoke name="..."><parameter name="...">...</parameter></invoke>`, bare or inside `<tool_call><function_calls>`, with
   or without `string="true"`, or the same parameters under `<functions.name>`) or as a JSON object holding the name and
   the arguments (`{"name": "...", "arguments" | "args": {...}}`, bare or inside `<tool_call>`) when it names one of the
-  request's tools. Tags quoted in code, or naming no tool of the request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), but the arguments it streamed
-  are closed into valid JSON.
+  request's tools. Tags quoted in code, or naming no tool of the request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), and the arguments it streamed
+  stay open.
 
 ## Limits
 

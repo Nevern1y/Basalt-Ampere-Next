@@ -20,22 +20,33 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "basalt/kernels/host_wait.cuh"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/throw.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <stdexcept>
 
 namespace basalt::kernels {
 namespace {
+// The shared expert's per-token gate as its own kernel applied it: a separate IEEE product, never fused into the sum.
+__device__ __forceinline__ float sh_mul(float a, float b) {
+    float d;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    return d;
+}
 __global__ void combine(const float* __restrict__ parts, const float* __restrict__ weights,
                         const float* __restrict__ shared, float* __restrict__ output,
-                        int64_t n_embd, int k) {
+                        int64_t n_embd, int k, const float* __restrict__ sh_gate) {
+    // a programmatic dependent of the experts' last kernel, and the next read's first kernel starts during this one
+    pdl_launch_dependents();
+    pdl_wait();
     // blockIdx.y = the token of a multi-token launch (0 for the single one)
     const int64_t tk = blockIdx.y;
     parts += tk * k * n_embd; weights += tk * k; if (shared) shared += tk * n_embd; output += tk * n_embd;
@@ -45,7 +56,14 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     for (int expert = 1; expert < k; ++expert) {
         sum += parts[int64_t(expert) * n_embd + col] * weights[expert];
     }
-    if (shared) sum += shared[col];
+    if (shared) {
+        if (sh_gate) {
+            const float gt = __fdividef(1.0f, 1.0f + __expf(-sh_gate[tk]));
+            sum += sh_mul(shared[col], gt);
+        } else {
+            sum += shared[col];
+        }
+    }
     output[col] = sum;
 }
 bool valid_span(const void* p, size_t bytes) {
@@ -60,7 +78,7 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream) {
     if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15)
-        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..15 experts");
+        basalt::throw_invalid("native MoE combine requires a stream, positive width and 1..15 experts");
     const size_t row_bytes = size_t(n_embd) * sizeof(float);
     const size_t part_bytes = row_bytes * size_t(k), weight_bytes = size_t(k) * sizeof(float);
     if (!valid_span(parts, part_bytes) || !valid_span(weights, weight_bytes) || !valid_span(output, row_bytes)
@@ -68,41 +86,35 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
             || overlap(output, row_bytes, parts, part_bytes)
             || overlap(output, row_bytes, weights, weight_bytes)
             || (shared && overlap(output, row_bytes, shared, row_bytes)))
-        throw std::invalid_argument("native MoE combine requires aligned spans and disjoint output");
+        basalt::throw_invalid("native MoE combine requires aligned spans and disjoint output");
     combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        parts, weights, shared, output, n_embd, int(k));
+        parts, weights, shared, output, n_embd, int(k), nullptr);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
-                              int64_t n_embd, int64_t k, int n_tok, void* stream) {
+                              int64_t n_embd, int64_t k, int n_tok, void* stream, const float* sh_gate) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
-        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        parts, weights, shared, output, n_embd, int(k));
+        basalt::throw_invalid("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
+    launch_pdl(combine, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0,
+               static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k), sh_gate);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 
 // DEC_MOE: combine's sum with each entry's row read from its tier (dec_moe.hpp), after the tiers this layer
 // uses have landed.  A VRAM row is +0.0 + row as the old path's hit add made it; the sum is combine's.
 namespace {
-// The shared expert's per-token gate as its own kernel applied it: a separate IEEE product, never fused into the sum.
-__device__ __forceinline__ float sh_mul(float a, float b) {
-    float d;
-    asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
-    return d;
-}
 __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                   const DmPlan* __restrict__ plan, const float* __restrict__ weights,
                                   const float* __restrict__ shared, float* __restrict__ output, int64_t n_embd, int k,
                                   const volatile uint32_t* peer_done, const volatile uint32_t* host_flag, uint32_t ring,
-                                  const float* __restrict__ sh_gate) {
+                                  const float* __restrict__ sh_gate, unsigned long long* abort) {
     __shared__ int s_kind[16];
     const int64_t tk = blockIdx.y;
     if (threadIdx.x == 0 && peer_done != nullptr) {
-        if (plan->counts[2] > 0) while (*peer_done < ring) __nanosleep(100);
-        if (plan->counts[3] > 0) while (*host_flag < ring) __nanosleep(100);
+        if (plan->counts[2] > 0) while (doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) < ring) __nanosleep(100);
+        if (plan->counts[3] > 0) host_wait([&] { return doorbell_load_relaxed(host_flag) >= ring; }, abort, 3u, 100u);
         __threadfence_system();
     }
     if (threadIdx.x < k) s_kind[threadIdx.x] = plan->kind[tk * k + threadIdx.x];
@@ -113,7 +125,7 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
     auto row = [&](int j) -> float {
         const int64_t off = (tk * k + j) * n_embd + col;
         const int kd = s_kind[j];
-        if ((unsigned) kd <= 1u) return __fadd_rn(0.0f, parts[off]);   // CUDA0's own and its staged share
+        if ((unsigned) kd <= 1u) return __fadd_rn(0.0f, parts[off]);   // CUDA0's own and its PCIe share
         return __ldcv(kd >= 2 ? peer_rows + off : cpu_rows + off);
     };
     float sum = row(0) * weights[0];
@@ -144,7 +156,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
                                    float* __restrict__ output, int64_t n_embd, int k,
                                    const volatile uint32_t* tag_done = nullptr, uint32_t ring = 0,
                                    const volatile uint32_t* cpu_done = nullptr, unsigned* cpu_seen = nullptr,
-                                   const float* __restrict__ sh_gate = nullptr) {
+                                   const float* __restrict__ sh_gate = nullptr, unsigned long long* abort = nullptr) {
     static_assert(!WAITC || (TAG && !DEP), "the CPU pool's word is waited for inside a plain launch");
     __shared__ int s_kind[16];
     // the next kernel (the hc read) may start its blocks and stage weights while this one waits
@@ -177,7 +189,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
 #pragma unroll
     for (int j = 0; j < KM; ++j) {
         if (j >= k) break;
-        if ((unsigned) s_kind[j] <= 1u)   // CUDA0's own and its staged share
+        if ((unsigned) s_kind[j] <= 1u)   // CUDA0's own and its PCIe share
             v[j] = make_float4(__fadd_rn(0.0f, v[j].x), __fadd_rn(0.0f, v[j].y), __fadd_rn(0.0f, v[j].z),
                                __fadd_rn(0.0f, v[j].w));
         else if (TAG && s_kind[j] >= 2)
@@ -196,7 +208,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
             if (cpu) {
                 st_release_gpu(cpu_seen, ring | 0x80000000u);   // waiting for the pool
-                while (*cpu_done < ring) __nanosleep(64);
+                host_wait([&] { return doorbell_load_relaxed(cpu_done) >= ring; }, abort, 4u);
                 __threadfence_system();
             }
             st_release_gpu(cpu_seen, pmark ? ring | 0x40000000u : ring);   // (pmark: waiting for the peers' rows)
@@ -229,7 +241,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
             bool rel = false;
             while (waiting(v[j])) {
                 if (rel) break;
-                if ((++spins & 63u) == 0u && *tag_done >= ring) { __threadfence_system(); rel = true; }
+                if ((++spins & 63u) == 0u && doorbell_load_relaxed(const_cast<const uint32_t*>(tag_done)) >= ring) { __threadfence_system(); rel = true; }
                 v[j] = __ldcv(src);
             }
             if (spins > 0) {
@@ -265,7 +277,7 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
                      unsigned* cpu_seen, const float* shared_gate) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 ||
         (cpu_done != nullptr && (dep || tag_done == nullptr || cpu_seen == nullptr)))
-        throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
+        basalt::throw_invalid("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
     if (dm_combine4_on() && peer_done_m == nullptr && n_embd % 4 == 0 && k <= 10) {
         cudaLaunchAttribute at[1];
         at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -279,27 +291,28 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         const int ki = int(k);
         const volatile uint32_t* none = nullptr;
         unsigned* nseen = nullptr;
+        unsigned long long* const abort = wait_abort_device_word();
         if (cpu_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
-                                      weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
+                                      weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate, abort);
         else if (dep && tag_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate);
+                                      shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate, abort);
         else if (dep)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate, abort);
         else
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate, abort);
         const auto error = cudaGetLastError();
-        if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+        if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
         return;
     }
     dm_combine_kernel<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
                         static_cast<cudaStream_t>(stream)>>>(parts, peer_rows_m, cpu_rows_m, plan, weights, shared,
                                                              output, n_embd, int(k), peer_done_m, host_flag_m, ring,
-                                                             shared_gate);
+                                                             shared_gate, wait_abort_device_word());
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 }

@@ -7,6 +7,7 @@ elements: string values are written raw, non-string values as JSON (resolved via
 """
 from __future__ import annotations
 
+import io
 import json
 import re
 
@@ -44,8 +45,8 @@ INVOKE_START = "<invoke"
 INVOKE_END = "</invoke>"
 PARAM_START = "<parameter"
 PARAM_END = "</parameter>"
-INVOKE_HEAD = re.compile(r'^<invoke\s+name="([^"]*)">')
-PARAM_HEAD = re.compile(r'^<parameter\s+name="([^"]*)">')
+INVOKE_HEAD = re.compile(r'^<invoke[ \t]+name="([^">\r\n]*)">')
+PARAM_HEAD = re.compile(r'^<parameter[ \t]+name="([^">\r\n]*)">')
 
 REASONING_EFFORTS = ("low", "medium", "high")
 
@@ -64,6 +65,25 @@ def _content_text(content) -> str:
         if isinstance(item, dict) and item.get("type") == "text":
             parts.append(str(item.get("text", "")))
     return "".join(parts)
+
+
+def _head_prefix(s: str, start: str) -> bool:
+    """True when `s` may still grow into `<start name="...">`."""
+    if start.startswith(s):
+        return True
+    if not s.startswith(start) or ">" in s or "\n" in s or "\r" in s:
+        return False
+    rest = s[len(start):]
+    if rest[0] not in " \t":
+        return False
+    attr = rest.lstrip(" \t")
+    if not attr or 'name="'.startswith(attr):
+        return True
+    if not attr.startswith('name="'):
+        return False
+    tail = attr[len('name="'):]
+    q = tail.find('"')
+    return q < 0 or q == len(tail) - 1
 
 
 class Ernie55Template:
@@ -158,9 +178,11 @@ class Ernie55Template:
                     for call in calls:
                         fn = call.get("function") or call
                         body.extend(['<invoke name="', str(fn["name"]), '">'])
-                        arguments = fn.get("arguments", {})
-                        if isinstance(arguments, str):
-                            arguments = json.loads(arguments)
+                        arguments = fn.get("arguments")
+                        if arguments is None:
+                            arguments = {}
+                        elif isinstance(arguments, str):
+                            arguments = json.loads(arguments) if arguments.strip() else {}
                         if not isinstance(arguments, dict):
                             raise TypeError("tool call arguments must be a JSON object or JSON object string")
                         keys = sorted(arguments) if sort_keys else list(arguments)
@@ -201,12 +223,14 @@ class Ernie55Parser:
         self.buf = ""
         self.stream_tools = stream_tools
         self.props = {t.get("name"): frontend._tool_properties(t) for t in tools or [] if isinstance(t, dict)}
+        # the tags read outside a call; no tools offered: a call is text as written
+        self.marks = (THINK, THINK_END, CALL) if tools else (THINK, THINK_END)
         self.sub = "between"            # inside a call block: between | invoke | value
         self.call: ToolCall | None = None
         self.args: dict = {}
         self.first = True
-        self.key, self.schema, self.text_value, self.raw = "", None, False, ""
-        self.calls_seen = False
+        self.key, self.schema, self.text_value, self.raw = "", None, False, io.StringIO()
+        self.block_called = False
 
     def _args(self, out: list, piece: str) -> None:
         if piece and self.stream_tools:
@@ -218,7 +242,7 @@ class Ernie55Parser:
         self.call = None
 
     def _reasoning(self, out: list) -> bool:
-        marks = [(i, tag) for tag in (THINK, THINK_END, CALL) if (i := self.buf.find(tag)) >= 0]
+        marks = [(i, tag) for tag in self.marks if (i := self.buf.find(tag)) >= 0]
         if marks:
             i, tag = min(marks, key=lambda x: x[0])
             if i:
@@ -227,16 +251,16 @@ class Ernie55Parser:
             if tag == THINK_END:
                 self.state = "content"
             elif tag == CALL:
-                self.state = "call"
+                self.state, self.sub, self.block_called = "call", "between", False
             return True
-        keep = frontend.hold_back(self.buf, (THINK, THINK_END, CALL))
+        keep = frontend.hold_back(self.buf, self.marks)
         if len(self.buf) > keep:
             out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
             self.buf = self.buf[len(self.buf) - keep:]
         return False
 
     def _content(self, out: list) -> bool:
-        marks = [(i, tag) for tag in (THINK, THINK_END, CALL) if (i := self.buf.find(tag)) >= 0]
+        marks = [(i, tag) for tag in self.marks if (i := self.buf.find(tag)) >= 0]
         if marks:
             i, tag = min(marks, key=lambda x: x[0])
             if i:
@@ -245,9 +269,9 @@ class Ernie55Parser:
             if tag == THINK:
                 self.state = "reasoning"
             elif tag == CALL:
-                self.state = "call"
+                self.state, self.sub, self.block_called = "call", "between", False
             return True
-        keep = frontend.hold_back(self.buf, (THINK, THINK_END, CALL))
+        keep = frontend.hold_back(self.buf, self.marks)
         if len(self.buf) > keep:
             out.append(Event("content", self.buf[:len(self.buf) - keep]))
             self.buf = self.buf[len(self.buf) - keep:]
@@ -257,25 +281,23 @@ class Ernie55Parser:
         if self.sub == "between":
             s = self.buf.lstrip()
             if s.startswith(CALL_END):
-                self.buf, self.state, self.calls_seen = s[len(CALL_END):], "content", True
+                self.buf, self.state = s[len(CALL_END):], "content"
                 return True
             m = INVOKE_HEAD.match(s)
             if m:
                 self.call = ToolCall(name=m.group(1), arguments={})
-                self.args, self.first, self.sub = {}, True, "invoke"
+                self.args, self.first, self.sub, self.block_called = {}, True, "invoke", True
                 self.buf = s[m.end():]
                 if self.stream_tools:
                     out.append(Event("tool_start", call=self.call))
                 self._args(out, "{")
                 return True
-            if s and not (
-                CALL_END.startswith(s)
-                or INVOKE_START.startswith(s)
-                or (s.startswith(INVOKE_START) and ">" not in s)
-            ):
-                out.append(Event("content", CALL))
-                self.state, self.calls_seen = "content", True
-                self.sub = "between"
+            if s and not (CALL_END.startswith(s) or _head_prefix(s, INVOKE_START)):
+                if not self.block_called:
+                    out.append(Event("content", CALL))
+                else:
+                    self.buf = s
+                self.state, self.sub = "content", "between"
                 return True
             return False
 
@@ -285,26 +307,38 @@ class Ernie55Parser:
                 self.buf, self.sub = s[len(INVOKE_END):], "between"
                 self._end_call(out)
                 return True
+            if s.startswith(CALL_END):
+                self._end_call(out)
+                self.buf, self.state, self.sub = s[len(CALL_END):], "content", "between"
+                return True
             m = PARAM_HEAD.match(s)
             if m:
                 self.key = m.group(1)
                 self.schema = self.props.get(self.call.name, {}).get(self.key)
                 text, null = frontend._text_kinds(self.schema)
                 self.text_value = text and not null
-                self.raw = ""
+                self.raw = io.StringIO()
                 self._args(out, ("" if self.first else ",") + json.dumps(self.key, ensure_ascii=False) + ":")
                 self.first = False
                 if self.text_value:
                     self._args(out, '"')
                 self.buf, self.sub = s[m.end():], "value"
                 return True
-            return False
+            if not s or INVOKE_END.startswith(s) or CALL_END.startswith(s) or _head_prefix(s, PARAM_START):
+                return False
+            # Malformed tag or unexpected text inside an invoke: drop the call, its arguments stay open, and recover
+            self.call = None
+            if INVOKE_HEAD.match(s) or _head_prefix(s, INVOKE_START):
+                self.buf, self.sub = s, "between"
+                return True
+            self.buf, self.state, self.sub = s, "content", "between"
+            return True
 
         end = self.buf.find(PARAM_END)
         if end >= 0:
             chunk = self.buf[:end]
-            self.raw += chunk
-            self.args[self.key] = frontend._decode_param(self.raw, self.schema)
+            self.raw.write(chunk)
+            self.args[self.key] = frontend._decode_param(self.raw.getvalue(), self.schema)
             if self.text_value:
                 self._args(out, json.dumps(chunk, ensure_ascii=False)[1:-1] + '"')
             else:
@@ -314,7 +348,7 @@ class Ernie55Parser:
 
         keep = frontend.hold_back(self.buf, (PARAM_END,))
         text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
-        self.raw += text
+        self.raw.write(text)
         if self.text_value:
             self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
         return False
@@ -333,18 +367,11 @@ class Ernie55Parser:
                 return out
 
     def finish(self) -> list[Event]:
+        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call" and its arguments stay
+        open."""
         out: list[Event] = []
         if self.state == "call":
-            if self.call is not None:
-                if self.sub == "value":
-                    self.raw += self.buf
-                    if self.text_value:
-                        self._args(out, json.dumps(self.buf, ensure_ascii=False)[1:-1] + '"')
-                    else:
-                        self._args(out, json.dumps(frontend._decode_param(self.raw, self.schema), ensure_ascii=False))
-                self._args(out, "}")
-                self.call = None
-            elif self.buf.strip() and not self.calls_seen:
+            if self.call is None and not self.block_called:
                 out.append(Event("content", CALL + self.buf))
         elif self.buf:
             out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))
@@ -353,8 +380,8 @@ class Ernie55Parser:
 
 
 class Ernie55(Dialect):
+    uses_template_source = False
     name = "ernie55"
-    has_builtin_template = True
     stop_texts = (END, MASK)
     reasoning_close = THINK_END
     forced_call_ends_reply = True

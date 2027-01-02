@@ -411,12 +411,6 @@ void experts_down(const ExpertCall& e, const MoeFinish& f, int rows, void* strea
 /// merge), then experts_finish runs the finish.
 void experts_down_rows(const ExpertCall& e, const MoeFinish& f, int rows, void* stream);
 void experts_finish(const ExpertCall& e, const MoeFinish& f, int rows, void* stream);
-/// Whether the tile kernels take this layer's experts: gate, up and down all NVFP4 or all MXFP8, at the width and
-/// expert width they are built for.  A pack with another layer (a Q8_0 one, say) runs the grouped MMQ kernels and
-/// moe_finish for it.
-bool expert_tile_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept;
-/// The experts' sum of each row with its convolution and residual, for a layer whose layout is not the tile formats.
-void moe_finish(const MoeFinish& a, int rows, void* stream);
 
 // ---- head --------------------------------------------------------------------------------------------------------------
 

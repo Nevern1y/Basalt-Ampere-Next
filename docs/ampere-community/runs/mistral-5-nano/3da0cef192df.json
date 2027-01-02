@@ -1,0 +1,47 @@
+{
+  "submitter": "SpencerGraffunder",
+  "date": "2026-12-28",
+  "commit": "f81bbd5e3f",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 3080",
+      "vram_gib": 20,
+      "power_w": 320,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 8.3,
+      "sm_mhz": 1920,
+      "mem_mhz": 9251
+    },
+    {
+      "name": "RTX 3080",
+      "vram_gib": 20,
+      "power_w": 320,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 8.6,
+      "sm_mhz": 1890,
+      "mem_mhz": 9251
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "Intel Xeon W-3223, 8 cores",
+  "ram_gbps": 50.9,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2640.6,
+  "prefill_64k_tps": 2936.5,
+  "decode_tps": 333.5,
+  "decode_conv_tps": 168.6,
+  "decode_struct_tps": 507.3,
+  "decode_prose_tps": 153.8,
+  "accept_conv_pct": 45.7,
+  "accept_struct_pct": 96.9,
+  "accept_prose_pct": 43.1,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 10.9,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 59375 --kv int8"
+}

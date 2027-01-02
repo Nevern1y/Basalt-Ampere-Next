@@ -1,0 +1,48 @@
+name: ampere-benchmarks
+
+on:
+  pull_request:
+    branches: [ampere-sm86]
+    paths:
+      - "docs/ampere-community/**"
+      - "tools/check_benchmarks.py"
+      - "tools/build_ampere_bench_index.py"
+      - "tools/test_build_ampere_bench_index.py"
+      - ".github/workflows/ampere-benchmarks.yml"
+  push:
+    branches: [ampere-sm86]
+    paths:
+      - "docs/ampere-community/**"
+      - "tools/check_benchmarks.py"
+      - "tools/build_ampere_bench_index.py"
+      - "tools/test_build_ampere_bench_index.py"
+      - ".github/workflows/ampere-benchmarks.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Validate Ampere and Ada reference community runs
+        run: |
+          mkdir -p docs/ampere-community/runs docs/ampere-community/ada-ref/runs
+          python3 tools/check_benchmarks.py docs/ampere-community
+          python3 tools/build_ampere_bench_index.py --dir docs/ampere-community --dry-run
+          python3 tools/check_benchmarks.py docs/ampere-community/ada-ref
+          python3 tools/build_ampere_bench_index.py --dir docs/ampere-community/ada-ref --dry-run
+          python3 tools/build_ampere_bench_index.py --reference-blackwell docs/community --ampere-dir docs/ampere-community --dry-run
+
+      - name: Run index builder unit tests
+        run: python3 -m unittest discover -s tools -p 'test_build_ampere_bench_index.py' -v

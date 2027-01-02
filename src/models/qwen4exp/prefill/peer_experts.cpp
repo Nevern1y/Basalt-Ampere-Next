@@ -6,7 +6,6 @@
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
-#include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -36,6 +35,7 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         x.blob = P.peer->slot_ptr(l, e);
         x.on_peer = true;
         x.tok = src_h + m.off[(size_t) e];
+        if (peer_reduce) x.pair = m.ids_host.data() + m.off[(size_t) e];
         x.n = (int) c;
         x.group = j == 0 || j - g0 == (size_t) MMQ_GROUP || gr + c > P.G;
         if (x.group) {
@@ -44,17 +44,6 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         }
         gr += c;
         ex.push_back(x);
-    }
-    if (fitq_l) {
-        L.raw_fp16_act = true;
-        L.blob_bytes = 0;
-        L.stride = 0;
-        const auto fitq_L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
-        L.products = [fitq_L](const PeerShare::Launch& lv, void* stream) {
-            basalt::kernels::fitq_prefill_group(fitq_L, lv.blobs, lv.n, lv.bounds, lv.tok, lv.rows, lv.max_rows,
-                                                lv.act, true, lv.xq, lv.gu, lv.hq, lv.out, stream);
-        };
-        return P.share->run(L, m.mixed, (int) T, ex, m.Dm + (size_t) rows_local * N, m.cs, err);
     }
     // a group's blobs out of the peer's slots into the MMQ layout of a group buffer (peer_down_at)
     const size_t gub = mmq_gub, gb = mmq_gb, ub = mmq_ub, db = mmq_db, down_at = peer_down_at(mmq_plan());
@@ -76,11 +65,23 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         cudaMemsetAsync(grp + blobs.size() * gub, 0, MMQ_TAIL, (cudaStream_t) stream);
         cudaMemsetAsync(grp_d + blobs.size() * db, 0, MMQ_TAIL, (cudaStream_t) stream);
     };
-    L.act = [native, tail, down_at](const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
+    L.act = [native, tail, down_at, form = experts.scale_form()](const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
         const float* sc = native && tail ? grp_scales((uint8_t*) lv.stage + down_at) + 4 * lv.q0 : nullptr;
-        mmq::swiglu(gu, h, lv.rows, FF, !native, stream, sc, lv.bounds, lv.n);
+        mmq::swiglu(gu, h, lv.rows, FF, !native, stream, sc, lv.bounds, lv.n, form);
     };
-    return P.share->run(L, m.mixed, (int) T, ex, m.Dm + (size_t) rows_local * N, m.cs, err);
+    float* const peer_dst = m.Dm + (size_t) rows_local * N;
+    PeerShare::Reduce red;
+    red.w_main = m.w;
+    red.w_count = T * K;
+    red.acc_dst = peer_dst;
+    if (!P.share->run(L, m.mixed32(T, m.cs), (int) T, ex, peer_dst, m.cs, err, peer_reduce ? &red : nullptr))
+        return false;
+    if (red.active) {
+        peer_acc = peer_dst;
+        peer_lo = (int32_t) rows_local;
+        peer_hi = (int32_t) (rows_local + rows_peer);
+    }
+    return true;
 }
 
 }  // namespace basalt::prefill

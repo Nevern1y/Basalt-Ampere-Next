@@ -1,0 +1,38 @@
+{
+  "submitter": "firetussin",
+  "date": "2026-12-31",
+  "commit": "223fe496f0",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 420,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 25.5,
+      "sm_mhz": 1980,
+      "mem_mhz": 9501
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 9 5900X, 12 cores",
+  "ram_gbps": 43.4,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5159.9,
+  "prefill_64k_tps": 5035.4,
+  "decode_tps": 412.2,
+  "decode_conv_tps": 179.3,
+  "decode_struct_tps": 679.0,
+  "decode_prose_tps": 174.3,
+  "accept_conv_pct": 51.9,
+  "accept_struct_pct": 97.6,
+  "accept_prose_pct": 52.4,
+  "draft_len_conv": 1.7,
+  "draft_len_struct": 15.9,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

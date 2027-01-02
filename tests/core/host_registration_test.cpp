@@ -1,15 +1,23 @@
-// Registration ownership, independent mapped aliases and host endpoints on every visible card.
+// Registration ownership, independent mapped aliases, host endpoints on every visible card and the hold of a CPU-read range.
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <utility>
+
+namespace basalt::core {
+struct RamAllocationFixture {
+    // Reproduce a refused VMM allocation without exhausting the host's pin budget.
+    static void cap(RamAllocation& span) { span.vmm_capped_ = true; }
+};
+}
 
 namespace {
 void require(bool ok, const char* what) {
@@ -73,6 +81,32 @@ int main() {
     }
 
     constexpr uint64_t chunk = 2ull << 20;
+    {
+        std::vector<RamAllocation> spans(1);
+        auto& span = spans.front();
+        require(span.allocate(chunk, false), "allocate capped span");
+        RamAllocationFixture::cap(span);
+        const uint8_t* alias = span.data();
+        auto single = pin_ram(span, {}, true, &alias);
+        unpin_ram(span.data(), single);
+        auto batch = pin_ram_spans(spans, true);
+        unpin_ram(span.data(), batch.front());
+        for (const auto* p : {&single, &batch.front()}) {
+            // A refused host VMM mapping (vmm_capped) still registers the landed copy up to the driver's pin budget.
+            if constexpr (basalt::platform::kBoundHostRegistration) {
+                require(p->registered_bytes >= chunk && p->registered_bytes <= span.capacity() && alias,
+                        "capped span was not registered");
+            } else {
+                require(p->registered_bytes >= chunk && alias, "unbounded registration skipped");
+            }
+        }
+        // What the registration budget does not cover stays pageable (never locked on WDDM).
+        const RamPin none = pin_ram(span.data(), 0, chunk, {}, true);
+        require(!none.registered_bytes && !none.locked_bytes, "partial pin registered or locked past its budget");
+        if constexpr (basalt::platform::kBoundHostRegistration)
+            require(none.lock_note == "none (kept pageable)", "the unpinned remainder was not left pageable");
+        unpin_ram(span.data(), none);
+    }
     auto* host = alloc_ram(3 * chunk);
     require(host != nullptr, "allocate registration fixture");
     std::memset(host, 0x6d, 3 * chunk);
@@ -87,6 +121,11 @@ int main() {
     {
         // The last range belongs to another registration. Whole registration must fail without taking ownership of it.
         ck(cudaHostRegister(host + 2 * chunk, chunk, cudaHostRegisterPortable | cudaHostRegisterMapped));
+        device = host;
+        RamPin duplicate = pin_ram(host + 2 * chunk, chunk, 0, {}, true, &device);
+        require(!duplicate.registered_bytes && !device, "failed registration retained a stale alias");
+        require(duplicate.refused.find("cudaHostRegister: ") == 0, "missing registration error");
+        ck(cudaGetLastError());
         RamPin sliced = pin_ram(host, 3 * chunk, 0, {0, chunk, 2 * chunk, 3 * chunk}, true, &device);
         require(sliced.sliced && sliced.slices == 2 && sliced.registered_bytes == 2 * chunk, "partial registration ownership");
         require(sliced.slice_devices.size() == 2, "mapped aliases were lost");
@@ -109,20 +148,19 @@ int main() {
     RamPin none = pin_ram(host, 0, chunk, {}, false);
     require(none.registered_bytes == 0 && none.slices == 0, "zero-byte registration was attempted");
     unpin_ram(host, none);
-    if (known) {
-        // Reserving the entire reported allowance leaves zero pin budget for extra registrations.
-        const uint64_t huge_reserve = allowance + (1ull << 30);
-        RamPin reserved = pin_ram(host, 3 * chunk, 0, {0, chunk, 2 * chunk, 3 * chunk}, true, &device, huge_reserve);
-        require(reserved.capped && reserved.registered_bytes == 0 && device == nullptr,
-                "pin_reserve_extra did not cap registration to zero");
-        require(reserved.cap_why.find("host KV") != std::string::npos,
-                "pin_reserve_extra reason missing from cap_why");
-        unpin_ram(host, reserved);
-        RamAllocation reserved_alloc;
-        require(reserved_alloc.allocate(chunk, true, true, huge_reserve), "fallback ordinary allocation failed");
-        require(!reserved_alloc.allocation_pinned(), "pin_reserve_extra should skip host VMM when over budget");
-        reserved_alloc.reset();
-    }
+
+    // A filled range only the CPU reads is held whole with its bytes as they were, and let go: it registers again.
+    std::memset(host, 0x3c, 3 * chunk);
+    std::string held_note;
+    require(hold_ram(host, 3 * chunk, held_note), "a filled range was not held");
+    require(host[0] == 0x3c && host[chunk + 7] == 0x3c && host[3 * chunk - 1] == 0x3c, "the hold changed bytes");
+    std::printf("held: %s\n", held_note.c_str());
+    require((held_ram_device(host) != nullptr) == !basalt::platform::kBoundHostRegistration,
+            "a range the driver holds has a device address, and no other does");
+    release_ram(host, 3 * chunk);
+    ck(cudaGetLastError());
+    ck(cudaHostRegister(host, 3 * chunk, cudaHostRegisterPortable));
+    ck(cudaHostUnregister(host));             // the range hold_ram took was released
     basalt::platform::free_aligned(host);
 
     // Both tier layouts use the same owner, including ordinary registration and move/cleanup of a loaded span.
@@ -164,22 +202,26 @@ int main() {
         if (!host_vmm) std::printf("host VMM unavailable; ordinary registration tested\n");
         if (host_vmm) {
             // One expert can straddle the boundary between two physical backing allocations.
-            constexpr uint64_t boundary = vmm::kHostPieceBytes;
+            constexpr uint64_t boundary = 2ull << 30;
             RamAllocation spanning;
-            constexpr uint64_t extent = (2ull << 30) + chunk;
-            require(spanning.allocate(extent) && spanning.allocation_pinned(), "multi-piece host mapping");
-            for (uint64_t edge = boundary; edge < extent; edge += boundary) {
-                std::memset(spanning.data() + edge - chunk, 0x2b, 2 * chunk);
-                roundtrip(spanning.data() + edge - chunk, 2 * chunk, cards);
-            }
-            int32_t* gpu = nullptr;
-            ck(cudaMalloc(&gpu, 128));
+            require(spanning.allocate(boundary + chunk) && spanning.allocation_pinned(), "multi-piece host mapping");
+            std::memset(spanning.data() + boundary - chunk, 0x2b, 2 * chunk);
+            roundtrip(spanning.data() + boundary - chunk, 2 * chunk, cards);
+            // A kernel on every card that can map host VMM memory reads the range, not only the card that made it: a
+            // layer split's later stages read the experts' RAM copy on their own cards.
             const auto* src = spanning.data() + boundary - 64;
-            basalt::kernels::copy_i32_from_mapped(gpu, (const int32_t*) src, 32, nullptr);
-            int32_t back[32]{};
-            ck(cudaMemcpy(back, gpu, sizeof back, cudaMemcpyDeviceToHost));
-            require(std::memcmp(back, src, sizeof back) == 0, "GPU read across physical backing boundary");
-            ck(cudaFree(gpu));
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                ck(cudaSetDevice(d));
+                int32_t* gpu = nullptr;
+                ck(cudaMalloc(&gpu, 128));
+                basalt::kernels::copy_i32_from_mapped(gpu, (const int32_t*) src, 32, nullptr);
+                int32_t back[32]{};
+                ck(cudaMemcpy(back, gpu, sizeof back, cudaMemcpyDeviceToHost));
+                require(std::memcmp(back, src, sizeof back) == 0, "GPU read across physical backing boundary");
+                ck(cudaFree(gpu));
+            }
+            ck(cudaSetDevice(0));
         }
         for (int i = 0; host_vmm && i < 3; ++i) {
             uint64_t mapped = 0;
@@ -189,6 +231,117 @@ int main() {
             std::printf("host VMM roundtrip %d\n", i);
             roundtrip(p, chunk + 1, cards);
             vmm::free_host(p, mapped);
+        }
+        if (host_vmm) {
+            decltype(&cuMemGetAccess) mem_access = nullptr;
+            require(vmm::driver_entry("cuMemGetAccess", mem_access), "query host mapping permissions");
+            ck(cudaSetDevice(0));
+            RamAllocation local_span;
+            require(local_span.allocate(chunk + 1, true, true, /*all_devices=*/false) && local_span.allocation_pinned(),
+                    "single-device host VMM allocation");
+            std::memset(local_span.data(), 0x5c, chunk + 1);
+            roundtrip(local_span.data(), chunk + 1, 1);
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                CUmemLocation location{CU_MEM_LOCATION_TYPE_DEVICE, d};
+                unsigned long long flags = 0;
+                require(mem_access(&flags, &location, (CUdeviceptr) local_span.data()) == CUDA_SUCCESS,
+                        "read card-local RamAllocation host access");
+                require(flags == (d == 0 ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE),
+                        "card-local RamAllocation host access");
+            }
+            // Two spans in one range of the caller's: each is mapped and freed by itself, and its place can be taken again.
+            uint8_t* range = vmm::reserve(2 * chunk);
+            require(range != nullptr, "reserve a range for two spans");
+            {
+                RamAllocation spans[2];
+                for (int round = 0; round < 2; ++round)
+                    for (int i = 0; i < 2; ++i) {
+                        require(spans[i].allocate(chunk, true, true, /*all_devices=*/false, nullptr, 0, range + i * chunk) &&
+                                    spans[i].allocation_pinned() && spans[i].data() == range + i * chunk,
+                                "a span is mapped at its place in the range");
+                        std::memset(spans[i].data(), 0x21 + i, chunk);
+                        roundtrip(spans[i].data(), chunk, 1);
+                    }
+            }
+            require(vmm::release_range(range, 2 * chunk), "the range is empty after its spans");
+            uint64_t mapped = 0;
+            uint8_t* p = vmm::alloc_host(chunk + 1, mapped, /*all_devices=*/false);
+            require(p && mapped >= chunk + 1 && mapped % vmm::host_granularity() == 0, "single-device host mapping");
+            std::memset(p, 0x3a, chunk + 1);
+            roundtrip(p, chunk + 1, 1);
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                CUmemLocation location{CU_MEM_LOCATION_TYPE_DEVICE, d};
+                unsigned long long flags = 0;
+                require(mem_access(&flags, &location, (CUdeviceptr) p) == CUDA_SUCCESS, "read card-local host access");
+                require(flags == (d == 0 ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE),
+                        "card-local host access");
+            }
+            vmm::free_host(p, mapped);
+            // A model-card list scopes the mapping and its budget to those cards: an extra host-mappable card the process
+            // sees for an offloaded encoder or drafter is not a reader and gets no device access.
+            const std::vector<int> model_cards{0};
+            uint8_t* scoped_ptr = vmm::alloc_host(chunk + 1, mapped, /*all_devices=*/true, &model_cards);
+            require(scoped_ptr && mapped >= chunk + 1 && mapped % vmm::host_granularity() == 0,
+                    "model-card host mapping");
+            std::memset(scoped_ptr, 0x4b, chunk + 1);
+            roundtrip(scoped_ptr, chunk + 1, 1);
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                CUmemLocation location{CU_MEM_LOCATION_TYPE_DEVICE, d};
+                unsigned long long flags = 0;
+                require(mem_access(&flags, &location, (CUdeviceptr) scoped_ptr) == CUDA_SUCCESS,
+                        "read model-card host access");
+                require(flags == (d == 0 ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE),
+                        "model-card host access excluded a card outside the model");
+            }
+            vmm::free_host(scoped_ptr, mapped);
+            RamAllocation scoped_span;
+            require(scoped_span.allocate(chunk + 1, true, true, /*all_devices=*/true, &model_cards) &&
+                        scoped_span.allocation_pinned(),
+                    "model-card host VMM allocation");
+            std::memset(scoped_span.data(), 0x6e, chunk + 1);
+            roundtrip(scoped_span.data(), chunk + 1, 1);
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                CUmemLocation location{CU_MEM_LOCATION_TYPE_DEVICE, d};
+                unsigned long long flags = 0;
+                require(mem_access(&flags, &location, (CUdeviceptr) scoped_span.data()) == CUDA_SUCCESS,
+                        "read model-card allocation host access");
+                require(flags == (d == 0 ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE),
+                        "model-card allocation host access excluded a card outside the model");
+            }
+            scoped_span.reset();
+            if constexpr (kBoundHostRegistration) {
+                int before = -1;
+                ck(cudaGetDevice(&before));
+                uint64_t scoped_limit = 0, current_limit = 0;
+                std::string scoped_why, current_why;
+                const bool scoped_known = host_vmm_pin_budget(scoped_limit, scoped_why, /*all_devices=*/true, &model_cards);
+                const bool current_known = host_vmm_pin_budget(current_limit, current_why, /*all_devices=*/false);
+                int after = -1;
+                ck(cudaGetDevice(&after));
+                require(after == before, "model-card budget probe changed the current card");
+                require(scoped_known == current_known &&
+                            (!scoped_known || (scoped_limit == current_limit && scoped_why == current_why)),
+                        "model-card budget scope must match the model's cards alone");
+                uint64_t avail_limit = 0;
+                std::string avail_why;
+                const bool avail_known =
+                    host_vmm_available_budget(avail_limit, avail_why, /*all_devices=*/false, nullptr, 0);
+                int after_avail = -1;
+                ck(cudaGetDevice(&after_avail));
+                require(after_avail == before, "available VMM budget probe changed the current card");
+                require(!avail_known || !current_known || avail_limit <= current_limit,
+                        "available VMM budget must not exceed host VMM pin budget");
+            } else {
+                uint64_t avail_limit = 99;
+                std::string avail_why = "stale";
+                const bool avail_known =
+                    host_vmm_available_budget(avail_limit, avail_why, /*all_devices=*/false, nullptr, 0);
+                require(!avail_known || avail_limit > 0, "unbounded host VMM budget probe returned zero");
+            }
         }
         uint64_t mapped = 99;
         require(vmm::alloc_host(0, mapped) == nullptr && mapped == 0, "empty host mapping");

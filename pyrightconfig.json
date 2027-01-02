@@ -1,6 +1,0 @@
-{
-  "pythonVersion": "3.12",
-  "pythonPlatform": "Windows",
-  "extraPaths": ["tools", "deps"],
-  "exclude": ["build", "bin", "state", "deps", "dist", ".venv"]
-}

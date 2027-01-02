@@ -147,14 +147,6 @@ __global__ void k_assemble(const float* aligned, const float* start, const float
     for (int i = threadIdx.x; i < width; i += blockDim.x) out[(size_t) r * width + i] = src[i];
 }
 
-// Windows (WDDM) does not refuse a cudaMalloc that runs past the free VRAM: the driver backs it with shared system
-// memory, so on a card with no room the allocation "succeeds" and the encoder pages against whatever else lives
-// there instead of refusing. The free memory is asked first, which gives the same refusal Linux's allocator already
-// produces. A query that fails leaves the decision to the allocator: never refuse what could not be measured.
-static bool room_for(size_t bytes) {
-    return basalt::core::gpu_room_for(bytes);
-}
-
 }  // namespace
 
 struct VisionEncoder::Impl {
@@ -180,11 +172,25 @@ struct VisionEncoder::Impl {
         for (void* p : work) cudaFree(p);
     }
 
+    // WDDM may satisfy cudaMalloc by evicting other allocations. Stay within the
+    // resident budget measured before each upload or work-buffer growth.
+    static size_t budget() {
+        if (!basalt::platform::gpu_memory_pages()) return SIZE_MAX;
+        size_t available = 0, total = 0;
+        if (basalt::core::gpu_mem_info(&available, &total) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        return available;
+    }
+    size_t upload_left = 0;
+
     // A failed cudaMalloc stays the thread's last error, which the next launch check would read as its own: it is cleared.
     template <class T>
     T* upload(const basalt::vision::TensorRef* t) {
-        if (!room_for(t->bytes)) return nullptr;
         void* p = nullptr;
+        if (t->bytes > upload_left) return nullptr;
+        upload_left -= t->bytes;
         if (cudaMalloc(&p, t->bytes) != cudaSuccess) {
             cudaGetLastError();
             return nullptr;
@@ -218,6 +224,7 @@ struct VisionEncoder::Impl {
             e = "unexpected projector hyper-parameters";
             return false;
         }
+        upload_left = budget();
         layers = hp.layers;
         proj = hp.proj;
         eps = hp.eps;
@@ -275,7 +282,7 @@ struct VisionEncoder::Impl {
         if (n <= cap && ng <= ng_cap && ntok <= tok_cap) return true;
         const int want = std::max(n, cap), want_ng = std::max(ng, ng_cap), want_tok = std::max(ntok, tok_cap);
         drop_work();
-        if (!room_for(work_bytes(want, want_ng, want_tok))) return false;
+        if (work_bytes(want, want_ng, want_tok) > budget()) return false;
         const size_t N = want;
         const bool ok = alloc(d_rows, N * kVisionPatchValues) && alloc(x, N * E) && alloc(g, N * QKV) && alloc(g2, N * F) &&
                         alloc(q, N * E) && alloc(k, N * E) && alloc(v, N * E) && alloc(ao, N * E) && alloc(S, N * N) &&

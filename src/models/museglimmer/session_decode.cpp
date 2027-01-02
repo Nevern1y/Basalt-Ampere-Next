@@ -4,51 +4,35 @@
 
 namespace basalt::models::museglimmer {
 
-model::Result Session::decode_window(const model::DecodeRequest& r) { return decode(r, false); }
-
-model::Result Session::decode_tail(const model::DecodeRequest& r) {
-    if (r.n_tokens != 1 || tail_pos_ < 0 || r.pos != tail_pos_ || *r.tokens != tail_token_)
-        return {model::Status::Refused, "museglimmer: prepared prompt row does not match the next decode"};
-    return decode(r, true);
-}
-
-model::Result Session::decode(const model::DecodeRequest& r, bool prepared) {
-    tail_pos_ = -1;
+model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
+    keep_before(r.pos);
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     std::string err;
-    if (!prepared) {
-        if (journal_.active() && !journal_.prepare(r.pos, std::min(r.n_tokens, m_.verify_rows()), stream_, err))
-            return {model::Status::Error, "museglimmer: " + err};
-        if (model::Result t; tree_window(r, t)) return t;
-    }
+    if (journal_.active() && !journal_.prepare(r.pos, r.n_tokens, stream_, err)) return {model::Status::Error, err};
+    if (m_.streamer().active() && m_.sessions() == 1 &&
+        m_.streamer().borrow(m_.kv_pool().pool.free(), m_.pool_spare(), 64ull << 20, stream_) != cudaSuccess)
+        return {model::Status::Error, "museglimmer: cannot cache streamed projections"};
+    if (model::Result t; tree_window(r, t)) return t;
+    cells_valid_ = std::min(cells_valid_, r.pos);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     const int cap = m_.verify_rows();
     for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
         const int n = std::min(cap, r.n_tokens - t0);
-        if (t0 && journal_.active() && !journal_.prepare(r.pos + t0, n, stream_, err))
-            return {model::Status::Error, "museglimmer: " + err};
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
-        if (prepared) {
-            // The prefix checkpoint covers neither this cell nor this row's draft taps.
-            bk::PdlScope pdl(true, true);
-            project_head(tail_row_ + 1, 1, logits_);
-        } else if (!forward(r.tokens + t0, n, r.pos + t0, head, err)) return {model::Status::Error, "museglimmer: " + err};
-        m_.streamer().profile_stage(core::DenseStage::commit, stream_);
-        const float* taps = x_->draft.dacc;
-        if (prepared && ds_) taps += (size_t) tail_row_ * g_.n_embd;
-        draft_commit(taps, n, r.pos + t0, stream_);
-        m_.streamer().profile_stage(core::DenseStage::idle, stream_);
+        const int64_t left = std::min<int64_t>(r.output_remaining, m_.context() - r.pos);
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, left > t0 ? left - t0 : 0))
+            return {model::Status::Error, "museglimmer: " + err};
+        draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
         if (!want) continue;
         const int32_t* p = draw(r, t0, head, err, stream_);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the pick failed"};
-        m_.streamer().profile_collect();
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -56,6 +40,7 @@ model::Result Session::decode(const model::DecodeRequest& r, bool prepared) {
             return {model::Status::Error, "museglimmer: copying the logits failed"};
     }
     if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the window failed"};
+    if (cells_valid_ == r.pos) cells_valid_ += r.n_tokens;
     return {};
 }
 
@@ -64,27 +49,39 @@ model::Result Session::decode(const model::DecodeRequest& r, bool prepared) {
 // ancestors (attention.hpp's key table), so each row gets the bits of a path window of its own path. Row t draws at its
 // depth, as that window's row would; the kept path runs from the root through the nodes whose token is their parent's
 // pick. Its cells, tap sums and logits then move to rows 0 .. L - 1: the session is where a path window of the kept drafts
-// leaves it, and the output is the plain decode's. History nodes, if any, have explicit parents.
-// A split's windows run on several cards, which hold no tree: they verify the path.
+// leaves it, and the output is the plain decode's. Rows after the tree's (a lookup's tokens the engine appended) are left
+// out: the kept path is shorter, never wrong. On a split every card gets the key tables with the window's rows
+// (split_window) and runs the same attention over its own layers' cells, so a row's bits are still those of its path's
+// window; the kept path's cells then move on each card, on that card's stream. The later cards' taps come back with the
+// rows as in any window (split_head_body), so the tap sums, the logits and the draws stay on the main card.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
-    const auto& tr = ds_->proposal;
-    const int N = r.n_tokens;
-    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || N < 2 ||
-        !tr.tree() || !tr.matches(r.pos, r.tokens, N)) return false;
-    // A chain (including one extended from history) is a plain verification window.
-    bool chain = true;
-    for (int i = 1; i < N && chain; ++i) chain = tr.parent[i] == i - 1;
-    if (chain) return false;
-    const int32_t* tok = tr.tokens;
+    const bk::DraftTree& tr = *ds_->tree_h;
+    if (view_ || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+        r.tokens[0] != tr.tokens[0])
+        return false;
+    const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
+    int N = 1;
+    while (N < most && r.tokens[N] == tr.tokens[N]) ++N;
+    bool chain = true;   // a chain of nodes is a plain window (with whatever follows it)
+    for (int t = 1; t < N && chain; ++t) chain = tr.parent[t] == t - 1;
+    const bool sampled = N == r.n_tokens && r.drawn_drafts && r.sampling && r.sampling->draw_drafts &&
+                         !r.sampling->greedy && r.sampling->temperature > 0.f && ds_->samples &&
+                         ds_->sample_pos == r.pos && ds_->sample_seed == r.sampling->seed;
+    if (N < 2 || (chain && !sampled)) return false;
+    if (sampled && ds_->ids_h[0] != tr.tokens[0]) {
+        res = {model::Status::Error, "museglimmer: invalid sampled proposal"};
+        return true;
+    }
+    const int32_t* tok = sampled ? ds_->ids_h : tr.tokens;
     const int32_t* par = tr.parent;
     const int32_t* dep = tr.depth;
     const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     int32_t pos[kTreeNodes];
     int32_t* tab = tree_h_;
-    int32_t* depth = tree_h_ + (size_t) N * kTreeSlots;
+    int32_t* depth = tree_h_ + (size_t) kRows * kTreeSlots;
     for (int t = 0; t < N; ++t) {
         depth[t] = dep[t];
         pos[t] = (int32_t) (r.pos + dep[t]);
@@ -93,11 +90,14 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
     }
     std::string err;
+    cells_valid_ = std::min(cells_valid_, r.pos);
     if (!forward(tok, N, r.pos, N, err, pos, true)) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
     }
-    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) N * kTreeSlots);
+    head_rows_ = N;
+    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots,
+                            sampled ? ds_->samples : nullptr);
     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
@@ -115,20 +115,27 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         if (next < 0) break;
         cur = next;
     }
-    m_.streamer().profile_collect();
     tc.len = L;
-    head_rows_ = L;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
-        tc.n = g_.n_layers;
-        for (int l = 0; l < g_.n_layers; ++l) {
-            tc.c[l] = caches_[(size_t) l];
-            tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
-        }
         tc.w0 = r.pos;
-        m_.streamer().profile_stage(core::DenseStage::compact, stream_);
-        tree_compact(tc, stream_);
+        // each card moves its own layers' cells, on its own stream: the main card's on the session's, a later card's
+        // ([split]) after its window's graph, and done before the call returns, so the later cards are idle between the
+        // windows as they are after a path window (kv_back, a prompt chunk and the next window count on it)
+        for (int card = 0; card < m_.cut().cards(); ++card) {
+            const core::OnDevice on(m_.device_of(card));
+            tc.n = 0;
+            for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l, ++tc.n) {
+                tc.c[tc.n] = caches_[(size_t) l];
+                tc.cell_bytes[tc.n] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
+            }
+            tree_compact(tc, card == 0 ? stream_ : sh_->split->cards[(size_t) card].stream);
+        }
+        if (m_.cut().split() && !split_sync()) {
+            res = {model::Status::Error, "museglimmer: a card's stream failed"};
+            return true;
+        }
         float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {
@@ -137,10 +144,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
                                 stream_);
             }
     }
-    m_.streamer().profile_stage(core::DenseStage::commit, stream_);
     draft_commit(x_->draft.dacc, L, r.pos, stream_);
-    m_.streamer().profile_stage(core::DenseStage::idle, stream_);
-    m_.streamer().profile_defer_tail();
     std::copy(out, out + L, r.row_tokens);
     *r.tree_accepted = L - 1;
     if (r.next_token) *r.next_token = out[L - 1];
@@ -148,32 +152,101 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         res = {model::Status::Error, "museglimmer: copying the logits failed"};
         return true;
     }
-    if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess)
-        res = {model::Status::Error, "museglimmer: the window failed"};
-    else res = {};
+    if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) res = {model::Status::Error, "museglimmer: the window failed"};
+    else {
+        if (cells_valid_ == r.pos) cells_valid_ += L;
+        res = {};
+    }
     return true;
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    keep_before(0);
     if (stale_) {
         err = stale().message;
+        return false;
+    }
+    const int head = r.row_tokens ? r.n_tokens : (r.next_token || r.logits) ? 1 : 0;
+    if (head > m_.verify_rows()) {
+        err = "window head rows (" + std::to_string(head) + ") exceed session capacity (" +
+              std::to_string(m_.verify_rows()) + ")";
         return false;
     }
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
         err = b.message;
         return false;
     }
+    cells_valid_ = std::min(cells_valid_, r.pos);
+    return true;
+}
+
+bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) {
+    if (adapter_ >= 0 || adapted_) {
+        err = "split pipeline does not support runtime adapters";
+        return false;
+    }
+    const core::OnDevice on0(m_.device_of(0));
+    if (!batch_reserve(r, err)) return false;
+    if (pipe_ev_ && sh_->split && sh_->split->pipe_on) {
+        if (cudaEventRecord(pipe_ev_, stream_) != cudaSuccess ||
+            cudaStreamWaitEvent(sh_->split->stage0_stream, pipe_ev_, 0) != cudaSuccess) {
+            err = "split stage 0 session wait failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Session::batch_reserve_stage1(const model::DecodeRequest&, std::string&) {
     return true;
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
-    if (journal_.active()) {
+    if (journal_.active())
+        for (int i = 0; i < v.n; ++i)
+            if (!static_cast<Session*>(v.ss[i])->journal_.prepare(v.reqs[i].pos, v.reqs[i].n_tokens, v.stream, err)) return false;
+    if (sh_->split && sh_->split->pipe_on && v.stream == sh_->split->stage0_stream) {
+        SplitShared& sp = *sh_->split;
+        if (sp.pipe_broken.load(std::memory_order_acquire)) {
+            err = "split pipeline disabled after an earlier error";
+            return false;
+        }
+        const core::OnDevice on0(m_.device_of(0));
+        const int ch = sp.chain_cursor;
+        sp.chain_cursor ^= 1;
+        pipe_chain_ = ch;
+        SplitShared::PipeChain& pc = sp.pipe[ch];
+        if (core::window_sync::host_sync(pc.chain_free) != cudaSuccess) {
+            err = "split pipeline chain wait failed";
+            return false;
+        }
+        const int R = x_->R;
+        for (int r = 0; r < v.w.rows; ++r) {
+            pc.io_h[r] = v.w.tokens[(size_t) r];
+            pc.io_h[R + r] = v.w.positions[(size_t) r];
+        }
+        pc.rows = v.w.rows;
+        pc.any_head = std::any_of(v.head, v.head + v.n, [](int h) { return h > 0; });
+        pc.head = pc.any_head ? v.w.rows : 0;
+        pc.commit = ds_ && !no_context(v);
+        if (pc.commit)
+            for (int r = 0; r < v.w.rows; ++r)
+                pc.cpos_h[r * 3] = pc.cpos_h[r * 3 + 1] = pc.cpos_h[r * 3 + 2] = v.w.positions[(size_t) r];
+        if (cudaStreamWaitEvent(sp.stage0_stream, pc.chain_free, 0) != cudaSuccess ||
+            cudaMemcpyAsync(pc.io0, pc.io_h, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, sp.stage0_stream) != cudaSuccess) {
+            err = "split stage 0 input staging failed";
+            return false;
+        }
+        return true;
+    }
+    stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), &v);
+    if (adapted_) key.push_back(1);
+    if (m_.kv_host_vmm()) {
         for (int i = 0; i < v.n; ++i) {
-            auto& cache = static_cast<Session*>(v.ss[i])->journal_;
-            if (!cache.prepare(v.reqs[i].pos, v.reqs[i].n_tokens, v.stream, err)) return false;
+            key.push_back((uint64_t) host_dma_prefix(v.reqs[i].pos));
+            key.push_back((uint64_t) host_stage_bucket(v.reqs[i].pos + v.reqs[i].n_tokens, m_.context()));
         }
     }
-    key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
     if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
         int32_t* h = ds_->cpos_h;
         for (int r = 0; r < v.w.rows; ++r) h[r * 3] = h[r * 3 + 1] = h[r * 3 + 2] = v.w.positions[(size_t) r];
@@ -182,36 +255,130 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     return true;
 }
 
+bool Session::batch_end(std::optional<cudaError_t> synced) {
+    bool ok = synced == cudaSuccess;
+    if (pipe_active_) {
+        pipe_active_ = false;
+        active_blog_ = nullptr;
+        if (sh_ && sh_->split && sh_->split->pipe_on) {
+            SplitShared& sp = *sh_->split;
+            SplitShared::PipeChain& pc = sp.pipe[pipe_chain_];
+            bool drained = true;
+            if (!ok) {
+                {
+                    const core::OnDevice on0(sp.cards[0].dev);
+                    if (pc.stage0_done && cudaEventSynchronize(pc.stage0_done) != cudaSuccess) drained = false;
+                }
+                if (sp.cards.size() > 1 && sp.cards[1].stream) {
+                    const core::OnDevice on1(sp.cards[1].dev);
+                    if (cudaStreamSynchronize(sp.cards[1].stream) != cudaSuccess) drained = false;
+                }
+                {
+                    const core::OnDevice on0(sp.cards[0].dev);
+                    if (sp.head_stream && cudaStreamSynchronize(sp.head_stream) != cudaSuccess) drained = false;
+                }
+                (void) cudaGetLastError();
+            }
+            const core::OnDevice on0(sp.cards[0].dev);
+            if (!drained || cudaEventRecord(pc.chain_free, sp.head_stream) != cudaSuccess) {
+                sp.pipe_broken.store(true, std::memory_order_release);
+                ok = false;
+            }
+        }
+    }
+    if (ok)
+        for (const auto& [session, end] : batch_cells_) session->cells_valid_ = end;
+    batch_cells_.clear();
+    return ok;
+}
+
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
-    if (m_.streamer().active() && !sh_->prompt.lend_to_decode(v.stream, err)) return false;
+    mirrored_ = 0;
     view_ = &v;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
-    else body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog);
-    if (ok && ds_ && !no_context(v)) {
-        m_.streamer().profile_stage(core::DenseStage::commit, v.stream);
-        batch_commit(v);
-        m_.streamer().profile_stage(core::DenseStage::idle, v.stream);
-    }
+    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
+    else body(v.w.rows, v.w.rows, sh_->blog);
+    if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;
     return ok;
 }
 
 void Session::batch_take(const model::BatchView& v, int i) {
+    const core::OnDevice on0(m_.device_of(0));
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+    Session* lead = static_cast<Session*>(v.ss[0]);
+    const float* blog = lead->active_blog_ ? lead->active_blog_ : sh_->blog;
     const int h = v.head[i];
     const int64_t V = g_.n_vocab;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
+    if (cells_valid_ == r.pos) lead->batch_cells_.emplace_back(this, r.pos + r.n_tokens);
     if (ds_) {
-        if (no_context(v)) draft_reset(r.pos + r.n_tokens);
+        if (no_context(v)) draft_reset(r.pos + r.n_tokens);   // a rewind can put these missing rows inside the old ring
         else note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
     }
     head_rows_ = h;
     if (h == 0) return;
-    cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+    cudaMemcpyAsync(logits_, blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
+}
+
+// Batched draw for a multi-slot window: all-greedy (one argmax launch) or all-sampled with top_k <= 64
+// (one sample_rows_sorted launch over sh_->blog, matching per-slot sample_tokens bit-for-bit).
+bool Session::batch_draw_together(const model::BatchView& v) {
+    sh_->batch_draw_sampled = false;
+    if (v.n < 2 || v.w.rows > kBatchRows) return false;
+    bool all_greedy = true;
+    for (int i = 0; i < v.n; ++i) {
+        const auto& r = v.reqs[i];
+        const auto* sp = r.sampling;
+        if (v.head[i] != v.w.segs[(size_t) i].rows || (r.history && r.history_len > 0) ||
+            static_cast<Session*>(v.ss[i])->draws_.bias())
+            return false;
+        if (sp && (!(sp->greedy || sp->temperature <= 0.f) || sp->allow_mask || sp->penalty_last_n > 0))
+            all_greedy = false;
+    }
+    if (all_greedy) return true;
+    for (int i = 0; i < v.n; ++i) {
+        const auto& r = v.reqs[i];
+        const auto& sg = v.w.segs[(size_t) i];
+        const auto* sp = r.sampling;
+        if (!sp || !bk::sampler_rows_batchable(*sp)) return false;
+        for (int j = 0; j < sg.rows; ++j) {
+            bk::SamplerParams rp = *sp;
+            rp.counter = sp->counter + (uint64_t) j;
+            sh_->batch_row_p[sg.row0 + j] = rp;
+        }
+    }
+    if (!bk::sample_rows_supported(sh_->batch_row_p, v.w.rows, g_.n_vocab, v.stream)) return false;
+    sh_->batch_draw_sampled = true;
+    return true;
+}
+
+bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
+    const core::OnDevice on0(m_.device_of(0));
+    const float* blog = active_blog_ ? active_blog_ : sh_->blog;
+    bk::SamplerParams greedy;
+    greedy.greedy = true;
+    greedy.temperature = 0.f;
+    if (sh_->batch_draw_sampled) {
+        bk::sample_rows_sorted(blog, v.w.rows, g_.n_vocab, nullptr, 0, sh_->batch_row_p, pick_, v.stream);
+    } else {
+        bk::sample_tokens(blog, v.w.rows, g_.n_vocab, nullptr, 0, greedy, pick_, v.stream);
+    }
+    if (cudaMemcpyAsync(pick_h_, pick_, (size_t) v.w.rows * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+        err = "the batch pick failed";
+        return false;
+    }
+    for (int i = 0; i < v.n; ++i) {
+        auto& slot = *static_cast<Session*>(v.ss[i]);
+        slot.history_len_ = 0;
+        slot.sampling_ = v.reqs[i].sampling ? *v.reqs[i].sampling : greedy;
+        slot.sampling_.logit_bias = nullptr;
+        picks[i] = pick_h_ + v.w.segs[(size_t) i].row0;
+    }
+    return true;
 }
 
 model::Result Session::set_logit_bias(const float* bias) {
@@ -220,11 +387,11 @@ model::Result Session::set_logit_bias(const float* bias) {
     return {};
 }
 
-model::Result Session::resample_row(int row, const float* bias, int32_t& token) {
+model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
     int32_t t = 0;
-    if (!draws_.redraw(head_rows(), row, sampling_, bias, false, pick_, &t, e))
+    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_, &t, e))
         return {model::Status::Error, "museglimmer: " + e};
     token = t;
     return {};
@@ -238,37 +405,29 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
     return {};
 }
 
-// identity_words supplies the validated global KV mode. Report the window layers separately.
+// the KV format and the weights' placement (a community row reads both)
 std::string Session::info_words() const {
-    const auto mode = m_.flags().atx_int8 ? "int8" : "fp16";
-    return std::string("swa_kv=") + kv_name(layer_kv(m_.kv_type(), true)) +
-           " vram_reserve_mib=" + std::to_string(m_.card_spare() >> 20) +
-           (m_.kv_type() == KvType::Hybrid4LSA ? " attention=adaptive-lsa kv_resident=" + std::to_string(m_.flags().kv_resident) +
-                " lsa_first_full=1 host_kv_bytes=" + std::to_string(journal_.config().tier().host_bytes()) :
-                sparse_kv(m_.kv_type()) ? " attention=bounded-lsa" : " attention=full") +
-           (journal_.active() ? " kv_sink=128 kv_tail=" + std::to_string(journal_.config().tail()) +
-                (journal_.config().refined() ? " kv_recent=int8" : " kv_recent=fp16") + " kv_group=128" : "") +
-           (g_.atx ? std::string(" atx_activations=") + mode : "") +
-           (g_.atx_only ? std::string(" dense_prefill=") + (m_.flags().prefill_int8 ? "int8" : mode) : "") +
-           (scaled_i8(m_.kv_type()) ? " kv_group=" + std::to_string(i8_group(m_.kv_type())) : "") +
-           " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
-           " host_weight_bytes=" + std::to_string(m_.host_weight_bytes()) +
-           " host_embedding_bytes=" + std::to_string(m_.host_embd_bytes()) +
-           " host_selector_bytes=" + std::to_string(m_.host_selector_bytes()) +
-           " verify_rows=" + std::to_string(m_.verify_rows()) + " " + program::spill_words({});
+    return std::string("kv=") + (g_.hierarchical ? "zha" : kv_name(m_.kv_type())) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
+           " host_weight_bytes=" + std::to_string(m_.host_weight_bytes()) + " host_embedding_bytes=" + std::to_string(m_.host_embedding_bytes()) + " " +
+           "h2d_weight_bytes=" + std::to_string(m_.streamer().stats().bytes_transferred + m_.streamer().stats().refill_bytes) + " " +
+           program::spill_words({});
 }
 
-// Dense model: no routed experts.
-bool Session::expert_map(int64_t&, std::vector<uint8_t>&, std::vector<uint32_t>&) { return false; }
+// The weights as the server's map: each layer's projection bytes, all on the one card.
+bool Session::weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+    const std::vector<uint64_t>& bytes = m_.layer_bytes();
+    if (bytes.empty()) return false;
+    total = 0;
+    for (const uint64_t b : bytes) total += (int64_t) b;
+    core::weight_map_build(bytes, std::vector<uint8_t>(bytes.size(), (uint8_t) core::ExpertHome::Vram), homes, routed);
+    return true;
+}
 
-// SLEEP / WAKE: keep the journal and all host backing, return revocable GPU copies.
-model::Result Session::set_low_memory(bool down, int64_t&) {
-    tail_pos_ = -1;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.streamer().sync())
-        return {model::Status::Error, "museglimmer: the session stream failed"};
-    if (down && m_.streamer().reclaim() != cudaSuccess)
-        return {model::Status::Error, "museglimmer: cannot release projection memory"};
-    return down ? release_body() : model::Result{};
+// SLEEP / WAKE: every weight stays on the card, so the session has nothing to lend: ok, no slots, SLEEP goes on to the
+// driver.
+model::Result Session::set_low_memory(bool, int64_t&) {
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};
+    return {};
 }
 
 model::Result Session::copy_logits(int row, float* out) {
@@ -279,7 +438,8 @@ model::Result Session::copy_logits(int row, float* out) {
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
-    tail_pos_ = -1;
+    keep_before(n);
+    cells_valid_ = std::min(cells_valid_, n);
     hist_.assign(tokens, tokens + n);
     return {};
 }

@@ -1,14 +1,15 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
 #include "basalt/core/expert_source.hpp"
-#include "basalt/core/diag.hpp"
-#include "basalt/core/window_trace.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/core/pinned.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -16,10 +17,10 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -77,10 +78,11 @@ void expert_pool_dispatch(void* user, const float*, const int32_t*, const float*
 }
 
 namespace {
-// the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `next_row`)
-// are fixed arrays of this many entries: kMaxWindowRows tokens of the model's 10 routed experts must fit, and a larger k
-// is refused at run time rather than written past them.
-constexpr int64_t kMaxWindowRows = 64;
+// the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
+// are fixed arrays of this many entries: every row of the widest window the verifier holds (kVerifyMaxT) with the model's
+// 10 routed experts must fit, since a window planned for the zero-doorbell graph runs on this dispatch whenever an
+// expert leaves VRAM before it runs.  A larger k is refused at run time rather than written past them.
+constexpr int64_t kMaxWindowRows = basalt::kernels::kVerifyMaxT;
 constexpr int64_t kMaxWindowEntries = kMaxWindowRows * 10;
 // entries of one group the grouped GPU kernels take (s2_expert_grouped.cu's GMAX)
 constexpr int kGroupMaxEntries = 8;
@@ -96,12 +98,27 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.fail_layer = d.layers;
         return;
     }
-    if (k < 1 || k > kMaxWindowEntries / n_tok) {
+    if (k < 1 || n_tok * k > kMaxWindowEntries) {
         d.failed = true;
         d.fail = "a verify window routes more entries than the expert pool's window tables hold";
         d.fail_layer = d.layers;
         return;
     }
+    const int64_t n = n_tok * k;
+    // The expert -> job map is reset on every exit, not only the normal one: an early return after jobs were
+    // assigned would otherwise leave stale indices for the next window's entries to reuse.
+    struct JobOfReset {
+        ExpertDispatch& d;
+        const int32_t* ids;
+        int64_t n;
+        ~JobOfReset() {
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t e = ids[i];
+                if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
+            }
+        }
+    } job_of_reset{d, ids, n};
+    const int expert_place = models::qwen4exp::adapter_place(d.layers, models::qwen4exp::Proj::ExpertDown);
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) std::max<int64_t>(n_tok, MAXT));
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
@@ -113,128 +130,63 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (n_tok * k));
     if ((int64_t) d.fetch_groups.size() <= d.layers) d.fetch_groups.resize((size_t) d.layers + 1, 0);
     d.fetch_groups[(size_t) d.layers] = 0;
-    const bool per_expert = lay.has_per_expert(d.layers);
-    const auto same_fmt = [](const NativeFmt& a, const NativeFmt& b) {
-        return a.gu_type == b.gu_type && a.d_type == b.d_type && a.up_type == b.up_type &&
-               a.swiglu_limit == b.swiglu_limit && a.gate_softcap == b.gate_softcap &&
-               a.up_softcap == b.up_softcap && a.gelu == b.gelu;
-    };
-    const auto gpu_fmt_ok = [&](int32_t e) {
-        return !per_expert || e < 0 || e >= d.n_expert ||
-               same_fmt(lay.fmt_of(d.layers, e), lay.fmt[(size_t) d.layers]);
-    };
     const auto c0 = std::chrono::steady_clock::now();
-    auto* cost = d.costs.empty() ? nullptr : &d.costs[(size_t) d.layers];
-    const auto entry_start = d.multi_entries;
-    if (cost) cost->select_pool(d.pool->active_workers());
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
-    // Publish the resident and mapped groups first so CUDA can start while the CPU pool runs.
-    const int64_t n = n_tok * k;
+            if (ids[i] >= 0 && ids[i] < d.n_expert)
+                d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += d.usage_weight;
+    // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
+    // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
+    if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
-    const bool host_plan = !ext && d.plan && n <= d.plan->cap;
-    if (!host_plan) advise_routed(d, ids, n);
     if (ext) {
         for (int64_t i = 0; i < n; ++i) kind[i] = d.plan->ext_kind[i];
-        for (int64_t i = 0; i < n; ++i)   // the device's staged share: its distinct experts read over PCIe
-            if (kind[i] == 1) {
-                bool first = true;
-                for (int64_t j = 0; first && j < i; ++j) first = !(kind[j] == 1 && ids[j] == ids[i]);
-                d.pcie_experts += first;
+    } else if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
+        int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
+        int nd = 0, nmiss = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            first_of[i] = i;
+            for (int64_t j = 0; j < i; ++j)
+                if (ids[j] == ids[i]) { first_of[i] = first_of[j]; break; }
+            if (first_of[i] == i) {
+                distinct[nd++] = i;
+                const int32_t e = ids[i];
+                // a missing residency table reads as "nothing is resident", the else branch's reading
+                if (e >= 0 && e < d.n_expert &&
+                    (d.host_res == nullptr || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0) &&
+                    !(d.peer != nullptr && d.peer->has(d.layers, e))) ++nmiss;
             }
-    } else if (host_plan) {
-        // Borrow the expert-indexed CPU job table until the CPU jobs are formed.
-        // Only row indices are bounded by kMaxWindowEntries, not expert IDs.
-        int16_t distinct[kMaxWindowEntries], last[kMaxWindowEntries], next_row[kMaxWindowEntries];
-        int16_t group_count[kMaxWindowEntries];
-        int nd = 0;
-        for (int16_t i = 0; i < n; ++i) {
-            const int32_t e = ids[i];
-            next_row[i] = -1;
-            if (e < 0 || e >= d.n_expert) {
-                kind[i] = -1;   // existing out-of-range error after plan publication
-                continue;
-            }
-            int16_t& group = d.job_of[(size_t) e];
-            if (group < 0) {
-                group = (int16_t) nd++;
-                distinct[group] = i;
-                group_count[group] = 0;
-            } else {
-                next_row[last[group]] = i;
-            }
-            last[group] = i;
-            ++group_count[group];
         }
-        // The distinct table is already in router order. Do not deduplicate it a second time in advise_routed.
-        int32_t wanted[128];
-        int nw = 0, resident_rows = 0;
-        bool short_groups = n_tok <= kGroupMaxEntries;
-        for (int q = 0; q < nd; ++q) {
-            const int32_t e = ids[distinct[q]];
-            d.job_of[(size_t) e] = -1;
-            const size_t ix = (size_t) d.layers * d.n_expert + e;
-            if (!d.repeats.empty()) d.repeats[ix] += (float) (group_count[q] - 1);
-            if (d.host_res[ix] >= 0) resident_rows += group_count[q];
-            else if (nw < 128 && (!d.peer || !d.peer->has(d.layers, e))) wanted[nw++] = e;
-            short_groups = short_groups && group_count[q] <= kGroupMaxEntries;
-        }
-        if (nw) d.src->advise_cpu(d.layers, wanted, nw);
-        const bool pcie_ok = d.pcie_num > 0 && d.src->pcie_layer(d.layers);
+        const bool pcie_ok = d.pcie_num > 0 && d.src->pcie_layer(d.layers) && !expert_layout().has_per_expert(d.layers);
+        (void) nmiss;
         int groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
-        int16_t pcie_q[64];
+        struct Fetch { int64_t i0; int part; };
+        Fetch pcie_q[64];
         // ---- the bus's share (core::ExpertTier::bus_by_rows): the experts with the most rows go over the bus, the pool keeps the thin ones
         uint8_t to_bus[kMaxWindowEntries] = {};
         if (pcie_ok) {
-            int mq[kMaxWindowEntries], mrows[kMaxWindowEntries], nm = 0, disk_misses = 0;
+            int mq[kMaxWindowEntries], mrows[kMaxWindowEntries], nm = 0;
             uint8_t mcopy[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) {
                 const int64_t i0 = distinct[q];
                 const int32_t e = ids[i0];
-                if (e < 0 || e >= d.n_expert || !gpu_fmt_ok(e) ||
-                    d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ||
+                if (e < 0 || e >= d.n_expert || (d.host_res != nullptr && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ||
                     (d.peer != nullptr && d.peer->has(d.layers, e)))
                     continue;
+                int cnt = 0;
+                for (int64_t i = i0; i < n; ++i) cnt += first_of[i] == i0;
                 mq[nm] = q;
-                mrows[nm] = (int) group_count[q];
-                mcopy[nm] = d.src->pinned(d.layers, e) && d.src->device_alias(d.layers, e) != nullptr;
-                if (d.src->resident_blob(d.layers, e) == nullptr) ++disk_misses;
+                mrows[nm] = cnt;
+                mcopy[nm] = d.src->pinned(d.layers, e) && d.src->blob(d.layers, e) != nullptr;
                 ++nm;
             }
             const double bus_us = (double) expert_layout().blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
             uint8_t sel[kMaxWindowEntries];
-            const int groups_cap = (int) std::min<int64_t>(P.staging_cap, 64);
-            const bool eligible = cost && short_groups && d.bus_gbps > 0 && d.pcie_num < 256 && nm > 0;
-            const auto* prediction = eligible ? &cost->prediction((int) n_tok, nm) : nullptr;
-            const bool calibrated = prediction && prediction->stable();
-            const bool live = calibrated && d.completion;
-            const bool trace = eligible && window_trace::active && (d.shadow || d.completion);
-            const int baseline = ExpertTier::bus_by_rows(mrows, mcopy, nm, d.cpu_us_expert, bus_us, d.pcie_num >= 256,
-                                                kGroupMaxEntries, groups_cap, sel);
-            if (live || trace) {
-                uint8_t alternate[kMaxWindowEntries];
-                const double pool_us = calibrated ? prediction->us : d.cpu_us_expert;
-                const double extra_cpu_us = (cost->disk.stable() && disk_misses > 0) ? (double) disk_misses * cost->disk.us : 0.0;
-                const auto f = balance::choose(mrows, mcopy, nm, groups_cap, pool_us, bus_us,
-                                               14.0 + 2.5 * resident_rows, alternate, cost->prep((int) n_tok).us,
-                                               baseline, calibrated ? std::clamp(prediction->deviation / pool_us, .04, .16) : 0,
-                                               extra_cpu_us);
-                if (live && f.transfers != baseline) std::copy_n(alternate, nm, sel);
-                if (trace) {
-                    if (auto* row = window_trace::layer(d.layers)) {
-                        row->shadow_cpu_us = std::llround(f.cpu);
-                        row->shadow_pcie_us = std::llround(f.gpu);
-                        row->shadow_delta_us = row->shadow_cpu_us - row->shadow_pcie_us;
-                        row->base_groups = baseline;
-                        row->cost_groups = f.transfers;
-                        row->cost_live = live;
-                    }
-                }
-            }
+            ExpertTier::bus_by_rows(mrows, mcopy, nm, d.cpu_us_expert, bus_us, d.pcie_num >= 256, kGroupMaxEntries,
+                                    (int) std::min<int64_t>(P.staging_cap, 64), sel);
             for (int j = 0; j < nm; ++j) to_bus[mq[j]] = sel[j];
         }
         for (int q = 0; q < nd; ++q) {
@@ -242,8 +194,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int32_t e = ids[i0];
             int kd = -1;
             unsigned long long ptr = 0;
-            if (e >= 0 && e < d.n_expert && gpu_fmt_ok(e)) {
-                const int32_t slot = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
+            if (e >= 0 && e < d.n_expert) {
+                const int32_t slot = d.host_res != nullptr ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] : -1;
                 if (slot >= 0) {
                     kd = 0;
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
@@ -251,35 +203,50 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
                     kd = 2;                        // multi-GPU: the second GPU computes it
                 } else if (to_bus[q]) {
+                    int cnt = 0;
+                    for (int64_t i = i0; i < n; ++i) cnt += first_of[i] == i0;
                     kd = 1;
+                    for (int part = 0; part * kGroupMaxEntries < cnt; ++part) pcie_q[fetches++] = Fetch{i0, part};
                     ++d.pcie_experts;
                 }
             }
-            int part = 0;
-            for (int i = (int) i0; i >= 0; i = next_row[i]) {
-                kind[i] = kd;
-                if (kd == 0) {
-                    if (part == 0) {
+            for (int64_t i = i0; i < n; ++i)
+                if (first_of[i] == i0) kind[i] = kd;
+            if (kd != 0) continue;                 // the VRAM groups first; the PCIe groups below
+            // a group of more entries than the grouped kernels keep (kGroupMaxEntries) is several groups of one blob
+            P.ptr[groups] = ptr;
+            P.start[groups] = entries;
+            int in_group = 0;
+            for (int64_t i = i0; i < n; ++i)
+                if (first_of[i] == i0) {
+                    if (in_group == kGroupMaxEntries) {
+                        ++groups;
                         P.ptr[groups] = ptr;
-                        P.start[groups++] = entries;
+                        P.start[groups] = entries;
+                        in_group = 0;
                     }
-                    P.dst[entries] = i;
-                    P.tok[entries++] = (int32_t) (i / k);
-                } else if (kd == 1 && part == 0) {
-                    pcie_q[fetches++] = (int16_t) i;
+                    P.dst[entries] = (int32_t) i;
+                    P.tok[entries] = (int32_t) (i / k);
+                    ++entries;
+                    ++in_group;
                 }
-                part = (part + 1) % kGroupMaxEntries;
-            }
+            ++groups;
         }
         P.start[groups] = entries;
-        for (int q = 0; q < fetches; ++q) {
-            int i = pcie_q[q];
-            P.ptr2[q] = (unsigned long long) d.src->device_alias(d.layers, ids[i]);
+        for (int q = 0; q < fetches; ++q) {       // the PCIe groups: the arena alias, entries after the VRAM ones
+            const int64_t i0 = pcie_q[q].i0;
+            P.ptr2[q] = (unsigned long long) d.src->device_alias(d.layers, ids[i0]);
             P.start2[q] = entries;
-            for (int j = 0; j < kGroupMaxEntries && i >= 0; ++j, i = next_row[i]) {
-                P.dst[entries] = i;
-                P.tok[entries++] = (int32_t) (i / k);
-            }
+            int seen = 0;   // an expert of more entries than a group keeps is several groups of one blob
+            for (int64_t i = i0; i < n; ++i)
+                if (first_of[i] == i0) {
+                    if (seen / kGroupMaxEntries == pcie_q[q].part) {
+                        P.dst[entries] = (int32_t) i;
+                        P.tok[entries] = (int32_t) (i / k);
+                        ++entries;
+                    }
+                    ++seen;
+                }
         }
         P.start2[fetches] = entries;
         P.counts[0] = groups;
@@ -292,9 +259,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     } else {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
-            kind[i] = (e >= 0 && e < d.n_expert && gpu_fmt_ok(e) && d.host_res != nullptr &&
+            kind[i] = (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0
-                    : (e >= 0 && e < d.n_expert && gpu_fmt_ok(e) && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
+                    : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
     }
     const bool peer_ok = d.peer != nullptr && n <= basalt::core::PeerExperts::capacity();
@@ -303,6 +270,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (kind[i] == 2) kind[i] = -1;
     if (peer_ok && !ext) {         // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
+        d.peer->adapt(d.row_adapter == nullptr ? PeerExperts::RowAdapters{}
+                                               : PeerExperts::RowAdapters{d.adapters->slots(expert_place, d.peer->device()), d.adapters->stride(), d.row_adapter});
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
             basalt::log::error("basalt", "%s (layer %lld)", perr.c_str(), (long long) d.layers);
             d.failed = true;
@@ -328,13 +297,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             else if (native)
                 native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * act_stride);
             else
-                act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
-    int njobs = 0, disk_jobs = 0;
-    std::vector<int32_t> job_expert;
-    if (per_expert) job_expert.reserve((size_t) n);
+    int njobs = 0;
+    const bool per_exp = native && lay.has_per_expert(d.layers);
+    std::vector<NativeFmt> per_fmts;
+    if (per_exp) per_fmts.reserve((size_t) n);
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
@@ -368,7 +338,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int16_t& jo = d.job_of[(size_t) e];
             if (jo >= 0 && d.jobs_multi[(size_t) jo].nt == MAXT) jo = -1;   // a full job: the next entries of the expert start another
             if (jo < 0) {
-                if (d.src->resident_blob(d.layers, e) == nullptr) ++disk_jobs;
                 const uint8_t* b = d.src->blob(d.layers, e);
                 if (b == nullptr) {
                     d.failed = true;
@@ -379,10 +348,26 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     return;
                 }
                 jo = (int16_t) njobs++;
-                if (per_expert) job_expert.push_back((int32_t) e);
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
                 nj.nt = 0;
+                if (per_exp) {
+                    const auto& lf = lay.fmt[(size_t) d.layers];
+                    NativeFmt ef;
+                    std::string ferr;
+                    if (!native_fmt(lay.gu_type(d.layers, e), lay.d_type(d.layers, e), lf.n_embd, lf.n_ff, ef, ferr,
+                                    lf.swiglu_limit, lay.up_type(d.layers, e))) {
+                        d.failed = true;
+                        d.fail = "unsupported per-expert format for CPU decode";
+                        d.fail_layer = d.layers;
+                        d.fail_expert = e;
+                        return;
+                    }
+                    per_fmts.push_back(ef);
+                    nj.fmt = &per_fmts.back();
+                } else {
+                    nj.fmt = nullptr;
+                }
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
             jb.act[jb.nt] = &d.act_multi[(size_t) t];
@@ -392,53 +377,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.multi_entries;
         }
     const auto c3 = std::chrono::steady_clock::now();
-    // the pool takes at most kMaxSplitMulti jobs a batch; v8 per-expert layers run each distinct format with its own
-    // activation encoding so mixed quant experts always compute exact results.
-    if (!per_expert) {
-        for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
-            d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
-                                           std::min(ExpertPool::kMaxSplitMulti, njobs - j0));
-    } else if (njobs > 0) {
-        struct JobGroup {
-            NativeFmt fmt;
-            std::vector<ExpertJobMulti> jobs;
-            std::vector<uint8_t> act_buf;
-            std::vector<ActQ> q2_buf;
+    ExpertPool::AfterDown adapt;
+    if (d.row_adapter != nullptr)
+        adapt = [&](const ExpertJobMulti& job, int t, const float* h) {
+            const int64_t i = (job.out[t] - out) / H;   // the entry: its row and its expert
+            if (const adapter::Factors* f = d.adapters->host(expert_place, d.row_adapter[i / k]))
+                adapter::add_expert(*f, d.adapters->places().list[(size_t) expert_place], (int) ids[i], h, job.out[t]);
         };
-        std::vector<JobGroup> groups_cpu;
-        for (int j = 0; j < njobs; ++j) {
-            const NativeFmt& jf = lay.fmt_of(d.layers, job_expert[(size_t) j]);
-            size_t gi = 0;
-            while (gi < groups_cpu.size() && !same_fmt(groups_cpu[gi].fmt, jf)) ++gi;
-            if (gi == groups_cpu.size()) {
-                JobGroup g;
-                g.fmt = jf;
-                g.act_buf.resize((size_t) n_tok * act_stride);
-                g.q2_buf.resize((size_t) n_tok);
-                const bool is_q2 = basalt::kernels::cpu::q2_native_kernels(jf.gu_type);
-                for (int64_t t = 0; t < n_tok; ++t) {
-                    if (is_q2) act_quant_any(x_f + (size_t) t * H, H, g.q2_buf[(size_t) t]);
-                    else native_quant_act(jf, x_f + (size_t) t * H, g.act_buf.data() + (size_t) t * act_stride);
-                }
-                groups_cpu.push_back(std::move(g));
-            }
-            ExpertJobMulti copy = d.jobs_multi[(size_t) j];
-            auto& grp = groups_cpu[gi];
-            const bool is_q2 = basalt::kernels::cpu::q2_native_kernels(grp.fmt.gu_type);
-            for (int ti = 0; ti < copy.nt; ++ti) {
-                const ptrdiff_t t_idx = (const uint8_t*) copy.nact[ti] - d.nact_multi.data();
-                const int64_t t = act_stride ? (int64_t) (t_idx / (ptrdiff_t) act_stride) : 0;
-                if (is_q2) copy.act[ti] = &grp.q2_buf[(size_t) t];
-                else copy.nact[ti] = grp.act_buf.data() + (size_t) t * act_stride;
-            }
-            grp.jobs.push_back(copy);
-        }
-        for (auto& grp : groups_cpu) {
-            for (size_t j0 = 0; j0 < grp.jobs.size(); j0 += ExpertPool::kMaxSplitMulti)
-                d.pool->run_split_multi_native(grp.fmt, grp.jobs.data() + j0,
-                                               (int) std::min<size_t>(ExpertPool::kMaxSplitMulti, grp.jobs.size() - j0));
-        }
-    }
+    // the pool takes at most kMaxSplitMulti jobs a batch
+    for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
+        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
+                                       std::min(ExpertPool::kMaxSplitMulti, njobs - j0), !d.prompt, adapt ? &adapt : nullptr);
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {
@@ -451,49 +400,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     const auto c4 = std::chrono::steady_clock::now();
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    if (auto* row = window_trace::layer(d.layers)) {
-        row->jobs = njobs;
-        for (int j = 0; j < njobs; ++j) {
-            const int width = d.jobs_multi[(size_t) j].nt;
-            if (width >= 1 && width <= 8) ++row->job_width[width - 1];
-        }
-        row->run = window_trace::us(c3, c4);
-        row->activation = window_trace::us(c1, c2);
-        row->dispatch = window_trace::us(c2, c3);
-        row->workers = d.pool->active_workers();
-        row->plan = window_trace::us(c0, c1);
-        row->fetches = d.fetch_groups[(size_t) d.layers];
-        for (int64_t i = 0; i < n; ++i) {
-            if (ids[i] < 0) continue;
-            if (kind[i] < 0) ++row->cpu;
-            else if (kind[i] == 0) ++row->gpu;
-            else if (kind[i] == 1) ++row->bus;
-            else ++row->peer;
-            int64_t j = 0;
-            while (j < i && ids[j] != ids[i]) ++j;
-            if (j == i) {
-                ++row->unique;
-                if (ext && kind[i] == 1) ++row->fetches;
-            }
-        }
-        row->staged = row->fetches * (long long) lay.blob_bytes(d.layers);
-    }
     d.ms_plan += ms(c0, c1);
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
-    for (int64_t i = 0; i < n_tok * k; ++i) {
-        const int64_t e = ids[i];
-        if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
-    }
-    if (cost && host_plan && n_tok <= kGroupMaxEntries && d.bus_gbps > 0) {
-        if (njobs) cost->prep((int) n_tok).update(1e3 * ms(c1, c3));
-        cost->observe((int) n_tok, njobs, (int) (d.multi_entries - entry_start), 1e3 * ms(c3, c4),
-                      d.fetch_groups[(size_t) d.layers], lay.blob_bytes(d.layers) / (d.bus_gbps * 1e3), disk_jobs);
-    }
-    if (njobs > 0 && n_tok > 12 && !d.fixed_costs) d.cpu_us_expert += 0.02 * (1e3 * ms(c3, c4) / (double) njobs - d.cpu_us_expert);
-    if (njobs > 0 && !d.layer_misses.empty() && (size_t) d.layers < d.layer_misses.size())
-        d.layer_misses[(size_t) d.layers] += (uint64_t) njobs;
+    if (njobs > 0 && n_tok > 12 && !d.fixed_costs) d.cpu_us_expert += 0.02 * (1e3 * ms(c3, c4) / (double) njobs - d.cpu_us_expert);   // (what the pool took a job: a wide window's)
     d.multi_misses += njobs;
     ++d.layers;
     d.experts += n_tok * k;

@@ -9,12 +9,13 @@
 // The m16n8k16 fragment use (the scores' accumulators reused as the probabilities' A fragments, keys and values through
 // ldmatrix) follows FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT). The softmax is online, in fp32,
 // base 2 (the hardware's ex2); a row's output is multiplied by sigmoid of its gate as it is stored.
+#include "basalt/kernels/e4m3.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "kv_fp4.cuh"
 #include "basalt/kernels/rotated_kv.cuh"
 #include "basalt/kernels/hybrid_kv.cuh"
-#include "stq_pair_common.cuh"
+#include "../../../kernels/cuda/stq_pair_common.cuh"
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -64,7 +65,7 @@ __device__ __forceinline__ float ex2(float x) {
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
-#if !defined(BASALT_ARCH_BELOW_SM90)
+#if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ void bar_init(uint64_t* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(su32(b)), "r"(n));
 }
@@ -94,7 +95,7 @@ __device__ __forceinline__ void tma2(void* dst, const void* map, int c0, int c1,
                  : "memory");
 }
 
-#endif  // !defined(BASALT_ARCH_BELOW_SM90)
+#endif  // BASALT_CUDA_CC >= 90
 
 // A tensor map as a kernel argument (as fp4_dense.cu: the bytes at the alignment the hardware needs)
 struct alignas(64) MapArg {
@@ -107,24 +108,6 @@ static_assert(sizeof(MapArg) == sizeof(CUtensorMap), "a map argument is the map'
 // ldmatrix reads of 8 rows find 8 different banks.
 template <int kKeys> __device__ __forceinline__ int sw(int r, int c) {
     return (c >> 6) * kKeys * 64 + r * 64 + ((((c & 63) >> 3) ^ (r & 7)) << 3) + (c & 7);
-}
-
-// Eight signed bytes in one scale group. 0x6400 | (c ^ 0x80) is exactly 1024 + c + 128
-// in FP16. Inline and staged attention must round the product in exactly the same way.
-template <int KF>
-__device__ __forceinline__ uint4 decode_i8(uint2 w, const __half* scales, int head, int col8) {
-    constexpr int group = i8_group((KvType) KF);
-    const __half sc = scales[(head * HD + 8 * col8) / group];
-    const __half2 sc2 = __half2(sc, sc), bias = __float2half2_rn(1152.f);
-    const unsigned a = w.x ^ 0x80808080u, b = w.y ^ 0x80808080u;
-    unsigned q[4] = {__byte_perm(a, 0x64646464u, 0x5140), __byte_perm(a, 0x64646464u, 0x7362),
-                     __byte_perm(b, 0x64646464u, 0x5140), __byte_perm(b, 0x64646464u, 0x7362)};
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[k]), bias), sc2);
-        q[k] = *reinterpret_cast<const unsigned*>(&v);
-    }
-    return make_uint4(q[0], q[1], q[2], q[3]);
 }
 
 // Decode one quantized global cache [0..cells-1] into contiguous [cells][n_kv][HD] fp16 cells, producing the exact fp16
@@ -150,15 +133,29 @@ __device__ __forceinline__ void stage_kv_to_fp16_body(const uint8_t* __restrict_
         out = kv4_decode8(codes, sc);
     } else if constexpr (KF == (int) KvType::F8) {
         const uint2 w2 = *reinterpret_cast<const uint2*>(src + h * HD + 8 * g8);
-        const __half2 a0 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x & 0xffffu), __NV_E4M3));
-        const __half2 a1 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x >> 16), __NV_E4M3));
-        const __half2 a2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y & 0xffffu), __NV_E4M3));
-        const __half2 a3 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y >> 16), __NV_E4M3));
+        const __half2 a0 = kernels::e4m3x2_f16x2(w2.x);
+        const __half2 a1 = kernels::e4m3x2_f16x2(w2.x >> 16);
+        const __half2 a2 = kernels::e4m3x2_f16x2(w2.y);
+        const __half2 a3 = kernels::e4m3x2_f16x2(w2.y >> 16);
         out = make_uint4(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1),
                          *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
     } else {
         const uint2 w2 = *reinterpret_cast<const uint2*>(src + h * HD + 8 * g8);
-        out = decode_i8<KF>(w2, reinterpret_cast<const __half*>(src + n_kv * HD), h, g8);
+        const __half* scales = reinterpret_cast<const __half*>(src + n_kv * HD);
+        const __half sc = scales[h * (HD / kKvGroup) + (8 * g8) / kKvGroup];
+        const __half2 sc2 = __half2(sc, sc), bias = __half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
+        const unsigned u0 = w2.x ^ 0x80808080u, u1 = w2.y ^ 0x80808080u;
+        unsigned q[4];
+        q[0] = __byte_perm(u0, 0x64646464u, 0x5140);
+        q[1] = __byte_perm(u0, 0x64646464u, 0x7362);
+        q[2] = __byte_perm(u1, 0x64646464u, 0x5140);
+        q[3] = __byte_perm(u1, 0x64646464u, 0x7362);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[k]), bias), sc2);
+            q[k] = *reinterpret_cast<const unsigned*>(&v);
+        }
+        out = make_uint4(q[0], q[1], q[2], q[3]);
     }
     *reinterpret_cast<uint4*>(dst) = out;
 }
@@ -188,7 +185,6 @@ struct PromptArgs {
     // chunk's end down, the rest `small` positions each from row `split` down (shape(), so the last wave is not a few
     // full blocks on a card otherwise idle)
     int big, small, split;
-    bool sparse = false;
     float* observations = nullptr;
     int observation_stride = 0;
 };
@@ -196,7 +192,7 @@ struct PromptArgs {
 constexpr int kConsumers = 7;   // a block's computing warps; one more stages (fp16) or fetches and converts (int8, E4M3, NVFP4)
 constexpr int kSelfWarps = 12;  // or, over fp16 tiles of 32 keys, all of a block's warps compute and the first lane stages
 
-#if !defined(BASALT_ARCH_BELOW_SM90)
+#if BASALT_CUDA_CC >= 90
 // KF: the cache format (KvType); kKeys keys a tile, kStages fp16 tile stages, kRawStages raw ones (int8, E4M3, NVFP4)
 template <int KF, int kKeys, int kStages, int kRawStages>
 struct Cfg {
@@ -209,7 +205,7 @@ struct Cfg {
     // (NVFP4: a row's codes are HD / 2 bytes, and like int8 each row takes 16 bytes of scales: 8 a head)
     static constexpr int kRowB = KF == (int) KvType::N4 ? HD / 2 : HD;
     static constexpr int kRawCodes = 2 * kKeys * kRowB;
-    static constexpr int kRaw = kRawCodes + (scaled_i8((KvType) KF) || KF == (int) KvType::N4 ? 2 * kKeys * 16 : 0);
+    static constexpr int kRaw = kRawCodes + (KF == (int) KvType::I8 || KF == (int) KvType::N4 ? 2 * kKeys * 16 : 0);
     static constexpr int kRawAt = kStages * kStage;
     static constexpr int kBarAt = kRawAt + (kDirect ? 0 : kRawStages * kRaw);
     static constexpr size_t smem() { return (size_t) kBarAt + (2 * kStages + kRawStages) * 8; }   // then the barriers
@@ -290,7 +286,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             bar_expect(rfull + r, C::kRaw);
             tma3(raw, &a.kmap, 0, h, c0, rfull + r);
             tma3(raw + kKeys * C::kRowB, &a.vmap, 0, h, c0, rfull + r);
-            if constexpr (scaled_i8((KvType) KF) || KF == (int) KvType::N4) {
+            if constexpr (KF == (int) KvType::I8 || KF == (int) KvType::N4) {
                 tma2(raw + C::kRawCodes, &a.ksmap, 0, c0, rfull + r);
                 tma2(raw + C::kRawCodes + kKeys * 16, &a.vsmap, 0, c0, rfull + r);
             }
@@ -306,15 +302,31 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                                       raw[C::kRawCodes + row * 16 + h * (HD / kKvGroup4) + c / 2]);
                 } else if constexpr (KF == (int) KvType::F8) {
                     const uint2 w2 = *reinterpret_cast<const uint2*>(raw + row * HD + 8 * c);
-                    const __half2 a0 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x & 0xffffu), __NV_E4M3));
-                    const __half2 a1 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x >> 16), __NV_E4M3));
-                    const __half2 a2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y & 0xffffu), __NV_E4M3));
-                    const __half2 a3 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y >> 16), __NV_E4M3));
+                    const __half2 a0 = kernels::e4m3x2_f16x2(w2.x);
+                    const __half2 a1 = kernels::e4m3x2_f16x2(w2.x >> 16);
+                    const __half2 a2 = kernels::e4m3x2_f16x2(w2.y);
+                    const __half2 a3 = kernels::e4m3x2_f16x2(w2.y >> 16);
                     out = make_uint4(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1),
                                      *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
                 } else {
                     const uint2 w2 = *reinterpret_cast<const uint2*>(raw + row * HD + 8 * c);
-                    out = decode_i8<KF>(w2, reinterpret_cast<const __half*>(raw + C::kRawCodes + row * 16), h, c);
+                    // code c exactly as fp16 (0x6400 | (c ^ 0x80) is 1024 + c + 128), times the scale rounded once: the
+                    // product of an int8 and an fp16 is exact in fp32, so this is (float) c * scale rounded to fp16
+                    const __half* scales = reinterpret_cast<const __half*>(raw + C::kRawCodes + row * 16);
+                    const __half sc = scales[h * (HD / kKvGroup) + (8 * c) / kKvGroup];
+                    const __half2 sc2 = __half2(sc, sc), bias = __half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
+                    const unsigned u0 = w2.x ^ 0x80808080u, u1 = w2.y ^ 0x80808080u;
+                    unsigned q[4];
+                    q[0] = __byte_perm(u0, 0x64646464u, 0x5140);
+                    q[1] = __byte_perm(u0, 0x64646464u, 0x7362);
+                    q[2] = __byte_perm(u1, 0x64646464u, 0x5140);
+                    q[3] = __byte_perm(u1, 0x64646464u, 0x7362);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[k]), bias), sc2);
+                        q[k] = *reinterpret_cast<const unsigned*>(&v);
+                    }
+                    out = make_uint4(q[0], q[1], q[2], q[3]);
                 }
                 const int part = row >= kKeys, rr = row - part * kKeys;
                 *reinterpret_cast<uint4*>(kt + part * kKeys * HD + sw<kKeys>(rr, 8 * c)) = out;
@@ -498,7 +510,7 @@ MapArg encode(CUtensorMapDataType type, int rank, const void* base, const cuuint
     return d;
 }
 
-#endif  // !defined(BASALT_ARCH_BELOW_SM90)
+#endif  // BASALT_CUDA_CC >= 90
 
 // The blocks of a chunk: full ones while they fill whole waves of the card's SMs (one block an SM), then the remaining
 // positions in at most one wave of smaller blocks, so the last wave's positions spread over every SM (a consumer alone on
@@ -516,7 +528,7 @@ int shape(PromptArgs& a, int rows, int G, int warps) {
     return big + n_kv * ((a.split + a.small - 1) / a.small);
 }
 
-#if !defined(BASALT_ARCH_BELOW_SM90)
+#if BASALT_CUDA_CC >= 90
 template <int KF, int kKeys, int kStages, int kRawStages = 0>
 void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
@@ -542,7 +554,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
         const cuuint64_t ks[2] = {rb, (cuuint64_t) kv.cs}, vs[2] = {rb, (cuuint64_t) kv.vcs};
         a.kmap = encode(CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, kv.k, dim, ks, box, CU_TENSOR_MAP_SWIZZLE_NONE);
         a.vmap = encode(CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, kv.v, dim, vs, box, CU_TENSOR_MAP_SWIZZLE_NONE);
-        if constexpr (scaled_i8((KvType) KF) || KF == (int) KvType::N4) {
+        if constexpr (KF == (int) KvType::I8 || KF == (int) KvType::N4) {
             const cuuint64_t sdim[2] = {16, cells}, kss[1] = {(cuuint64_t) kv.cs}, vss[1] = {(cuuint64_t) kv.vcs};
             const cuuint32_t sbox[2] = {16, kKeys};
             const int64_t at = (int64_t) a.sh.n_kv * C::kRowB;   // a cell's scales after its codes
@@ -555,17 +567,6 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     const auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
-}
-#endif  // !defined(BASALT_ARCH_BELOW_SM90)
-// The adaptive paths need a conditional V fetch, not a pre-issued TMA transfer.
-#include "attn_prompt_sm89.cuh"
-
-__global__ void unrotate_gate(AttnPrompt a) {
-    __shared__ float buffer[HD];
-    const int d = threadIdx.x, h = blockIdx.x % a.sh.n_head, r = blockIdx.x / a.sh.n_head;
-    auto& out = a.out[(size_t) blockIdx.x * HD + d];
-    const float g = a.gate[(size_t) r * a.ld_gate + h * HD + d];
-    out = stq_detail::fwht128(out, buffer, d) * (1.f / (1.f + expf(-g)));
 }
 
 template <int KF, int kKeys, int kStages>
@@ -589,12 +590,17 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
     a.kv.v = v_out;
     // Preserve physical ring capacity so wrapped sliding windows and partial reads both match inline.
     a.kv.cs = a.kv.vcs = (int64_t) n_kv * HD * sizeof(__half);
-#if !defined(BASALT_ARCH_BELOW_SM90)
     launch<(int) KvType::F16, kKeys, kStages>(a, rows, G, st);
-#else
-    launch_ada<(int) KvType::F16, kKeys>(a, rows, G, st);
-#endif
     return true;
+}
+#endif  // BASALT_CUDA_CC >= 90
+#include "attn_prompt_sm89.cuh"
+__global__ void unrotate_gate(AttnPrompt a) {
+    __shared__ float buffer[HD];
+    const int d = threadIdx.x, h = blockIdx.x % a.sh.n_head, r = blockIdx.x / a.sh.n_head;
+    auto& out = a.out[(size_t) blockIdx.x * HD + d];
+    const float g = a.gate[(size_t) r * a.ld_gate + h * HD + d];
+    out = bk::stq_detail::fwht128(out, buffer, d) * (1.f / (1.f + expf(-g)));
 }
 
 }  // namespace
@@ -605,7 +611,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     // a block's 16 * kConsumers rows are whole positions' heads
     // an int8 cell's scales of every head in the 16 bytes a row stages
     if (p.sh.hd != HD || G < 1 || p.sh.n_head % p.sh.n_kv || G > kMaxGroup || (16 * kConsumers) % G || (16 * kSelfWarps) % G ||
-        p.sh.n_kv * (HD / kKvGroup4) > 16)
+        p.sh.n_kv * (HD / kKvGroup) * 2 > 16 || p.sh.n_kv * (HD / kKvGroup4) > 16)
         throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
     PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, {}, {}, {}, {}, 0, 0, 0};
     const cudaStream_t st = (cudaStream_t) stream;
@@ -630,46 +636,36 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
             a.observation_stride = tier->pages * 4;
         }
     }
-    const auto run = [&]<KvType type>() {
-        constexpr int fmt = (int) type;
-        constexpr int keys = type == KvType::F16 || type == KvType::F8 ? 48 : 32;
-        if constexpr (type != KvType::F16) {
-            if (try_launch_staged<fmt, keys, keys == 48 ? 3 : 5>(p, a, rows, G, st)) return;
-        }
-#if !defined(BASALT_ARCH_BELOW_SM90)
-        if constexpr (type == KvType::F16) launch<fmt, keys, 3>(a, rows, G, st);
-        else if constexpr (type == KvType::F8) launch<fmt, keys, 3, 2>(a, rows, G, st);
-        else launch<fmt, keys, 4, 3>(a, rows, G, st);
-#else
-        launch_ada<fmt, keys>(a, rows, G, st);
-#endif
-    };
-    // The caller cuts prompt chunks on the journal grid. Until the first seal
-    // use exactly FP16's 48-key softmax order, not the 32-key packed order.
     const bool native = hybrid_kv(p.kv_type) && p.pos0 < p.kv.journal.shape(HD).native_rows();
-    switch (native ? KvType::F16 : p.kv_type) {
-    case KvType::F16LSA:
-        a.sparse = true;
-        launch_ada<(int) KvType::F16LSA, 48>(a, rows, G, st);
-        break;
-    case KvType::Rotated:
-    case KvType::RotatedLSA:
-    case KvType::Hybrid4:
-    case KvType::Hybrid4LSA:
-    case KvType::Hybrid7V6:
-    case KvType::Hybrid3Qjl:
-        a.sparse = sparse_kv(p.kv_type) && !hybrid_kv(p.kv_type);
-        if (p.kv_type == KvType::Hybrid3Qjl) launch_ada<(int) KvType::Hybrid3Qjl, 32>(a, rows, G, st);
-        else if (hybrid_kv(p.kv_type)) launch_ada<(int) KvType::Hybrid4, 32>(a, rows, G, st);
-        else launch_ada<(int) KvType::Rotated, 32>(a, rows, G, st);
-        unrotate_gate<<<rows * p.sh.n_head, HD, 0, st>>>(p);
+    const auto type = native ? KvType::F16 : p.kv_type;
+    if (rotated_kv(type) || sparse_kv(type)) {
+        if (type == KvType::Hybrid3Qjl) launch_ada<(int) KvType::Hybrid3Qjl, 32>(a, rows, G, st);
+        else if (hybrid_kv(type)) launch_ada<(int) KvType::Hybrid4, 32>(a, rows, G, st);
+        else if (type == KvType::RotatedLSA) launch_ada<(int) KvType::RotatedLSA, 32>(a, rows, G, st);
+        else if (rotated_kv(type)) launch_ada<(int) KvType::Rotated, 32>(a, rows, G, st);
+        else launch_ada<(int) KvType::F16LSA, 32>(a, rows, G, st);
+        if (rotated_kv(type)) unrotate_gate<<<rows * p.sh.n_head, HD, 0, st>>>(p);
         if (a.observations) core::protect_pages(*tier, sealed, p.sh.n_head, st);
-        break;
-    case KvType::F16: run.template operator()<KvType::F16>(); break;
-    case KvType::I8: run.template operator()<KvType::I8>(); break;
-    case KvType::I8G32: run.template operator()<KvType::I8G32>(); break;
-    case KvType::N4: run.template operator()<KvType::N4>(); break;
-    case KvType::F8: run.template operator()<KvType::F8>(); break;
+    } else {
+        constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
+#if BASALT_CUDA_CC >= 90
+        if (type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
+        else if (type == KvType::I8) {
+            if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
+        } else if (type == KvType::N4) {
+            if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
+        } else {
+            if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
+        }
+#else   // below sm_90: tiles of 32 keys, streamed in by the whole block (launch_ada_stream), or one at a time where a quantized cache has no room to be written out
+        const auto run = [&](auto kf) {   // (the same bits either way)
+            if (!launch_ada_stream<kf()>(a, rows, G, p.stage_k, p.stage_v, p.stage_bytes, st)) launch_ada<kf(), kAdaKeys>(a, rows, G, st);
+        };
+        if (type == KvType::F16) run(std::integral_constant<int, F16>{});
+        else if (type == KvType::I8) run(std::integral_constant<int, I8>{});
+        else if (type == KvType::N4) run(std::integral_constant<int, N4>{});
+        else run(std::integral_constant<int, F8>{});
+#endif
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));

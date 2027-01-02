@@ -1,9 +1,10 @@
 // src/models/deepseek41/pack_test.cpp - CPU unit tests for DeepSeek-V4.1 open_pack validation:
 // geometry bounds, tensor table bounds, experts.layout duplicate/zero/bounds checks, and Engram
-// row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8) and hash/section bounds. No GPU.
+// row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0, Q4_K) and hash/section bounds. No GPU.
 #include "models/deepseek41/pack.hpp"
 
 #include "basalt/core/model_format.hpp"
+#include "basalt/platform/file.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -138,7 +140,7 @@ bool try_open(const Spec& sp, Pack& p, std::string& err) {
     return open_pack(tp.str(), p, err);
 }
 
-void expect_reject(const Spec& sp, const char* label, const char* needle) {
+void expect_reject(const Spec& sp, const char* label, const std::string& needle) {
     Pack p;
     std::string err;
     const bool ok = try_open(sp, p, err);
@@ -149,7 +151,7 @@ void expect_reject(const Spec& sp, const char* label, const char* needle) {
 }  // namespace
 
 int main() {
-    // 1. Valid packs across all five supported Engram row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8).
+    // 1. Valid packs across all seven supported Engram row types.
     struct RowTypeCase {
         int type;
         size_t row_bytes;
@@ -161,6 +163,8 @@ int main() {
         {kEngramQ6K, 210, "Q6_K"},
         {kEngramMxfp4, 136, "MXFP4"},
         {kEngramMxfp8, 264, "MXFP8"},
+        {kEngramQ2_0, 72, "Q2_0"},
+        {kEngramQ4K, 144, "Q4_K"},
     };
     for (const RowTypeCase& tc : types) {
         Spec sp;
@@ -287,10 +291,34 @@ int main() {
     {
         Spec sp;
         sp.engram_meta =
-            R"({"section":"engram","rows":5,"row_values":256,"row_bytes":144,"type_id":12,)"
+            R"({"section":"engram","rows":5,"row_values":256,"row_bytes":272,"type_id":8,)"
             R"("ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
             R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
-        expect_reject(sp, "unsupported engram type Q4_K", "Q6_K, MXFP4 and MXFP8");
+        sp.engram_bytes = 5 * 272;
+        expect_reject(sp, "unsupported engram type Q8_0", "IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0 and Q4_K");
+    }
+    // wrong row_bytes for Q2_0 (4 * 18 = 72) and Q4_K (one 144-byte super-block)
+    for (const auto& [type, want_bytes, wrong_bytes, label] :
+         std::vector<std::tuple<int, size_t, size_t, const char*>>{{42, 72, 144, "Q2_0"},
+                                                                   {12, 144, 72, "Q4_K"}}) {
+        Spec sp;
+        sp.engram_meta = "{\"section\":\"engram\",\"rows\":5,\"row_values\":256,\"row_bytes\":" +
+                         std::to_string(wrong_bytes) + ",\"type_id\":" + std::to_string(type) +
+                         R"(,"ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
+                         R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
+        sp.engram_bytes = 5 * want_bytes;
+        expect_reject(sp, label, "the Engram rows are type " + std::to_string(type));
+    }
+    // row values that are not whole blocks of Q2_0 (64) or Q4_K (256)
+    for (const auto& [type, rv, label] : std::vector<std::tuple<int, int, const char*>>{{42, 63, "Q2_0"},
+                                                                                         {12, 128, "Q4_K"}}) {
+        Spec sp;
+        sp.engram_meta = "{\"section\":\"engram\",\"rows\":5,\"row_values\":" + std::to_string(rv) +
+                         R"(,"row_bytes":144,"type_id":)" + std::to_string(type) +
+                         R"(,"ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
+                         R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
+        sp.engram_bytes = 5 * 144;
+        expect_reject(sp, label, "rows of 256 values are read");
     }
     {
         Spec sp;
@@ -337,6 +365,180 @@ int main() {
             R"("ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":99,)"
             R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
         expect_reject(sp, "engram pad_token_id out of range", "pad_token_id");
+    }
+
+    // 7. v8 per-expert layout (STQ-Trellis mixed rates).
+    {
+        Spec sp;
+        // layer 0: 4 experts with sizes 64, 48, 32, 32 (total 176, max 64); layer 1: uniform 4 * 32 = 128
+        sp.layout = "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 4, total 304)\n"
+                    "0 208 208 0 64 208\n"
+                    "e 0 3 192 192 192 32\n"
+                    "e 0 0 208 208 208 64\n"
+                    "e 0 1 200 196 200 48\n"
+                    "e 0 2 192 192 192 32\n"
+                    "1 192 192 176 32 192\n";
+        sp.experts_bytes = 304;
+        Pack p;
+        std::string err;
+        check(try_open(sp, p, err), "v8 mixed per-expert + uniform pack opens", err);
+        if (p.experts.size() == 2) {
+            const ExpertLayer& l0 = p.experts[0];
+            const ExpertLayer& l1 = p.experts[1];
+            check(l0.has_per_expert() && !l1.has_per_expert(), "v8 per-expert flag per layer");
+            check(l0.blob_bytes == 64 && l0.total_bytes(4) == 176, "v8 layer 0 slot and total bytes");
+            check(l0.blob_offset(0) == 0 && l0.blob_offset(1) == 64 && l0.blob_offset(2) == 112 &&
+                      l0.blob_offset(3) == 144,
+                  "v8 layer 0 cumulative offsets");
+            check(l0.gu_type_of(1) == 200 && l0.d_type_of(1) == 196 && l0.blob_size(1) == 48,
+                  "v8 layer 0 mixed gu/d expert");
+            check(l1.blob_offset(2) == 176 + 64 && l1.total_bytes(4) == 128, "v8 uniform layer 1");
+        }
+    }
+    {
+        Spec sp;
+        sp.layout = "# experts v8\n"
+                    "0 208 208 0 64 208\n"
+                    "e 0 0 208 208 208 64\n"
+                    "e 0 1 192 192 192 32\n"
+                    "e 0 2 192 192 192 32\n"
+                    "1 192 192 128 32 192\n";
+        sp.experts_bytes = 256;
+        expect_reject(sp, "v8 missing expert line", "missing expert");
+    }
+    {
+        Spec sp;
+        sp.layout = "# experts v8\n"
+                    "0 208 208 0 64 208\n"
+                    "e 0 0 208 208 200 64\n"
+                    "e 0 1 192 192 192 32\n"
+                    "e 0 2 192 192 192 32\n"
+                    "e 0 3 192 192 192 32\n"
+                    "1 192 192 160 32 192\n";
+        sp.experts_bytes = 288;
+        expect_reject(sp, "v8 gate/up type mismatch", "gate and up differ");
+    }
+    {
+        Spec sp;
+        sp.layout = "# experts v8\n"
+                    "0 208 208 0 80 208\n"
+                    "e 0 0 208 208 208 64\n"
+                    "e 0 1 192 192 192 32\n"
+                    "e 0 2 192 192 192 32\n"
+                    "e 0 3 192 192 192 32\n"
+                    "1 192 192 160 32 192\n";
+        sp.experts_bytes = 288;
+        expect_reject(sp, "v8 slot bytes mismatch", "widest expert");
+    }
+
+    // Native-width dense tensor type validation (#1898)
+    {
+        Spec sp;
+        sp.tensors =
+            R"({"token_embd.weight":{"type_id":14,"shape":[256,4],"offset":0,"bytes":32},)"
+            R"("output_norm.weight":{"type_id":0,"shape":[256],"offset":32,"bytes":16},)"
+            R"("blk.0.hc_attn_fn.weight":{"type_id":0,"shape":[256,24],"offset":48,"bytes":16},)"
+            R"("blk.0.attn_compressor_kv.weight":{"type_id":30,"shape":[256,16],"offset":64,"bytes":16},)"
+            R"("blk.0.indexer.attn_k.weight":{"type_id":30,"shape":[256,16],"offset":80,"bytes":16},)"
+            R"("blk.0.ffn_gate_inp.weight":{"type_id":30,"shape":[256,4],"offset":96,"bytes":16},)"
+            R"("blk.1.ffn_gate_inp.weight":{"type_id":0,"shape":[256,4],"offset":112,"bytes":16},)"
+            R"("blk.0.attn_kv.weight":{"type_id":8,"shape":[256,16],"offset":128,"bytes":16}})";
+        Pack p;
+        std::string err;
+        check(try_open(sp, p, err), "valid F32/BF16 native tensors + F32/BF16 router + Q8_0 attn_kv accepted", err);
+    }
+    for (const auto& [tname, tid, want] : std::vector<std::tuple<const char*, int, const char*>>{
+             {"blk.0.hc_attn_fn.weight", 8, "expected F32 (type 0)"},
+             {"blk.1.hc_ffn_fn.weight", 30, "expected F32 (type 0)"},
+             {"blk.0.attn_norm.weight", 30, "expected F32 (type 0)"},
+             {"blk.0.exp_probs_b_vl.bias", 8, "expected F32 (type 0)"},
+             {"output_norm.weight", 8, "expected F32 (type 0)"},
+             {"blk.0.ffn_gate_inp.weight", 8, "expected F32 (type 0) or BF16 (type 30)"},
+             {"blk.0.attn_compressor_kv.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.attn_compressor_gate.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.indexer.attn_k.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.indexer.attn_q_b.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.indexer.proj.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+         }) {
+        Spec sp;
+        sp.tensors = std::string(R"({"token_embd.weight":{"type_id":14,"shape":[256,4],"offset":0,"bytes":32},")") +
+                     tname + R"(":{"type_id":)" + std::to_string(tid) + R"(,"shape":[256,4],"offset":32,"bytes":32}})";
+        expect_reject(sp, tname, want);
+    }
+
+    // is_router_weight and f32_range_is_bf16 validation
+    {
+        check(is_router_weight("blk.0.ffn_gate_inp.weight"), "is_router_weight matches layer router");
+        check(is_router_weight("blk.39.ffn_gate_inp.weight"), "is_router_weight matches last layer router");
+        check(!is_router_weight("ffn_gate_inp.weight"), "is_router_weight requires prefix");
+        check(!is_router_weight("blk.0.ffn_gate_inp.weight.bias"), "is_router_weight requires suffix");
+
+        const auto dir = std::filesystem::temp_directory_path();
+        TempPack tf{dir / ("ds41_bf16_check_" + std::to_string(++g_case_id) + ".bin")};
+        // > 256 KiB payload to cross the chunk boundary, with odd element count at tail and single non-BF16 at end
+        constexpr size_t kExact = 65539;
+        std::vector<uint32_t> vals(kExact + 1);
+        for (size_t i = 0; i < kExact; ++i) vals[i] = ((uint32_t) (0x3f80u + (i & 0x7fu))) << 16;
+        vals[kExact] = 0x3f800001u;
+        {
+            std::ofstream os(tf.path, std::ios::binary);
+            os.write(reinterpret_cast<const char*>(vals.data()), (std::streamsize) (vals.size() * sizeof(uint32_t)));
+        }
+        const int fd = basalt::platform::open_fd_utf8(utf8_path(tf.path));
+        check(fd >= 0, "open bf16 tmp");
+        if (fd >= 0) {
+            bool exact = false;
+            std::string err;
+            check(f32_range_is_bf16(fd, 0, kExact * 4, exact, err) && exact, "exact bf16 across chunk + odd tail");
+            check(f32_range_is_bf16(fd, 0, (kExact + 1) * 4, exact, err) && !exact, "non-zero low-16 rejected at tail");
+            check(f32_range_is_bf16(fd, kExact * 4, 4, exact, err) && !exact, "single non-bf16 float rejected");
+            check(f32_range_is_bf16(fd, 0, 0, exact, err) && !exact, "empty range returns exact=false");
+            check(f32_range_is_bf16(fd, 0, 6, exact, err) && !exact, "unaligned bytes returns exact=false");
+            check(f32_range_is_bf16(-1, 0, 16, exact, err) && !exact, "negative fd returns exact=false");
+            basalt::platform::close_fd(fd);
+        }
+    }
+
+    // validate_mmq_expert_layer: uniform layers, per-expert uniform layers, unsupported per-expert types, mixed types, malformed tables
+    {
+        auto mock_fits = [](int t, int64_t rows) { return (t == 12 || t == 14) && rows > 0; };
+        std::string verr;
+
+        ExpertLayer uniform;
+        uniform.gu_type = 12;
+        uniform.d_type = 14;
+        check(validate_mmq_expert_layer(uniform, 0, 2304, 5120, mock_fits, verr), "uniform MMQ layer accepted");
+
+        ExpertLayer bad_uniform = uniform;
+        bad_uniform.d_type = 99;
+        check(!validate_mmq_expert_layer(bad_uniform, 3, 2304, 5120, mock_fits, verr) &&
+                  verr.find("layer 3") != std::string::npos,
+              "unsupported uniform MMQ layer rejected");
+
+        ExpertLayer per_ok = uniform;
+        per_ok.expert_gu_type = {12, 12, 12};
+        per_ok.expert_d_type = {14, 14, 14};
+        per_ok.expert_bytes = {64, 64, 64};
+        per_ok.expert_off = {0, 64, 128};
+        check(validate_mmq_expert_layer(per_ok, 1, 2304, 5120, mock_fits, verr), "matching per-expert MMQ layer accepted");
+
+        ExpertLayer per_unsup = per_ok;
+        per_unsup.expert_gu_type[2] = 99;
+        check(!validate_mmq_expert_layer(per_unsup, 4, 2304, 5120, mock_fits, verr) &&
+                  verr.find("layer 4 expert 2") != std::string::npos,
+              "unsupported per-expert MMQ type rejected");
+
+        ExpertLayer per_mixed = per_ok;
+        per_mixed.expert_d_type[1] = 12;
+        check(!validate_mmq_expert_layer(per_mixed, 5, 2304, 5120, mock_fits, verr) &&
+                  verr.find("layer 5 expert 1") != std::string::npos && verr.find("mixed") != std::string::npos,
+              "mixed per-expert MMQ format rejected");
+
+        ExpertLayer per_malformed = per_ok;
+        per_malformed.expert_d_type.pop_back();
+        check(!validate_mmq_expert_layer(per_malformed, 6, 2304, 5120, mock_fits, verr) &&
+                  verr.find("malformed") != std::string::npos,
+              "malformed per-expert MMQ table rejected");
     }
 
     if (g_fail == 0) std::printf("ds41_pack_test: ok\n");

@@ -1,7 +1,6 @@
 // basalt/program/serve/loan_moves.cpp - see loan_moves.hpp.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "loan_moves.hpp"
-#include "basalt/core/phase_budget.hpp"
 
 #include <algorithm>
 
@@ -11,6 +10,62 @@ LoanSplit split_loan(const std::vector<LentEntry>& lent, int64_t first) {
     LoanSplit s;
     for (const LentEntry& x : lent) (x.second >= first ? s.again : s.back).push_back(x);
     return s;
+}
+
+size_t loan_return_batch_end(size_t first, size_t count) {
+    return first + std::min(kLoanReturnBatch, count - first);
+}
+
+void order_loan_return(std::vector<LentEntry>& entries, const std::vector<uint32_t>& hist,
+                       const std::vector<int32_t>& profile) {
+    std::sort(entries.begin(), entries.end(), [&](const LentEntry& a, const LentEntry& b) {
+        const size_t ai = (size_t) a.first, bi = (size_t) b.first;
+        const uint32_t au = ai < hist.size() ? hist[ai] : 0, bu = bi < hist.size() ? hist[bi] : 0;
+        if (au != bu) return au > bu;
+        const int32_t ar = ai < profile.size() ? profile[ai] : INT32_MAX;
+        const int32_t br = bi < profile.size() ? profile[bi] : INT32_MAX;
+        return ar != br ? ar < br : a.first < b.first;
+    });
+}
+
+std::optional<std::string> latched_loan_return_error(bool wait, bool multi_slot, const std::string& failed) {
+    if (wait && multi_slot && !failed.empty()) return "expert loan return failed: " + failed;
+    return std::nullopt;
+}
+
+void LoanReturnState::begin(std::vector<LentEntry> lent, size_t n_experts) {
+    entries = std::move(lent);
+    protected_experts.assign(n_experts, 0);
+    for (const LentEntry& entry : entries) protected_experts[(size_t) entry.first] = 1;
+    claimed_ = landed = published = 0;
+}
+
+void LoanReturnState::clear() {
+    entries.clear();
+    protected_experts.clear();
+    before_.clear();
+    claimed_ = landed = published = 0;
+}
+
+void LoanReturnState::end_window(const std::vector<float>& usage) {
+    // Usage decays between rounds. Its increase within this window identifies the experts
+    // just routed, independent of previous requests and the prompt's usage seed.
+    if (usage.size() != protected_experts.size() || before_.size() != usage.size()) return;
+    std::lock_guard lock(order_mu_);
+    if (entries.size() - claimed_ <= kLoanReturnBatch) return;
+    // Within each group keep the order learned from earlier windows of this loan.
+    std::stable_partition(entries.begin() + claimed_, entries.end(), [&](const LentEntry& entry) {
+        const size_t expert = (size_t) entry.first;
+        return usage[expert] > before_[expert];
+    });
+}
+
+void publish_loan_return(const std::vector<LentEntry>& entries, size_t published, size_t landed,
+                         std::vector<int32_t>& residency) {
+    for (size_t i = published; i < landed; ++i) {
+        const auto& [expert, slot] = entries[i];
+        residency[(size_t) expert] = slot;
+    }
 }
 
 int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t* in_ram, const uint8_t* lent_out,
@@ -36,20 +91,14 @@ int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t*
     return routed;
 }
 
-void settle_trades(int32_t* table, int32_t n, const std::vector<IssuedTrade>& issued, bool landed, int32_t miss) {
-    for (const IssuedTrade& x : issued) {
-        int32_t* r = table + (size_t) x.layer * (size_t) n;
-        if (landed) {
-            r[x.t.hot] = x.t.to;
-            r[x.t.cold] = x.t.from;
-        } else {
-            r[x.t.cold] = miss;
-        }
-    }
+uint64_t prompt_floor(int64_t reserve_mib, bool explicit_reserve, bool solo) {
+    const uint64_t reserve = (uint64_t) std::max<int64_t>(0, reserve_mib) << 20;
+    if (!solo) return reserve + (1ull << 30);
+    return explicit_reserve ? reserve : std::min<uint64_t>(reserve, 128ull << 20);
 }
 
 bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes) {
-    return need_bytes > 0 && !core::PhaseBudget{free_bytes, reserve_bytes}.shortfall(need_bytes);
+    return need_bytes > 0 && free_bytes > reserve_bytes && need_bytes <= free_bytes - reserve_bytes;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

@@ -1,0 +1,38 @@
+{
+  "submitter": "jinsoojinsoo",
+  "date": "2026-12-13",
+  "commit": "a9e0d930af",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 23.6
+    },
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 300,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 6.2
+    }
+  ],
+  "ram_gib": 252,
+  "cpu": "AMD Ryzen Threadripper PRO 3975WX, 32 cores",
+  "ram_gbps": 102.8,
+  "os": "Linux",
+  "quant": "Q4_K",
+  "kv": "int8",
+  "prefill_16k_tps": 5070.2,
+  "prefill_64k_tps": 7310.9,
+  "decode_tps": 147.7,
+  "decode_conv_tps": 148.2,
+  "decode_struct_tps": 147.7,
+  "decode_prose_tps": 147.3,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 66661 --kv int8",
+  "notes": "Split mode: layers split across both 3090s. Same self-converted Q4_K_M GGUF pack (--compat-bf16), no MTP drafter, plain decode."
+}

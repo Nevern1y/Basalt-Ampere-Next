@@ -33,12 +33,18 @@ inline size_t hc_mixes_workspace_floats(int n_tokens) { return (size_t) n_tokens
 void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const float* hc_base, int n_tokens,
               const HcArgs& a, float* workspace, float* coef, void* stream);
 
+/// Prompt-chunk mHC mixes: tiled cp.async FP32 projection + sum-of-squares over 32-token blocks, falling back to
+/// `hc_mixes` for small chunks or unaligned geometry. Exact FP32 per-split k-order, independent of n_tokens and row
+/// position.
+void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, const float* hc_base, int n_tokens,
+                     const HcArgs& a, float* workspace, float* coef, void* stream);
+
 /// out[T][n_embd] = sum_s pre[t*pre_stride + s] * x[t][s]. `pre` may point into a coef buffer of another sublayer
 /// (the single-pass mHC uses the previous sublayer's pre).
 void hc_pre(const float* x, const float* pre, int pre_stride, int n_tokens, int n_embd, float* out, void* stream);
 
 /// out[T][dst][d] = post[dst]*f[t][d] + sum_src comb[src*4+dst]*x[t][src][d]. post and comb are read from coef
-/// (post at +4, comb at +8, `coef_stride` floats per token). `out` must not alias x or f.
+/// (post at +4, comb at +8, `coef_stride` floats per token). `out` may equal x exactly. Other overlap is forbidden.
 void hc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
              float* out, void* stream);
 

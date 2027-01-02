@@ -7,14 +7,18 @@ that closes one, as at the end of an answer wrapped in quotes, opens nothing: th
 """
 from __future__ import annotations
 
+import json
 import threading
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate, OutputParser, ends_in_a_quote
-from serve.service import QUOTE_CONTINUE_MAX, Service
+from serve.handler import serve
+from serve.service_core import QUOTE_CONTINUE_MAX
+from serve.service import Service
 from serve.util.text import ByteTokenizer, IM_END
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,7 +43,13 @@ class EndsInAQuote(unittest.TestCase):
                               ('it said "yes".\nthe marker is "', True), ('set stop="', True), ('{"eos_token":"', True),
                               ('print(f"', True),
                               # after a word, a stray quote earlier pairs an opening quote too: the cost of pairing
-                              ('QUOTE = \'"\'\nprint(f"', False)):
+                              ('QUOTE = \'"\'\nprint(f"', False),
+                              # a mark right after a digit is a measure, whatever else the line holds
+                              ("LeBron James is 6'9\"", False), ('27"', False), ("It is 5'", False),
+                              ("45\u00b0 30'", False),
+                              ('a "small" one is 24"', False), ('- 24"\n- 27"\n- 32"', False),
+                              ("the size is 27`", True), ('marker 2 "', True),   # these still open a quote
+                              ('stop at v2"', False)):                 # one opened right after a digit: the rule's cost
             for width in (1, 3, 0):                                    # 0: the whole text at once
                 with self.subTest(thought=thought[-20:], width=width):
                     p = OutputParser(thinking=False)
@@ -61,7 +71,7 @@ class EndsInAQuote(unittest.TestCase):
         for thinking, text in ((True, 'He said "hi.</think>\n\n"* one\n* two"'),
                                (False, '"* one\n* see the <tool_call> tag"')):
             with self.subTest(text=text[-20:]):
-                p = OutputParser(thinking=thinking)
+                p = OutputParser(thinking=thinking, tools=[{"name": "run"}])
                 p.feed(text)
                 self.assertFalse(ends_in_a_quote(p))
 
@@ -81,6 +91,21 @@ class ReplyOverHttp(unittest.TestCase):
         text = "".join(e.text or "" for e in evs if e.kind == "content")
         self.last = done
         return engine, text, "".join(e.text or "" for e in evs if e.kind == "reasoning")
+
+    def test_an_apostrophe_in_a_word_is_no_quote(self):
+        # "it's called 'strata'" holds one pair of quotes and an apostrophe, so a turn-end marker after it ends the turn
+        # rather than being read as a marker the model writes about (which forced another pass)
+        for text in ("It's called 'strata'", "He said \"yes\"", "the value 'x^2'", "don't rewrite 'x'"):
+            with self.subTest(text=text[-16:]):
+                p = OutputParser(thinking=False)
+                p.feed(text)
+                self.assertFalse(ends_in_a_quote(p))
+        # a single quote that opens one still does, after a space or a colon, and after a word as in `print(f'`
+        for text in ("it is '", "He said: '", "print(f'", '\u4ed6\u56de\u7b54\uff1a"'):
+            with self.subTest(text=text[-16:]):
+                p = OutputParser(thinking=False)
+                p.feed(text)
+                self.assertTrue(ends_in_a_quote(p))
 
     def test_the_reply_goes_on_after_a_marker_in_a_quote(self):
         # the first pass ends where the model quotes the marker; the second one writes the rest of the sentence
@@ -110,6 +135,34 @@ class ReplyOverHttp(unittest.TestCase):
                 engine, text, _ = self.run_reply([reply])
                 self.assertEqual(len(engine.requests), 1)
                 self.assertEqual(text, reply)
+
+    def test_an_answer_ending_on_a_measure_ends_there(self):
+        # over HTTP, whole and streamed: no marker in the text and no second pass
+        for reply in ("LeBron James is 6'9\"", '27"', "It is 5'"):
+            for stream in (False, True):
+                with self.subTest(reply=reply, stream=stream):
+                    tok = ByteTokenizer()
+                    engine = MockEngine(tok, [reply, " and more"], max_context=4096)
+                    template = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+                    httpd = serve(Service(engine, tok, template), port=0)
+                    body = {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100,
+                            "reasoning_effort": "none", "stream": stream}
+                    try:
+                        with urllib.request.urlopen(urllib.request.Request(
+                                f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}),
+                                timeout=30) as r:
+                            raw = r.read().decode()
+                    finally:
+                        httpd.shutdown()
+                        httpd.server_close()
+                    if stream:
+                        chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+                        text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
+                    else:
+                        text = json.loads(raw)["choices"][0]["message"]["content"]
+                    self.assertEqual(text, reply)
+                    self.assertEqual(len(engine.requests), 1)
 
     def test_a_marker_quoted_after_a_stray_quote_is_continued(self):
         engine, text, _ = self.run_reply(['QUOTE = \'"\'\nEND = "', '"\nDone.'])

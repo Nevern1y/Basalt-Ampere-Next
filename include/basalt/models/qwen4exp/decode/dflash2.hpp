@@ -2,38 +2,44 @@
 // meta.dflash2; tools/convert/dflash2_attach.py).
 //
 // Its context is the target: for a few target layers (the taps), the next layer's block input (the hyper-connection
-// read's mixed rows, before attention), per position, projected (fc over the taps side by side), normed (hidden_norm)
+// read's mixed rows, before attention) or, for a drafter with mean_layers, the mean of the completed layer's hyper-connection
+// streams, per position, projected (fc over the taps side by side), normed (hidden_norm)
 // and, per drafter layer, keyed (k_proj, k_norm, RoPE) and valued (v_proj) into that layer's ring of `window`
 // positions.  A draft is one block of `block` rows at the positions pos .. pos + block - 1: the target's embedding of
 // the anchor (the token at pos), then of the mask token.  Each sliding-window layer wraps its attention and its SwiGLU
 // MLP in a two-tap grouped dynamic convolution along the block's rows (prepare on the normed input, finish on the
 // sublayer's output); the attention reads the context and the block's own keys, causal over the block when the drafter
-// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head: their top candidates (a Q8_0 head screens its
-// rows through a 2-bit copy and scores the near-best ones exactly, q80_screen_topk; the selector's softmax over a row's
-// candidates does not change with the row's log-sum-exp, so their raw logits stand for their log probabilities), and the
+// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head: their top candidates (with the pack's int8 head, its
+// 16 best rows per column on tensor cores without the logits, head_topk.hpp; the selector's softmax over a row's
+// candidates does not change with the row's log-sum-exp, so their raw scores stand for their log probabilities), and the
 // selector's rank-`rank` bilinear walk (candidate_path) picks one path through them, each draft with its chance.
 //
-// Weights run on the window gemm: the checkpoint's BF16, or rounded once at load (Dflash2Weights); the head is the
-// target's own.  One ring set per session (a batch slot or the main sequence).  Every call runs on the stream it is given.
-//
-// With a draft vocabulary (the pack's mtp/draft_vocab: its base tier) and a Q8_0 head, the head scores only the listed
-// tokens' rows and the context rows (Dflash2CtxRows: the tokens the list lacks that the conversations used, each draft's
-// anchor and a prompt's latest ones) exactly, read from the target's head through an id map, in place of the 2-bit copy.
-// Each scored logit is bitwise the whole head's.  The candidates are the best scored columns (ties by column, not token
-// id), normalized over the scored columns.  Relative to an exact whole-head ranking (not the 2-bit screen, itself
-// approximate), apart from exact ties the candidate set changes only where a token outside the scored rows would have
-// been in it, and the selector's pick can still differ at exact or near ties (the normalizer's rounding).  The target
-// verifies every proposal either way.
+// Projections run on the window gemm as the pack stores them: BF16 as in the checkpoint, or rounded by the converter (q,
+// k, v, o and the MLP's NVFP4 planes, the others Q8_0, read as Q8 planes); drafts only, every draft is verified exactly.
+// The head is the target's own.  With the pack's draft vocabulary (its mtp/draft_vocab: the base tier) the head scores
+// only the listed tokens' rows and kCtxRows context rows, read from the target's head through an id map: the context
+// rows hold the tokens the list lacks that the conversations used (each draft's anchor, a prompt's latest ones), the
+// oldest replaced first.  The candidates are the best of those rows, each the value the whole head gives it, so a draft
+// changes only where a token outside the scored rows would have been among them.  The selector's codebooks then keep the
+// listed tokens' rows on the device and the whole tables in mapped host memory, read for the other tokens (the same
+// values, so the same picks).  One ring set per session (a batch slot
+// or the main sequence).  Every call runs on the stream it is given.
 #pragma once
 
-#include "basalt/core/checkpoint_regions.hpp"
-#include "basalt/core/model_file.hpp"
-#include "basalt/kernels/window_gemm.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/kernels/q8_mma.hpp"
 
+#include "basalt/core/model_file.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+
+#include <algorithm>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -41,63 +47,65 @@
 
 namespace basalt::core {
 
-class NativeHead;
 
-/// The drafter's projections on the device.  Rounding changes the drafts; the target verifies each one, its rows the same
-/// at any window width at fixed tokens and placement.  The memory the rounding frees can move the expert tiers and
-/// conversation caches, and with them the output.  Nvfp4: q, k, v, o, gate, up and down in NVFP4 planes rounded from their
-/// Q8_0 (an fp16 scale per 32 values), fc and the convolutions in Q8 planes of that Q8_0.  The selector stays BF16.
-enum class Dflash2Weights { Bf16, Nvfp4 };
-/// --dflash2-weights' value (bf16 or nvfp4).
-inline Dflash2Weights dflash2_weights_of(const std::string& v) {
-    return v == "nvfp4" ? Dflash2Weights::Nvfp4 : Dflash2Weights::Bf16;
+inline void bind_batch_drawn_row(kernels::SamplerParams& sp, int t, int j, int n, const int32_t* tokens) {
+    if (sp.n_drawn > 0 && j < sp.n_drawn && j + 1 < n && sp.q_ids && sp.q_p && sp.q_n > 0) {
+        sp.n_drawn = 1;
+        sp.drafts = tokens + t + 1;
+        sp.q_ids += (size_t) j * sp.q_n;
+        sp.q_p += (size_t) j * sp.q_n;
+    } else {
+        sp.n_drawn = sp.q_n = 0;
+        sp.drafts = sp.q_ids = nullptr;
+        sp.q_p = nullptr;
+    }
 }
 
 struct Dflash2Config {
+    static constexpr int kMaxBlock = 16;
     int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, ff = 0, conv_group = 0;
     int rank = 0, top_k = 0;
     bool causal = false;
     float theta = 0.0f, eps = 1e-6f;
-    std::vector<int> targets;   ///< zero-based ids of the target layers it taps (each through the next layer's block input), in the fc's order
-    int64_t ring_cells() const { return (int64_t) window + 64; }
-    size_t ring_bytes() const { return (size_t) layers * 2 * ring_cells() * n_kv * head_dim * sizeof(uint16_t); }
+    std::vector<int> targets;   ///< zero-based ids of the target layers it taps, in the fc's order
+    bool hc_mean = false;       ///< a tap is the mean of the layer's streams, not the next layer's block input
     /// meta.dflash2 of a pack, checked against the target's widths; false with `err` when it cannot run.
     static bool from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& out,
                           std::string& err);
 };
 
-/// The device bytes `load` allocates past the weights and the rings, buffer by buffer: load sizes its buffers from it and
-/// Dflash2Drafter::plan_bytes sums it.  Host arithmetic over the window gemm's workspace counts, which the device's
-/// occupancy decides (Dflash2Drafter::scratch).
-struct Dflash2Scratch {
-    // each of the two lanes: taps, their bf16 rows, the context rows, k and v rows (each `kv`), positions, and the window
-    // gemm's workspace (partial sums and tickets, in 4-byte entries)
-    uint64_t taps = 0, act = 0, ctx = 0, kv = 0, pos3 = 0, ws_partial = 0, ws_tickets = 0;
-    // the draft's block: rows of n_embd (xn, x, bh, tmp each), of the attention (q, qo, ao each), of ff (g, u, h each)
-    uint64_t row = 0, attn = 0, ff = 0, pos3_block = 0, dyn = 0, att = 0, selh = 0, hq = 0, lp = 0, act_h = 0;
-    uint64_t pairs = 0;     // candidate_path's pair scores
-    uint64_t mask_x = 0;    // the mask token's embedding rows
-    uint64_t ids = 0;       // tok, picks, ids, conf: 64 entries each
-    uint64_t f32 = 0;       // the norms and base kernels as fp32
-    uint64_t scales = 0;    // the NVFP4 projections' fp32 multipliers
-    uint64_t staging = 0;   // the Q8_0 blocks of the largest projection while the weights round (freed at the end of load)
-    static Dflash2Scratch of(const Dflash2Config& c, int64_t n_embd, Dflash2Weights wf, uint64_t ws_partial,
-                             uint64_t ws_tickets);
-    uint64_t lane() const { return taps + act + ctx + 2 * kv + pos3 + (ws_partial + ws_tickets) * 4; }
-    uint64_t block() const { return 4 * row + 3 * attn + 3 * ff + pos3_block + dyn + att + selh + pairs + mask_x + hq + lp + act_h + 4 * ids; }
-    uint64_t total() const { return 2 * lane() + block() + f32 + scales + staging; }
-};
+// Host decisions for the draft graphs.
+struct Dflash2GraphCache {
+    struct Batch {
+        std::vector<int> key;   // [out0, block, sess[0..count-1]]
+        cudaGraphExec_t exec = nullptr;
+        bool tried = false;
+    };
+    static constexpr size_t kMaxBatch = 16;
+    std::vector<Batch> batches;
 
-/// The head's buffers `bind` allocates: a Q8_0 head at a width the screen takes (no draft vocabulary) gets its rows' 2-bit
-/// copy and the screen's top-k scratch; any other head the block's logits and their log-prob scratch, over the listed and
-/// context columns for a draft vocabulary of `list_bytes`.
-struct Dflash2HeadBuffers {
-    bool screened = false;
-    uint64_t rows = 0;      // the 2-bit copy, or the logits
-    uint64_t scratch = 0;   // the top-k scratch, or the log-prob scratch
-    static Dflash2HeadBuffers of(int head_type, int64_t n_vocab, int64_t n_embd, int block, uint64_t list_bytes = 0);
-    uint64_t map_bytes = 0, index_bytes = 0;
-    uint64_t total() const { return rows + scratch + map_bytes + index_bytes; }
+    Batch* find(int out0, int block, const int* sess, int count) {
+        for (Batch& g : batches)
+            if (g.key.size() == (size_t) count + 2 && g.key[0] == out0 && g.key[1] == block &&
+                std::equal(sess, sess + count, g.key.begin() + 2))
+                return &g;
+        return nullptr;
+    }
+
+    Batch* admit(int out0, int block, const int* sess, int count) {
+        if (Batch* g = find(out0, block, sess, count)) return g;
+        if (batches.size() >= kMaxBatch) return nullptr;
+        Batch& g = batches.emplace_back();
+        g.key.reserve((size_t) count + 2);
+        g.key.push_back(out0);
+        g.key.push_back(block);
+        g.key.insert(g.key.end(), sess, sess + count);
+        return &g;
+    }
+
+    static bool position_ok(int64_t pos, int block, int window, int64_t from) {
+        return pos >= 0 && pos <= INT_MAX - block && (from <= 0 || pos - window >= from);
+    }
 };
 
 class Dflash2Drafter {
@@ -106,143 +114,309 @@ public:
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
+    /// Before bind, return the optional selector pins if the verifier needs them.
+    bool release_selector_pins();
 
-    /// The head's mode for a draft vocabulary of `list_bytes` (0: none) at width `n_embd`; `q80`: a Q8_0 head (true when
-    /// the type is not known yet).  plan_bytes and bind both take it.
-    static Dflash2Head head_mode(uint64_t list_bytes, bool q80, int64_t n_embd);
-    /// The bytes `load` and `bind` place on the device for `sessions` ring sets: the weights as `wf` stores them, the rings,
-    /// `s`, `head`, and kPlanMargin for the driver's rounding of the allocations.
-    static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                               Dflash2Weights wf, const Dflash2Scratch& s, const Dflash2HeadBuffers& head);
-    static constexpr uint64_t kPlanMargin = 64ull << 20;
-    /// Dflash2Scratch with the current device's window gemm workspace for `wf`.
-    static Dflash2Scratch scratch(const Dflash2Config& c, int64_t n_embd, Dflash2Weights wf);
-    /// Reads the section's weights to the current device (rounded as `wf` says) and allocates `sessions` ring sets;
-    /// `vocab`: the draft vocabulary (int32 ids), empty for none.
+    /// The bytes `load` and `bind` place on the device for `sessions` sessions and windows of up to `window_rows` rows
+    /// (weights, session 0's ring set, the lanes, the scratch of `sessions` batch slots, the head's top-k scratch for an
+    /// int8 head of `head_bytes`); the other sessions' ring sets come on their first use (`rings_for`).
+    static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, int window_rows,
+                               uint64_t section_bytes, uint64_t head_bytes);
+    /// Reads the section's weights to the current device and holds `sessions` sessions, session 0's ring set allocated
+    /// (the others' on their first use, `rings_for`); `vocab`: the draft vocabulary (int32 ids), empty for none;
+    /// `window_rows`: the most rows a verify window writes to lane 0's taps.
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
-              Dflash2Weights wf,
-              std::string& err);
+              int window_rows, std::string& err, bool mapped_shared = false);
+    /// One session's ring set, in bytes as it is allocated (one allocation).
+    uint64_t ring_set_bytes() const { return ring_set_bytes(c_); }
+    /// The same from the drafter's config alone (--gpu-plan counts it).
+    static uint64_t ring_set_bytes(const Dflash2Config& c);
+    /// A ring's cells: a window and a block past it, so a block's own cells never cover a position the window still reads.
+    static int64_t ring_cells(const Dflash2Config& c) { return c.window + 64; }
+    /// Session `sess` holds its ring set.
+    bool has_rings(int sess) const { return sess >= 0 && (size_t) sess < rings_.size() && rings_[(size_t) sess][0].k != nullptr; }
+    /// Allocates session `sess`'s ring set, zeroed before it returns, unless it holds one; on failure nothing is held. The
+    /// caller makes room for it first (the server counts it against the expert cache); commit, commit_window, draft and
+    /// draft_batch refuse a session without one.
+    bool rings_for(int sess, std::string& err);
+    /// A slot copy leaves its drafter's rings behind. Start attention at the copied position; 0 clears the floor.
+    void forget_before(int sess, int64_t pos);
+    /// Keep a copied slot's history contiguous when a prompt chunk only commits its tail.
+    void skip_prompt_gap(int sess, int64_t tail);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
-    bool bind(const NativeHead* head, int64_t n_vocab, int window, std::string& err);
+    bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
+    /// The device bytes `bind` allocates after a `load` of this config, draft vocabulary and `sessions`, for a head of this
+    /// form and `n_vocab` rows: the int8 head's top-k scratch, or the logits and their log-prob scratch. From the pack and
+    /// the flags alone: the start sizes its expert cache beside it, and --gpu-plan counts it.
+    static uint64_t bind_bytes(const Dflash2Config& c, const FileRange& vocab, int64_t n_embd, int sessions, const NativeHead::Form& head,
+                               int64_t n_vocab);
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
-    void note_prompt(int sess, const int32_t* ids, int64_t n);
-    void observe(int sess, int offered, int accepted) {
-        if (!spans_.empty()) spans_[(size_t) sess].observe(offered, accepted);
-    }
-    bool on() const { return loaded_; }
+    void note_prompt(const int32_t* ids, int64_t n);
+    bool on() const { return w_ != nullptr; }
     const Dflash2Config& config() const { return c_; }
-    // Unlike positional target KV, a later draft overwrites the same physical cells. Capture in place
-    // so CUDA graphs keep their original pointers when a branch, parked turn or idle slot is restored.
-    size_t checkpoint_bytes() const { return loaded_ ? c_.ring_bytes() : 0; }
-    DeviceRegion checkpoint_region(int sess) const { return {rings_[(size_t) sess].front().k, c_.ring_bytes()}; }
+    int drafts() const { return c_.block - 1; }
 
-    /// The taps: [kTapRows][targets][n_embd] fp32 on the device, one set a lane: lane 0 the windows' (the serving thread's
-    /// drafts), lane 1 the prompt reads' (a read may run beside other slots' windows).  Row r's tap of target slot k is at
-    /// taps(lane) + (r * targets + k) * n_embd.
+    /// The taps: [tap_rows(lane)][targets][n_embd] device-accessible bf16, one set a lane: lane 0 the windows' (the serving
+    /// thread's drafts; a window's rows), lane 1 the prompt reads' (kTapRows rows of a chunk; a read may run beside other
+    /// slots' windows).  Row r's tap of target slot k is at taps(lane) + (r * targets + k) * n_embd.
     static constexpr int kTapRows = 2048;
-    float* taps(int lane) const { return lane_[lane].taps; }
+    static constexpr int kLane1Chunk = 256;
+    // A prompt keeps all its taps even when a commit processes only a slice at a time.
+    struct TapLayout {
+        int rows, scratch_rows;
+        uint64_t device_bytes(int64_t ld, bool mapped = false) const {
+            return mapped ? 0 : (uint64_t) rows * ld * sizeof(uint16_t);
+        }
+    };
+    static constexpr TapLayout prompt_taps() { return {kTapRows, kLane1Chunk}; }
+    uint16_t* taps(int lane) const { return lane_[lane].taps; }
+    int tap_rows(int lane) const { return lane_[lane].rows; }
     int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
     /// The tap slot that reads completed layer `l`, or -1.
     int tap_slot(int64_t l) const;
 
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
-    bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
+                const uint16_t* taps_override = nullptr);
+    /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
+    /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
+    /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
+    /// knows how many it keeps.
+    bool commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
     bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
-                       std::string& err);
+                       std::string& err, const uint16_t* taps_override = nullptr);
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
-    bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err, bool shortened = false);
-    bool adaptive() const { return adaptive_; }
-    /// The last draft's tokens and chances (at most max_n); -1 on stream failure.
-    int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    /// When `draw` is non-null with temperature > 0, draws drafts from softmax(score / draw->temperature) and writes the
+    /// exact top-k proposal distribution and tokens into the dedicated solo bank.
+    bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
+               const kernels::CandidateDraw* draw = nullptr);
+    static constexpr int kBatchSlots = 64;
+    static size_t bank_offset(int bank, int drafts, int top_k) { return (size_t) bank * drafts * top_k; }
+    const int32_t* slot_q_ids_dev(int sess, int out_bank = 0) const {
+        return q_ids_bank_[mapped_shared_ ? (out_bank & 1) : 0] + bank_offset(sess, drafts(), c_.top_k);
+    }
+    const float* slot_q_p_dev(int sess, int out_bank = 0) const {
+        return q_p_bank_[mapped_shared_ ? (out_bank & 1) : 0] + bank_offset(sess, drafts(), c_.top_k);
+    }
+    const int32_t* solo_ids_dev() const { return solo_ids_; }
+    const int32_t* solo_q_ids_dev() const { return slot_q_ids_dev(kBatchSlots, 0); }
+    const float* solo_q_p_dev() const { return slot_q_p_dev(kBatchSlots, 0); }
+    static void bind_draw_bank(kernels::CandidateDraw& draw, const int* sess, int i, int drafts, int top_k, int32_t* ids, float* p) {
+        const size_t off = bank_offset(sess ? sess[i] : kBatchSlots, drafts, top_k);
+        draw.q_ids = draw.temperature > 0.0f ? ids + off : nullptr;
+        draw.q_p = draw.temperature > 0.0f ? p + off : nullptr;
+    }
+    /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
+    bool take(cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
+    static bool batch_plan_valid(const int* sess, int count) {
+        if (count < 1 || count > kBatchSlots) return false;
+        bool seen[kBatchSlots] = {};
+        for (int i = 0; i < count; ++i) {
+            if (sess[i] < 0 || sess[i] >= kBatchSlots || seen[sess[i]]) return false;
+            seen[sess[i]] = true;
+        }
+        return true;
+    }
+    /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
+    static constexpr int kPassRows = 320;
+    static int pass_slots(int block) { return std::max(1, std::min(kBatchSlots, kPassRows / block)); }
+    /// The block a batch draft of `count` slots runs: the rows a slot's window takes in a full round (the anchor and its drafts),
+    /// plus the anchor's own row, never more than the pack's block.
+    int batch_block(int count) const;
+    /// Each session drafts from anchor[i] at pos[i] using its own rings and proposal bank sess[i].
+    /// Passes stage readbacks in compact launch order without waiting between passes.
+    bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err,
+                     const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
+    uint64_t launch_gen() const { return launch_gen_; }
+    /// Read compact row i of launch gen. Its first read waits for the entire batch.
+    bool take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
+
+    /// Releases captured batched draft CUDA graphs so they can be recaptured on subsequent drafts.
+    void destroy_batch_graphs();
+
+    /// Minimum free VRAM (MiB) required before capturing a draft graph. Batch graphs keep headroom for multi-slot
+    /// caches; a solo graph follows the driver's VRAM floor (paging drivers 256 MiB, non-paging 128 MiB).
+    static constexpr int64_t kBatchGraphMinMib = 450;
+    static constexpr int64_t kSoloGraphFloorPagingMib = 256;
+    static constexpr int64_t kSoloGraphFloorMib = 128;
+    struct GraphRoom {
+        bool ok = false;
+        cudaError_t status = cudaSuccess;
+        size_t free_bytes = 0;
+        int64_t min_mib = 0;
+    };
+    static constexpr int64_t graph_default_min_mib(bool solo, bool paging) {
+        return solo ? (paging ? kSoloGraphFloorPagingMib : kSoloGraphFloorMib) : kBatchGraphMinMib;
+    }
+    static constexpr bool graph_room_ok(size_t free_bytes, int64_t min_mb) {
+        return min_mb <= 0 || (free_bytes >> 20) >= (uint64_t) min_mb;
+    }
+    static constexpr GraphRoom graph_room_from(cudaError_t status, size_t free_bytes, int64_t min_mb) {
+        return {status == cudaSuccess && graph_room_ok(free_bytes, min_mb), status,
+                status == cudaSuccess ? free_bytes : 0, min_mb};
+    }
 
     double ms_draft = 0;
-    int64_t rounds = 0, short_rounds = 0;
+    int64_t rounds = 0;
 
 private:
+    friend struct VerifierDiskTestAccess;
+    /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its FP32 multiplier).
     struct Mat {
         const uint8_t* w = nullptr;
-        const float* scale = nullptr;   // NVFP4: the matrix's FP32 multiplier
+        const float* scale = nullptr;
+        kernels::wgemm::Format fmt = kernels::wgemm::Format::Bf16;
     };
     struct Layer {
         Mat q, k, v, o, gate, up, down, conv_a, conv_f;
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
     };
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
-    void gemm(const uint16_t* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
-              const kernels::wgemm::Workspace& ws, cudaStream_t s) const;   // BF16 matrices
-    /// One call of up to three matrices of format `fmt`: w[i] ([rows[i]][K]) into y[i].
-    void gemm(kernels::wgemm::Format fmt, const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
-              int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
+    // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`
+    void gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
+              const kernels::wgemm::Workspace& ws, cudaStream_t s,
+              kernels::q8mma::Table table = kernels::q8mma::Table::Split) const;
     void* dev(size_t bytes, bool& ok);
-    void log_held(const Dflash2HeadBuffers& head) const;   // the bytes held against the plan with `head`
-    void clear_draft_graphs();
+    /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
+    bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
+                    std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
+    bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
+    bool retire_scratch(std::string& err);
+    static bool draft_ok(cudaError_t rc, std::string& err);
+    static GraphRoom graph_room(bool solo = false);
+    void emit_solo(int sess, cudaStream_t s);
+    bool solo_graph(int sess, cudaStream_t s, cudaGraphExec_t& exec, std::string& err);
+    bool draft_graph(int sess, int32_t anchor, int64_t pos, cudaStream_t s, const kernels::CandidateDraw* draw_in, bool& launched,
+                     std::string& err);
+    void pre_attn(int l, cudaStream_t s, bool normed);   // layer l from its input (its normed rows, with `normed`) up to q, k and v
+    void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output and the normed rows after it
+    // the head's candidates and the path through them, drawn as `draw_in` says, or draw_dev (device memory) when given
+    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in, const kernels::CandidateDraw* draw_dev = nullptr);
+    void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr);
+    void run_part(int k, cudaStream_t s);
+    void collect_gstamp() const;
 
     Dflash2Config c_;
-    std::vector<cudaGraphExec_t> draft_exec_;
-    bool draft_graph_disabled_ = false;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
-    uint64_t held_ = 0;      // the bytes of allocs_
-    uint64_t planned_ = 0;   // plan_bytes without the head's buffers, for load's sessions, weights and workspace
-    uint8_t* w_ = nullptr;   // BF16 weights: the section's bytes on the device
-    bool loaded_ = false;
-    kernels::wgemm::Format big_ = kernels::wgemm::Format::Bf16;    // q, k, v, o, gate, up, down
-    kernels::wgemm::Format small_ = kernels::wgemm::Format::Bf16;  // fc and the convolutions
-    Mat fc_;
-    const uint16_t *sel_h_ = nullptr, *pred_ = nullptr, *succ_ = nullptr;
+    uint8_t* w_ = nullptr;   // the section's bytes on the device
+    Mat fc_, sel_h_;
+    const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
+    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables)
+    const int32_t* col_of_ = nullptr;
+    const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
+    void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
+    void* lane1_taps_host_ = nullptr;   // mapped pinned host taps for lane 1
+    bool map_selector_codebooks(const uint16_t* pred, const uint16_t* succ, size_t bytes);
+    bool shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
+                            std::string& err);
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
+    std::vector<int64_t> from_;              // [session] the lowest position its rings hold of its conversation
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
-        float* taps = nullptr;
-        void* act = nullptr;   // bf16 rows for the window gemm, up to kTapRows x (targets * n_embd)
-        float *ctx = nullptr, *kb = nullptr, *vb = nullptr;
+        int rows = 0;          // tap rows capacity
+        int scratch_rows = 0;  // per-call scratch rows (chunked when < rows)
+        int kv_rows = 0;   // rows of kb and vb
+        uint16_t* taps = nullptr;
+        void* act = nullptr;   // bf16 rows for the window gemm: `rows` x (targets * n_embd), lane 0's also a draft's rows
+        float *ctx = nullptr, *kb = nullptr, *vb = nullptr;   // kb / vb: the K and V rows of kv_layers' layers at once
         int32_t* pos3 = nullptr;
-        int32_t* h_pos = nullptr;   // pinned, a ring of kStages * kTapRows rows: the commits between two syncs fit in it
+        int32_t* h_pos = nullptr;   // pinned, a ring of kStages * scratch_rows rows
         int64_t at = 0;
         kernels::wgemm::Workspace ws;
     };
     static constexpr int kStages = 4;
     Lane lane_[2];
+    bool device_taps(Lane& ln, const uint16_t* taps, int row0, int n, cudaStream_t s, const uint16_t*& rows, std::string& err);
+    int kv_layers(const Lane& ln, int T) const;
+    void kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const;
     cudaStream_t own_ = nullptr;   // lane 1's stream
+    cudaStream_t early_ = nullptr;   // commit_after's
+    cudaEvent_t early_done_ = nullptr;
     void* act_ = nullptr;
-    void* act_h_ = nullptr;   // NVFP4: the SwiGLU pair's bf16 rows for down
+    void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
-    float *x_ = nullptr, *bh_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *ao_ = nullptr, *tmp_ = nullptr;
-    float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
+    float *x_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *tmp_ = nullptr;
+    float *g_ = nullptr, *u_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
-    float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every draft's input
+    float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every solo draft's input
     bool mask_x_set_ = false;   // mask_x_ holds the bound embedding's rows (load and bind clear it)
     float* pairs_ = nullptr;    // candidate_path's pair scores
     void* hq_ = nullptr;
-    void *screen_ = nullptr, *screen_scr_ = nullptr;   // the head's 2-bit copy and its scratch (a Q8_0 head)
-    int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
-    int64_t sel_rows_ = 0;
-    int32_t *index_postings_ = nullptr, *index_owner_ = nullptr;
-    std::vector<DraftSpan> spans_;
-    bool adaptive_ = false;
-    int max_drafts_ = 0, last_drafts_ = 0;
-    float* conf_ = nullptr;
-    // the draft vocabulary: column c of the head is token map_[c]; the base list, then the context rows
-    bool ctx_send(int sess, int32_t anchor, cudaStream_t s, std::string& err);
+    void* vhead_scr_ = nullptr;  // the two-stage Q6_K head's scratch (q6k_vhead.hpp; a head with its 2-bit copy)
+    void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
+    const uint8_t* i8_planes_ = nullptr;   // the int8 head as bit planes (NativeHead::i8p)
+    const float* i8_scales_ = nullptr;
+    // the draft vocabulary: position p of the head's list is token map[p]: the base list, the context rows (a ring), -1 padding
     FileRange vocab_;
-    int32_t* map_ = nullptr;
-    int64_t n_cols_ = 0, n_base_ = 0;   ///< columns the head scores (n_vocab_ without a list), the listed ones
-    std::vector<Dflash2CtxRows> ctx_;   ///< guarded by ctx_mu_; one context per indexed slot
-    int staged_slot_ = 0;
-    std::mutex ctx_mu_;
-    int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
-    cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
-    bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released
+    Dflash2VocabMap vocab_map_;
+    std::mutex from_mu_;                ///< guards from_, the per-session ring floor: the serving thread (slot ops, decode
+                                        ///< windows) and the prompt-read thread both RMW it for the same session, and a
+                                        ///< stale value makes attn_qk_prepare's slot p % cap_ land outside what was
+                                        ///< projected (an OOB ring write)
+    static constexpr int kOutBanks = 2;
+    bool mapped_shared_ = false;
+    void* solo_ids_host_ = nullptr;
+    void* ids_host_[kOutBanks] = {};
+    void* q_ids_host_[kOutBanks] = {};
+    void* q_p_host_[kOutBanks] = {};
+    int32_t* ids_bank_[kOutBanks] = {};
+    int32_t* q_ids_bank_[kOutBanks] = {};
+    float* q_p_bank_[kOutBanks] = {};
+    cudaEvent_t lane0_ev_ = nullptr;
+    bool lane0_ev_recorded_ = false;
+    int32_t *tok_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
+    int32_t* solo_ids_ = nullptr;
+    int32_t* q_ids_ = nullptr;   // [physical slots + solo][block-1][top_k]
+    float* q_p_ = nullptr;
+    kernels::CandidateDraw* d_draws_ = nullptr;   // [kBatchSlots] per-slot CandidateDraw on device
+    kernels::CandidateDraw* h_draws_ = nullptr;   // pinned host staging for d_draws_
+    int64_t sel_rows_ = 0;
+    float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
+    int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
+    int blk_ = 0;               // the block of the batch draft in flight (batch_block), its drafts blk_ - 1 a slot
+    uint64_t launch_gen_ = 0;
+    int batch_count_ = 0;
+    bool batch_synced_ = true, batch_failed_ = false, scratch_in_flight_ = false;
+    cudaStream_t scratch_stream_ = nullptr;
+    // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
+    bool df_batch_graph_on_ = true;
+    bool batch_warmed_ = false;
+    bool graph_position_ok(int sess, int64_t pos, int block);
+    Dflash2GraphCache graph_cache_;
+    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
+    // the solo draft as one graph a session (dflash2_solo.cpp), and what it exchanges with the host in mapped memory
+    struct SoloGraph {
+        int sess = -1;
+        cudaGraphExec_t exec = nullptr;   // null: its capture failed
+    };
+    static constexpr size_t kMaxSoloGraphs = 16;
+    std::vector<SoloGraph> solo_graphs_;   // the most recently used last
+    bool solo_warmed_ = false;     // a draft has run every kernel once
+    bool solo_declined_ = false;   // the card had no room for a graph
+    bool solo_signalled_ = false;  // the draft in flight ends with its number in `done`
+    struct SoloIo {
+        kernels::CandidateDraw draw;
+        uint32_t seq = 0;
+        int32_t meta[4 * Dflash2Config::kMaxBlock] = {};   // the block's tokens, then three positions a row
+        int32_t ids[Dflash2Config::kMaxBlock] = {};
+        float conf[Dflash2Config::kMaxBlock] = {};
+        alignas(64) uint32_t done = 0;
+    };
+    SoloIo *h_solo_ = nullptr, *m_solo_ = nullptr;
+    kernels::CandidateDraw* d_solo_draw_ = nullptr;
+    bool graphs_ = true;
+    unsigned long long* gstamp_ = nullptr;   // --profile: start/end globaltimer stamps of a draft
 };
 
 }  // namespace basalt::core

@@ -396,6 +396,17 @@ void test_host_budget_math() {
 }  // namespace
 
 int main() {
+    // Six equal projections plus the non-streamable head. Keeping three simultaneous leases must
+    // not spend the caller's reserve or charge the head a second time.
+    for (uint64_t extra : {0ull, 1ull}) {
+        DenseProjectionPlan plan;
+        for (int i = 0; i < 6; ++i) plan.add(std::to_string(i), 2 * kMiB, 2 * kMiB, false);
+        std::string err;
+        const bool fits = plan.fit(12 * kMiB - extra, 2 * kMiB, 16 * kMiB, 12 * kMiB, err);
+        check(fits == !extra, "a three-input launch cannot consume the last byte of the reserve");
+        if (fits) check(plan.placement.ring_slots == 3 && plan.ids.size() == 6 &&
+                        plan.placement.vram_weights_bytes == 4 * kMiB, "the resident head is not a staging slot");
+    }
     test_fast_path_all_fit();
     test_dense_30b_spill_priority();
     test_hybrid_27b_10gb();

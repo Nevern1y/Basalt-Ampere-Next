@@ -41,16 +41,24 @@ bool device_summary(int ordinal, std::string& name, std::string& detail);
 // The device's PCI bus id as the runtime spells it ("0000:01:00.0"); false when it cannot say.
 bool device_pci_bus_id(int ordinal, std::string& id);
 
+// Whether the device is an integrated GPU (`cudaDevAttrIntegrated`); false when the runtime cannot say.
+bool device_is_integrated(int ordinal);
+
+// Memory bandwidth of `ordinal` from its driver attributes, in bytes per second; 0 when unknown.
+double device_mem_bytes(int ordinal);
+
 // Fixed facts of the device for splitting work between cards: its PCIe link's byte rate in one direction (the generation
-// the card and the system reach, the width it runs at, the per-lane rate of that generation) and its SM count times its
-// highest SM clock. Read from the driver, never timed, so a placement prices the same on every start; 0 when unknown.
+// the card and the system reach, the width it runs at, the per-lane rate of that generation), its memory bandwidth,
+// and its SM count times its highest SM clock. Read from the driver, never timed, so a placement prices the same on
+// every start; 0 when unknown.
 struct DeviceRates {
     double link_bytes = 0;    // bytes per second
+    double mem_bytes = 0;     // memory bandwidth in bytes per second
     double sm_hz = 0;         // SMs x clock (cycles per second summed over SMs)
 };
 DeviceRates device_rates(int ordinal);
 
-// Spendable (including the local OS budget) and total memory of `ordinal`'s card (negative: current). On failure `why` names the call, the error
+// The free and total memory of `ordinal`'s card (negative: the current one). On failure `why` names the call, the error
 // and the card: "cudaMemGetInfo: out of memory (code 2), device 0 of 2".
 bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std::string& why);
 

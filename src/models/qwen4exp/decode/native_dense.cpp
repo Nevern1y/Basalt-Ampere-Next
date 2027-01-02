@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include <cstdlib>
 #include "basalt/core/weights.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -13,13 +14,13 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
-#include <map>
 #include <memory>
 #include <set>
 
 namespace basalt::core {
 namespace {
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
+std::set<std::string> g_elsewhere;      // set_served_elsewhere
 bool in_range(const std::string& name) {
     if (g_layer_lb < 0 || name.rfind("blk.", 0) != 0) return true;
     const int l = std::atoi(name.c_str() + 4);
@@ -79,7 +80,7 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
         for (const auto& path : shards) {
             basalt::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
+                if (!eligible(tensor, include_ple_key) || outside(tensor.name) || g_elsewhere.count(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!basalt::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
@@ -103,7 +104,8 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
         for (const auto& path : shards) {
             basalt::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || !basalt::kernels::native_mmvq_supported(tensor.type) ||
+                if (!eligible(tensor, include_ple_key) || g_elsewhere.count(tensor.name) ||
+                    !basalt::kernels::native_mmvq_supported(tensor.type) ||
                     tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX ||
                     tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
@@ -122,6 +124,12 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
 }
 
 void NativeDense::set_layer_range(int lb, int le) { g_layer_lb = lb; g_layer_le = le; }
+bool NativeDense::projection_name(const std::string& name) {
+    basalt::TensorInfo t;
+    t.name = name;
+    return name != "blk.1.ple_key.weight" && eligible(t, false);
+}
+void NativeDense::set_served_elsewhere(std::set<std::string> names) { g_elsewhere = std::move(names); }
 bool NativeDense::keep_unquantized_ple_key(const PackFiles& pack, std::set<std::string>& skip, std::string& err) {
     const std::string key = "blk.1.ple_key.weight";
     if (!skip.count(key)) return true;
@@ -143,7 +151,7 @@ uint64_t NativeDense::slab_bytes(uint64_t plan_total) { return plan_total + kSla
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key, int64_t layer_lo, int64_t layer_hi, void* slab_at, uint64_t slab_cap,
-                       LoadPlan* into) {
+                       LoadPlan* into, LoadRole role) {
     auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
         if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
@@ -205,46 +213,30 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             if (number && !split_numbers.insert(number->u).second) {
                 err = "native dense: duplicate split shard number"; return false;
             }
-            std::map<uint32_t, std::vector<uint64_t>> offsets_by_part;
-            for (const auto& tensor : gguf.tensors()) offsets_by_part[tensor.part].push_back(tensor.offset);
-            for (auto& [part, offsets] : offsets_by_part) {
-                std::sort(offsets.begin(), offsets.end());
-                if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {
-                    err = "native dense: tensor payload offsets overlap"; return false;
-                }
+            std::vector<uint64_t> offsets;
+            for (const auto& tensor : gguf.tensors()) offsets.push_back(tensor.offset);
+            std::sort(offsets.begin(), offsets.end());
+            if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {
+                err = "native dense: tensor payload offsets overlap"; return false;
             }
             // Validate every directory span, including tensors we do not upload:
             // an ignored tensor must not overlap the native matrix that follows it.
+            const uint64_t payload = gguf.file_size() - gguf.data_start();
             for (const auto& tensor : gguf.tensors()) {
-                const uint64_t payload = gguf.tensor_file_size(tensor) - gguf.data_start();
-                int block_elements = 0, block_bytes = 0;
-                uint64_t elements = 1;
-                if (tensor.shape.empty() || !basalt::tensor_block_geometry(tensor, block_elements, block_bytes) ||
-                    tensor.shape[0] % (uint64_t) block_elements != 0) {
-                    err = "native dense: invalid block geometry " + tensor.name; return false;
+                const uint64_t bytes = basalt::tensor_payload_bytes(tensor);
+                if (bytes == 0) {
+                    err = "native dense: invalid shape or block geometry " + tensor.name; return false;
                 }
-                for (uint64_t dimension : tensor.shape) {
-                    if (!dimension || elements > (std::numeric_limits<uint64_t>::max)() / dimension) {
-                        err = "native dense: invalid tensor extent " + tensor.name; return false;
-                    }
-                    elements *= dimension;
-                }
-                const uint64_t blocks = elements / (uint64_t) block_elements;
-                if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) block_bytes) {
-                    err = "native dense: tensor byte count overflow " + tensor.name; return false;
-                }
-                const uint64_t bytes = blocks * (uint64_t) block_bytes;
                 if (tensor.offset > payload || bytes > payload - tensor.offset) {
                     err = "native dense: truncated payload " + tensor.name; return false;
                 }
-                const auto& part_offsets = offsets_by_part[tensor.part];
-                const auto next = std::upper_bound(part_offsets.begin(), part_offsets.end(), tensor.offset);
-                if (next != part_offsets.end() && bytes > *next - tensor.offset) {
+                const auto next = std::upper_bound(offsets.begin(), offsets.end(), tensor.offset);
+                if (next != offsets.end() && bytes > *next - tensor.offset) {
                     err = "native dense: overlapping payload " + tensor.name; return false;
                 }
             }
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
+                if (!eligible(tensor, include_ple_key) || outside(tensor.name) || g_elsewhere.count(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
@@ -258,10 +250,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!basalt::kernels::native_mmvq_supported(tensor.type)) continue;
                 // the file keeps an unquantized key here, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
-                if (!ref.quantized() || tensor.shape.size() != 2 ||
+                const bool bf16_matrix = tensor.type == 30 && ref.kind == WeightKind::Bf16InF32;
+                if ((!ref.quantized() && !bf16_matrix) || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
-                    err = "native dense: incompatible matrix " + tensor.name; return false;
+                    err = "native dense: incompatible matrix " + tensor.name;
+                    // A retry cannot change the pack. An optional prompt split can still fall back.
+                    if (role == LoadRole::Required) err = refuse_settings(err);
+                    return false;
                 }
                 const auto bytes = basalt::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
@@ -283,7 +279,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     return false;
                 }
                 LoadItem it;
-                it.file = file_plan.file(gguf.tensor_path(tensor));
+                it.file = file_plan.file(gguf.path(), gguf.file());
                 it.off = gguf.data_start() + tensor.offset;
                 it.bytes = bytes;
                 it.dev = where;
@@ -294,6 +290,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, where, std::move(own)});
             }
         }
+        if (pending.empty() && !g_elsewhere.empty()) return true;   // every matrix has its int8 copy
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
         if (into == nullptr) {
             Loader loader;

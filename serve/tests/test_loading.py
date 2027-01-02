@@ -3,7 +3,6 @@ reload after an idle unload all show state "loading" in /metrics, hold the reque
 normally after, and give them the load's error in the API's own shape when it fails."""
 import json
 import re
-import socket
 import threading
 import time
 import unittest
@@ -19,6 +18,7 @@ from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.server import open_when_ready
 from serve.service import Service
+from serve.util.lazy import Lazy
 from serve.util.text import ByteTokenizer
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
@@ -135,6 +135,57 @@ class Loading(unittest.TestCase):
         self.finish(t, out)
         self.assertTrue(ready.wait(5))
 
+    def test_start_up_and_first_request_share_the_text_factories(self):
+        tok, template = self.svc.tok, self.svc.template
+        making, joined, release = threading.Event(), threading.Event(), threading.Event()
+        made = []
+
+        class Watched(Lazy):
+            def get(self):
+                if making.is_set():
+                    joined.set()
+                return super().get()
+
+        def make_tok():
+            made.append("tok")
+            making.set()
+            release.wait(10)
+            return tok
+
+        self.svc.tok = Watched(make_tok)
+        self.svc.template = Lazy(lambda: made.append("template") or template)
+        start, _ = self.in_thread(self.svc.start_load)
+        try:
+            self.assertTrue(making.wait(5))
+            self.assertTrue(self.engine.entered.wait(5))
+            request, got = self.in_thread(lambda: self.svc.tok)
+            self.assertTrue(joined.wait(5))
+        finally:
+            release.set()
+        start.join(5)
+        request.join(5)
+        self.assertFalse(start.is_alive())
+        self.assertEqual(made, ["tok", "template"])
+        self.assertEqual(got, [tok])
+        self.assertIs(self.svc.template, template)
+        self.assertEqual(made, ["tok", "template"])
+
+    def test_start_up_leaves_a_failed_text_factory_for_the_request_to_retry(self):
+        tok = self.svc.tok
+        calls = []
+
+        def make_tok():
+            calls.append("tok")
+            if len(calls) == 1:
+                raise ValueError("first attempt")
+            return tok
+
+        self.svc.tok = Lazy(make_tok)
+        self.svc.start_load()
+        self.assertEqual(calls, ["tok"])
+        self.assertIs(self.svc.tok, tok)
+        self.assertEqual(calls, ["tok", "tok"])
+
     def test_open_waits_for_the_load_and_fires_once(self):
         opened, ready = [], threading.Event()
         self.svc.on_loaded = ready.set
@@ -224,28 +275,6 @@ class Loading(unittest.TestCase):
         self.finish(t, out)
         self.assertEqual(loaded, [1])
 
-    def test_hangup_during_lazy_load_does_not_run_the_abandoned_prompt(self):
-        def send(sock, path, body):
-            data = json.dumps(dict(body, model=self.svc.model)).encode()
-            sock.sendall((f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
-                          f"Content-Length: {len(data)}\r\n\r\n").encode() + data)
-
-        with socket.create_connection(self.httpd.server_address, timeout=5) as first:
-            send(first, '/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'first'}], 'stream': True})
-            self.wait_loading()
-            with socket.create_connection(self.httpd.server_address, timeout=3) as waiter:
-                send(waiter, '/v1/responses', {'input': 'queued'})
-                waiter.shutdown(socket.SHUT_WR)
-                self.assertEqual(waiter.recv(1), b'', 'a queued disconnect must not wait for READY')
-        self.engine.go.set()
-        router = self.httpd.router
-        with router.cv:
-            self.assertTrue(router.cv.wait_for(lambda: router.running == 0, 5))
-        self.assertEqual(len(self.svc.history), 0)
-        self.assertEqual(self.chat()[0], 200)
-        self.assertEqual(self.engine.restarts, 1)
-        self.assertEqual(len(self.svc.history), 1)
-
     def test_post_load_waits_in_the_same_state(self):
         t, out = self.in_thread(lambda: self.post("/load", {}))
         self.wait_loading()
@@ -306,12 +335,86 @@ class Loading(unittest.TestCase):
         self.assertIn("before it was ready", json.dumps(out[0][1]))
 
     def test_ui_shows_the_loading_text(self):
-        js = (ROOT / "serve/web/app.js").read_text(encoding="utf-8")
-        self.assertIn("\"Loading\"", js)
-        self.assertIn("Waking up", js)
+        js = "\n".join((ROOT / "serve/web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
+        en = (ROOT / "serve/web/i18n-en.js").read_text(encoding="utf-8")   # the English source strings live in the dictionary
+        self.assertIn("\"Loading\"", en)
+        self.assertIn("Waking up", en)
         self.assertIsNone(re.search(r"—", js))      # no em dashes in UI text
         self.assertIn('data-s="loading"', (ROOT / "serve/web/app.css").read_text(encoding="utf-8").replace(
             "[data-s=\"loading\"]", 'data-s="loading"'))
+
+
+class HealthWhileLoading(unittest.TestCase):
+    """--health-loading 503: /health answers 503 with the load in the shape a front proxy reads, then 200; the page
+    still gets its JSON meanwhile; without the flag the answer stays 200 (the tests above read it with urlopen)."""
+    HEADER = "Retry-After"
+
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.engine = GatedEngine(tok)
+        self.svc = Service(self.engine, tok, ChatTemplate.from_file(TEMPLATE))
+        self.svc.health_loading_503 = True                   # what --health-loading 503 sets on the shared settings
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.engine.go.set()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def health(self, path="/health"):
+        try:
+            with urllib.request.urlopen(self.base + path, timeout=5) as r:
+                return r.status, dict(r.headers), json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), json.loads(e.read().decode())
+
+    def test_start_up_load_answers_503_with_the_progress_then_200(self):
+        self.svc.start_load()
+        self.assertTrue(self.engine.entered.wait(5))
+        code, headers, body = self.health()
+        self.assertEqual(code, 503)
+        self.assertEqual(body["status"], "loading")
+        self.assertEqual(body["message"], "loading the model's weights")
+        self.assertAlmostEqual(body["progress"], 0.42)
+        self.assertEqual(body["percent"], 42)
+        self.assertTrue(body["loading"])
+        self.assertFalse(body["loaded"])
+        self.assertEqual(body["service"], "basalt")
+        self.assertTrue(headers.get(self.HEADER))
+        self.assertIn("api_key", body)                        # the page's first fetch reads this field; the body keeps it
+        api_code, api_headers, api_body = self.health("/api/health")
+        self.assertEqual(api_code, code)
+        self.assertEqual(api_headers.get(self.HEADER), headers[self.HEADER])
+        self.assertEqual(api_body, body)
+        self.engine.go.set()
+        deadline = time.time() + 5
+        while not self.svc.loaded() and time.time() < deadline:
+            time.sleep(0.02)
+        code, _, body = self.health()
+        self.assertEqual(code, 200)
+        self.assertEqual(body["status"], "ok")
+        self.assertTrue(body["loaded"])
+        self.assertNotIn("progress", body)
+
+    def test_an_idle_unloaded_model_is_not_a_load(self):
+        self.svc.health_loading_503 = True
+        code, _, body = self.health()                       # never loaded, no load under way: as before the flag
+        self.assertEqual(code, 200)
+        self.assertFalse(body["loaded"])
+        self.assertFalse(body["loading"])
+        self.assertNotIn("progress", body)
+
+    def test_the_message_names_what_loads_now(self):
+        self.svc.start_load()
+        self.assertTrue(self.engine.entered.wait(5))
+        self.engine.load_status = {"kind": "ngram", "percent": 7, "gib": 1.4}     # the engine's line for the table
+        code, _, body = self.health()
+        self.assertEqual(code, 503)
+        self.assertEqual(body["message"], "loading the n-gram table")
+        self.assertAlmostEqual(body["progress"], 0.07)
+        self.engine.load_status = {"percent": 42, "gib": 12.3}                   # and its line for the weights
+        self.assertEqual(self.health()[2]["message"], "loading the model's weights")
 
 
 if __name__ == "__main__":

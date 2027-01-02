@@ -22,7 +22,8 @@ Built from Google's BF16 checkpoint and, for drafting, its assistant drafter by
 - Attention and MLP projections: FP8 E4M3 with one FP32 scale per matrix; the MLP's inner width padded with zeros to a
   multiple of 128. With `--mlp-nvfp4` the MLP's three projections are NVFP4 planes (rounded once as the experts are): the
   31B in FP8 (29 GiB of projections) does not fit a 32 GB card beside its caches.
-- Output head (the tied embedding): FP8 E4M3 rows with an FP32 scale per row. Token embedding BF16, kept in RAM.
+- Output head (the tied embedding, or `lm_head.weight` when untied): FP8 E4M3 rows with an FP32 scale per row. Token embedding
+  BF16, kept in RAM.
 - Router F32 with its input scale folded in; norms and layer scalars F32.
 - The assistant drafter's projections and head FP8 the same way.
 - Vision tower and its projection into the text model's width: BF16 and F32 as stored (`vision/mmproj`, 1.1 GiB). The 12B
@@ -40,7 +41,8 @@ The `gemma4` architecture (code in `src/models/gemma4`):
   straight to their cells; a checkpoint holds while the session has not read a chunk past it), never the whole context. A
   full layer keeps one cell per position. A full layer whose keys are its values (`attention_k_eq_v`) stores each position
   once, the normed projection: V is that cell, K is rotated from it times the key norm's weights as the attention reads
-  it. `--kv fp8` stores both as unit-scale E4M3.
+  it. `--kv fp8` stores both as unit-scale E4M3. `--kv nvfp4` stores 4-bit codes with a scale per 16 values, about half of
+  `fp8`'s bytes, at a measured quality cost ([precision](../precision/gemma4.md)).
 - **Feed-forward:** a dense GELU MLP on every layer; on a layer with experts it runs beside the routed experts (softmax router,
   top-k renormalised), each part post-normed, then the sum normed into the residual and scaled by the layer's scalar.
 - **Head:** the final norm, the tied embedding, the logit softcap.
@@ -60,7 +62,8 @@ The `gemma4` architecture (code in `src/models/gemma4`):
   over the chunk in fp32, the experts on the FP4 tensor cores (two FP4 terms per activation, about 8 bits), an MXFP8
   layer's on the MXFP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values), with the GELU between the
   two products, the attention flash style on the fp16 tensor cores. A full layer's keys are rotated from its values once
-  a chunk into an fp16 buffer the attention reads in place.
+  a chunk into an fp16 buffer the attention reads in place; with `--kv fp8` in passes, as many keys at a time as the chunk's
+  spent buffers hold, so no buffer grows with the context.
 - **Decode:** the projections and the head read their FP8 (or the MLP's NVFP4) weights once per window of up to 16 rows;
   the experts run grouped by expert; the attention splits each row's keys in chunks by its own position, each chunk on the
   fp16 tensor cores (the query as two fp16 terms, so the scores keep its fp32 precision), then merges them, so a row's
@@ -83,9 +86,9 @@ the least routed first by the shipped profile (`data/profiles/gemma4-30x128.prof
 The sliding layers' rings are a fixed size; the full layers' cells grow with `--max-context`, up to the models' 262,144.
 Served on one card, every pack backs its slots' caches from the KV pool ([continuous batching](../architecture/continuous.md)):
 the pool keeps room for one conversation of the whole context, the 26B A4B's expert tier takes what that leaves, and its
-batch windows hold 64 rows while every expert is on the card (16 when some are in RAM, whose prompt chunks read between the
-windows). Up to 64 slots run at once with no setting (`--max-running` caps them). With
-`--no-kv-pool` the `--max-running N` slots (up to 16 for the 26B A4B) each take their own caches. What fits beside the weights
+batch windows hold 16 rows a slot up to 64 while every expert is on the card (16 when some are in RAM, whose prompt chunks read
+between the windows). One request runs at a time unless `--max-running N` asks for up to 64. With
+`--kv-pool full` (or N tokens) the pool's pages are held from start (running.md). What fits beside the weights
 (one slot, the drafter loaded, vision on for the 26B A4B and the 31B, as the engine plans it at start):
 
 | Model | Card | Weights on the card | fp16 caches | `--kv fp8` |
@@ -97,8 +100,11 @@ windows). Up to 64 slots run at once with no setting (`--max-running` caps them)
 | 12B | 16 GB | 11.5 GiB | about 73,700 | about 192,500 |
 
 The 31B's weights do not fit a 16 GB card.
-
-For a [community run on a 12 GiB RTX 3060](../compatibility.md#gemma-4-on-rtx-3060), see the 26B-A4B NVFP4-F8 report. Its FP16 sliding windows take 200 MiB per checkpoint (25 layers × 1,024 positions × 8 KV heads × 256 elements × K and V × 2 bytes). Three retained checkpoints and a save need 800 MiB of host memory, separate from the KV pool and parked chats. See [checkpoint sizing](../configuration/index.md#conversation-cache).
++
++If a pack with an assistant is short of VRAM, compare the [GPU plan](../configuration/gpus.md#what-fits-the-plans-memory-section)
++with your usual settings and with `--spec 0`. Check `memory.cards[0].weights` as well as the KV cache. Any window of
++two tokens or more loads the assistant's weights, so shortening the window from 32 to 2 does not free them. `--spec 0`
++leaves them out and turns off drafting. Shortening `--max-context` does not unload the assistant.
 
 With `--vision dynamic` the image encoder keeps no card memory beside the caches: its kernels' few MiB come out of the
 card's spare, and vision on or off give the same context.

@@ -1,0 +1,39 @@
+{
+  "submitter": "kawaii-not-kawaii",
+  "date": "2026-12-30",
+  "commit": "f81bbd5e3f",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 3080",
+      "vram_gib": 20,
+      "power_w": 220,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 13.5,
+      "sm_mhz": 1380,
+      "mem_mhz": 9251
+    }
+  ],
+  "ram_gib": 39,
+  "cpu": "AMD Ryzen 9 3900X, 6 cores",
+  "ram_gbps": 38.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 1494.7,
+  "prefill_64k_tps": 1322.9,
+  "decode_tps": 186.0,
+  "decode_conv_tps": 79.9,
+  "decode_struct_tps": 446.3,
+  "decode_prose_tps": 58.1,
+  "accept_conv_pct": 21.7,
+  "accept_struct_pct": 96.0,
+  "accept_prose_pct": 14.1,
+  "draft_len_conv": 14.8,
+  "draft_len_struct": 32.9,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "Modded 20GB RTX 3080 (220W, +120MHz/1650MHz cap, KVM PCIe 4.0 x8); v0.11.0-ampere.4"
+}

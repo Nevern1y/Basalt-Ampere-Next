@@ -116,7 +116,7 @@ class MuseGlimmerMx8ConvertTest(unittest.TestCase):
         m = ModelFile(str(pack)) if pack else self.m
         meta = json.loads(m.read("meta")) if pack else self.meta
         t = meta["tensors"][name]
-        path, off, _ = m.section_location("gguf")
+        path, off, _ = m.at("gguf")
         with open(path, "rb") as f:
             f.seek(off + t["offset"])
             return np.frombuffer(f.read(t["bytes"]), np.uint8), t
@@ -205,7 +205,7 @@ class MuseGlimmerMx8ConvertTest(unittest.TestCase):
         bad = self.d / "bad.basalt"
         bad.write_bytes(self.pack.read_bytes())
         t = self.meta["tensors"]["blk.1.ffn_gate_up.weight"]
-        _, off, _ = ModelFile(str(bad)).section_location("gguf")
+        _, off, _ = ModelFile(str(bad)).at("gguf")
         with open(bad, "r+b") as f:
             f.seek(off + t["offset"] + 132 * 7 + 50)   # a code of the eighth block
             v = f.read(1)[0]

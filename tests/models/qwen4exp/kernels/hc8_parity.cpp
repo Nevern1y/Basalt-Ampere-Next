@@ -16,11 +16,11 @@
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -256,30 +256,40 @@ int main(int argc, char** argv) {
         cudaStreamSynchronize(st);
         const std::vector<float> y0 = get(Y0, (size_t) s.T * ldy), y1 = get(Y1, (size_t) s.T * ldy),
                                  y2 = get(Y2, (size_t) s.T * ldy);
-        Err eb, ex;
+        Err eb, ex, exact_whole, exact_sliced, es;
+        int64_t worst_t = 0, worst_n = 0;
         for (int64_t t = 0; t < s.T; ++t)
-            for (int64_t n = 0; n < s.N; ++n) eb.add(y1[t * ldy + n], y0[t * ldy + n]);
+            for (int64_t n = 0; n < s.N; ++n) {
+                eb.add(y1[t * ldy + n], y0[t * ldy + n]);
+                if (std::fabs(y2[t * ldy + n] - y1[t * ldy + n]) > es.abs) {
+                    worst_t = t;
+                    worst_n = n;
+                }
+                es.add(y2[t * ldy + n], y1[t * ldy + n]);
+            }
         std::uniform_int_distribution<int64_t> pt(0, s.T - 1), pn(0, s.N - 1);
-        for (int k = 0; k < 256; ++k) {   // the copy's exact values in double
-            const int64_t t = pt(rng), n = pn(rng);
-            double ref = 0;
+        for (int k = 0; k <= 256; ++k) {   // sample and check the largest row-slice difference explicitly
+            const int64_t t = k == 256 ? worst_t : pt(rng), n = k == 256 ? worst_n : pn(rng);
+            double ref = 0, rounded = 0;
             for (int64_t i = 0; i < s.K; ++i) {
                 const double x = (double) f32(X[t * s.K + i]);
-                ref += x * (double) hq[n * s.K + i] * (double) f16f(hs[n * v.srow + i / 32]);
+                const float w = (float) hq[n * s.K + i] * f16f(hs[n * v.srow + i / 32]);
+                ref += x * (double) w;
+                rounded += x * (double) f32(bf16(w));
             }
             ex.add(y1[t * ldy + n], (float) ref);
+            exact_whole.add(y1[t * ldy + n], (float) rounded);
+            exact_sliced.add(y2[t * ldy + n], (float) rounded);
         }
-        Err es;   // row slices: cuBLAS may pick another kernel for the narrower product (another summation order)
-        for (int64_t t = 0; t < s.T; ++t)
-            for (int64_t n = 0; n < s.N; ++n) es.add(y2[t * ldy + n], y1[t * ldy + n]);
-        // Row slices pick another cuBLAS kernel for the narrower product (its summation order differs), so the bar is a
-        // precision one: a stray or missing row would be O(1).  5e-5 rather than 1e-5 because the pinned algorithm
-        // gives a 170-row slice a kernel whose bits sit a few parts in 1e5 from the whole product's.
-        const bool sliced = es.rel() < 5e-5;
+        // Slicing may select another cuBLAS reduction. Compare both reductions to the bf16-rounded weights in
+        // double, separately from the approximation introduced by rounding the 8-bit copy to bf16.
+        const bool sliced = es.rel() < 2e-5;
         std::printf("%s: vs bf16 max abs %.3e (rel %.3e) | vs the copy in double max abs %.3e (rel %.3e) | sliced vs whole "
                     "rel %.1e\n", s.what, eb.abs, eb.rel(), ex.abs, ex.rel(), es.rel());
         expect(ex.rel() < 5e-3, "the product against the copy in double");
         expect(eb.rel() < 5e-2, "the product against bf16");
+        std::printf("  vs rounded copy in double: whole rel %.1e, sliced rel %.1e\n", exact_whole.rel(), exact_sliced.rel());
+        expect(exact_whole.rel() < 2e-5 && exact_sliced.rel() < 2e-5, "the products against the rounded copy in double");
         expect(sliced, "row slices");
         cudaFree(dX); cudaFree(Y0); cudaFree(Y1); cudaFree(Y2);
     }
@@ -341,6 +351,83 @@ int main(int argc, char** argv) {
                         (vd.bytes + wd.size() * 2.0) / 1e6);
             cudaFree(dX); cudaFree(Y);
         }
+    }
+    // 4. hc8_e4m3_to_bf16 - the BF16 form hc_fp8_place materialises from a pack's E4M3 rows on the builds without
+    // FP8 tensor cores: every code byte bitwise against an exact reference, bf16_rn(e4m3(code) * scale), for random
+    // BF16 row scales.  The product of an E4M3 value (4 significand bits) and a BF16 one (8) is exact in fp32, so
+    // both sides round once and must agree bitwise.  E4M3FN's two NaN bytes must come out as bf16 NaN (the
+    // converter never writes one, but a reader that passed it silently would be the wrong kind of quiet).
+    {
+        auto e4m3_ref = [](unsigned b) -> double {
+            const int e = (b >> 3) & 0xF, m = b & 7;
+            const double v = e == 0 ? m * std::ldexp(1.0, -9) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
+            return (b & 0x80) ? -v : v;
+        };
+        auto bf16f = [](uint16_t h) -> float {
+            const uint32_t u = (uint32_t) h << 16;
+            float f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+        const int rows = 97, cols = 311;   // an awkward shape: the indexing, not a tile's
+        std::vector<uint8_t> codes((size_t) rows * cols);
+        std::vector<uint16_t> scales(rows);
+        for (auto& c : codes) c = (uint8_t) (rng() & 0xFFu);
+        for (auto& s : scales) s = bf16(0.05f * nd(rng));
+        uint8_t* dc = nullptr;
+        uint16_t* ds = nullptr;
+        uint16_t* dout = nullptr;
+        cudaMalloc((void**) &dc, codes.size());
+        cudaMalloc((void**) &ds, scales.size() * 2);
+        cudaMalloc((void**) &dout, codes.size() * 2);
+        cudaMemcpy(dc, codes.data(), codes.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(ds, scales.data(), scales.size() * 2, cudaMemcpyHostToDevice);
+        K::hc8_e4m3_to_bf16(dc, ds, dout, rows, cols, nullptr);
+        std::vector<uint16_t> out(codes.size());
+        cudaMemcpy(out.data(), dout, codes.size() * 2, cudaMemcpyDeviceToHost);
+        int mism = 0, nan_ok = 0;
+        for (size_t i = 0; i < codes.size(); ++i) {
+            const unsigned b = codes[i];
+            if ((b & 0x7F) == 0x7F) {
+                // E4M3FN's NaN: the kernel passes a NaN through the scale product and the conversion, which
+                // re-canonicalises it - any bf16 NaN is the answer (the converter never writes these codes)
+                const bool is_nan = (out[i] & 0x7F80u) == 0x7F80u && (out[i] & 0x007Fu) != 0u;
+                if (!is_nan && ++mism < 3)
+                    std::printf("  NaN code %02x row %d col %d: got %04x, not a bf16 NaN\n", b, (int) (i / cols),
+                                (int) (i % cols), out[i]);
+                ++nan_ok;
+                continue;
+            }
+            const uint16_t want = bf16(e4m3_ref(b) * bf16f(scales[i / cols]));
+            if (out[i] != want) {
+                if (++mism < 3)
+                    std::printf("  mismatch: code %02x scale %04x row %d col %d: got %04x want %04x\n", b,
+                                scales[i / cols], (int) (i / cols), (int) (i % cols), out[i], want);
+            }
+        }
+        expect(mism == 0, "hc8_e4m3_to_bf16 vs the exact reference");
+        std::printf("hc8_e4m3_to_bf16: %d/%d codes bitwise the reference, %d NaN bytes as bf16 NaN\n",
+                    (int) codes.size() - mism - nan_ok, (int) codes.size() - nan_ok, nan_ok);
+        // a prompt stage's codes are read from its image in page-locked memory
+        uint8_t* hc = nullptr;
+        uint16_t* hs = nullptr;
+        std::vector<uint16_t> from_host(codes.size());
+        const bool pinned = cudaHostAlloc((void**) &hc, codes.size(), cudaHostAllocPortable) == cudaSuccess &&
+                            cudaHostAlloc((void**) &hs, scales.size() * 2, cudaHostAllocPortable) == cudaSuccess;
+        expect(pinned, "page-locked codes and scales");
+        if (pinned) {
+            std::memcpy(hc, codes.data(), codes.size());
+            std::memcpy(hs, scales.data(), scales.size() * 2);
+            cudaMemset(dout, 0, codes.size() * 2);
+            K::hc8_e4m3_to_bf16(hc, hs, dout, rows, cols, nullptr);
+            const bool copied = cudaMemcpy(from_host.data(), dout, codes.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
+            expect(copied && from_host == out, "hc8_e4m3_to_bf16 from page-locked memory");
+        }
+        cudaFreeHost(hc);
+        cudaFreeHost(hs);
+        cudaFree(dc);
+        cudaFree(ds);
+        cudaFree(dout);
     }
     std::printf("%s\n", g_fail ? "hc8_parity: FAILED" : "hc8_parity: ok");
     return g_fail ? 1 : 0;

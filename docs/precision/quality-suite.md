@@ -125,6 +125,10 @@ python3 tools/quality_suite/basalt_score.py --pack PACK.basalt --ref ref.safeten
 python3 tools/quality_suite/score.py ref.safetensors --basalt DIR/conv_*.txt [--smoke]
 ```
 
+`basalt_score.py` skips conversations longer than its `--max-context` (default 5,120 tokens). `score.py` reads the conversation
+from each file's name, `conv_N.txt`, so it scores the conversations that ran. With `--smoke`, the files must be exactly the smoke
+slice. In a paired comparison, both builds must cover the same conversations, so score both with the same `--max-context`.
+
 The scorer checks each scored row's target token against the reference. If repeated tokens make the position convention ambiguous,
 pass `--basalt-position source` for the position before the target or `--basalt-position target` for the target's position.
 
@@ -181,6 +185,6 @@ conversations per kind (no long ones) to try the settings and the speed.
 
 ## Gate
 
-A change to numerics is judged by this bar: the full-set assistant-row KLD and top-1 are the
+A change to numerics is judged by the bar in [contributing](../../CONTRIBUTING.md): the full-set assistant-row KLD and top-1 are the
 same or better than the previous build's, within the error bar (use the paired mode). Report the KLD, top-1 and PPL ratio with their
 error bars, the reference file's model and checksum, and the command.

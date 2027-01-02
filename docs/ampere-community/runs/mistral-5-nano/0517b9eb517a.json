@@ -1,0 +1,47 @@
+{
+  "submitter": "juanhsanchezjr",
+  "date": "2026-12-30",
+  "commit": "8ca7e09169",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 225,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.3,
+      "sm_mhz": 1980,
+      "mem_mhz": 9501
+    },
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 225,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.3,
+      "sm_mhz": 1980,
+      "mem_mhz": 9501
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD Ryzen Threadripper PRO 3955WX, 16 cores",
+  "ram_gbps": 59.2,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2452.7,
+  "prefill_64k_tps": 3412.4,
+  "decode_tps": 360.7,
+  "decode_conv_tps": 167.7,
+  "decode_struct_tps": 615.9,
+  "decode_prose_tps": 148.3,
+  "accept_conv_pct": 49.7,
+  "accept_struct_pct": 96.8,
+  "accept_prose_pct": 49.2,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 14.2,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 59375 --kv int8"
+}

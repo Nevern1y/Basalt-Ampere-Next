@@ -2,6 +2,7 @@
 // lands every dense tensor's bytes exactly where the plan says. Reads a loaded weight back off the device and byte-
 // compares it to the pack file at that tensor's offset - a wrong section, offset or conversion shows up here, not in
 // the shape-only load test. GPU-gated and fixture-gated like the load test.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/pack.hpp"
 
@@ -9,7 +10,6 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/platform/file.hpp"
 
-#include "../../cuda/test_devices.hpp"
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -29,21 +29,48 @@ void check(bool ok, const char* what) {
     }
 }
 
-std::string fixture() {
-    const char* path = std::getenv("GLM5NEXT_TINY_PACK");
-    return path ? path : "";
+bool file_exists(const std::string& p) {
+    FILE* f = std::fopen(p.c_str(), "rb");
+    if (f) {
+        std::fclose(f);
+        return true;
+    }
+    return false;
 }
 
+std::string fixture() {
+    if (const char* e = std::getenv("GLM5NEXT_TINY_PACK"); e && *e && file_exists(e)) return e;
+#ifdef GLM_SRC_DIR
+    const std::string out = "/tmp/glm5next_tiny_test.basalt";
+    const std::string cmd = "python3 '" GLM_SRC_DIR "/tools/convert/glm5next_tiny_pack.py' '" + out + "' >/dev/null 2>&1";
+    if (std::system(cmd.c_str()) == 0 && file_exists(out)) return out;
+#endif
+    return "";
+}
+
+bool have_device() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) return false;
+    for (int d = 0; d < n; ++d) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) return true;
+    }
+    return false;
+}
 
 }  // namespace
 
 int main() {
     const std::string path = fixture();
     if (path.empty()) {
-        std::printf("SKIP: no tiny pack; configure a Python interpreter with NumPy or set GLM5NEXT_TINY_PACK\n");
+        std::printf("SKIP: no tiny pack\n");
         return 77;
     }
-    basalt::test::devices();
+    if (!have_device()) {
+        std::printf("SKIP: no device the engine kernels are built for\n");
+        return 77;
+    }
 
     basalt::models::glm5next::GlmModel model;
     basalt::core::LoadPlan reads;

@@ -1,0 +1,35 @@
+name: Feature Request
+description: Suggest an Ampere optimization, upstream port, or new capability for Basalt-Ampere
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea or an upstream feature you'd like ported to Basalt-Ampere? Share the details below.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What would you like to see?
+      description: Describe the feature, flag, or upstream commit/PR you are requesting.
+    validations:
+      required: true
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case and command
+      description: How would you use it (for example, CLI flags or serving setup)?
+      render: shell
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Target hardware and OS
+      description: GPU model + VRAM, CPU, system RAM, and OS you plan to run/test this on.
+      placeholder: |
+        - GPU: e.g. RTX 3090 (24 GB, sm_86) / RTX 3060 (12 GB) / A100 (80 GB, sm_80)
+        - CPU: e.g. i7-13700 / Ryzen 9 7950X
+        - RAM: e.g. 64 GB
+        - OS: e.g. Ubuntu 24.04 / Windows 11

@@ -14,8 +14,156 @@ static int g_fail = 0;
         }                                                                 \
     } while (0)
 
+static void stq_cpu_share() {
+    const std::vector<int> ones(100, 1);
+    CHECK(stq_cpu_take({}, 0, 16, 8, 2048) == 0);
+    CHECK(stq_cpu_take({1}, 1, 32, 8, 2048) == 0);   // nothing left on the bus to hide the work behind
+    CHECK(stq_cpu_take(ones, 100, 0, 8, 2048) == 0);
+    CHECK(stq_cpu_take(std::vector<int>(100, 16), 100, 16, 8, 2048) < stq_cpu_take(std::vector<int>(100, 16), 100, 16, 16, 2048));
+    CHECK(stq_cpu_take({1}, 8, 16, 8, 2048) == 1);
+    const size_t few = stq_cpu_take(ones, 100, 4, 8, 2048), many = stq_cpu_take(ones, 100, 16, 8, 2048);
+    CHECK(few > 0 && few < many && many < 100);      // more workers take more, the card keeps some
+    CHECK(stq_cpu_take(std::vector<int>(100, 24), 100, 16, 8, 2048) < many);
+    CHECK(stq_cpu_take(ones, 100, 16, 8, 10) == 10);
+}
+
+static void early_experts() {
+    using Plan = EarlyExperts;
+    constexpr int n = Plan::kSlots;
+    // limit() is the staging switch: every slot with BASALT_R1_SPEC asking for speculative staging, none without it,
+    // whatever the rows. The value is read once, so a process sees only the setting it started with: the CTest gate
+    // runs this binary twice, with and without the variable (cmake/artifact_tools.cmake).
+    const char* spec = std::getenv("BASALT_R1_SPEC");
+    const int want = spec && spec[0] != '\0' && spec[0] != '0' ? n : 0;
+    CHECK(Plan::limit(-32, false) == want && Plan::limit(0, false) == want && Plan::limit(31, false) == want);
+    CHECK(Plan::limit(32, false) == want && Plan::limit(32 * n, false) == want && Plan::limit(kHomeChunk, false) == want);
+    CHECK(Plan::limit(32, true) == want && Plan::limit(kHomeChunk, true) == want);
+    CHECK(Plan::limit(32, true) == Plan::limit(kHomeChunk, false));   // the rows and the layout do not move it
+    CHECK(Plan::pad() == false);
+    // A repeated prediction can claim only one destination, even with a partially filled buffer.
+    uint8_t src[2 * n] = {}, dst[n] = {};
+    Plan partial;
+    for (int i = 0; i < n; ++i) partial.slots[i].dst = dst + i;
+    partial.slots[0] = {7, src + 7, dst};
+    partial.slots[1] = {7, src + 7, dst + 1};
+    partial.slots[2] = {4, src + 4, dst + 2};
+    partial.match({1, 7, 9}, 3);
+    CHECK(partial.slots[1].ready(0, 7, src + 7));
+    CHECK(partial.slots[1].dst == dst);
+    for (int i = 0; i < n; ++i) {
+        if (i != 1) CHECK(!partial.slots[i].src);
+        for (int j = 0; j < i; ++j) CHECK(partial.slots[i].dst != partial.slots[j].dst);
+    }
+    // The row budget can end the first launch before the expert limit. The next launch uses the other buffer, and a
+    // prediction may only serve the group whose buffer holds its bytes: with the slots filled the way stage_next()
+    // fills them (the i-th prediction in slot i, buffer i / kStageExperts), the first launch keeps its predictions
+    // and the second keeps only those whose bytes landed in its own buffer.
+    for (int first : {1, 4, kStageExperts - 1, kStageExperts}) {
+        Plan plan;
+        std::vector<int> used;
+        for (int i = 0; i < n; ++i) {
+            used.push_back(i);
+            plan.slots[i] = {i, src + i, dst + i, i / kStageExperts};
+        }
+        plan.match(used, first);
+        for (int i = 0; i < n; ++i) {
+            const auto& slot = plan.slots[i];
+            const int e = i < first ? i : i - kStageExperts + first;   // the used row this position serves
+            const bool own = i < first || e >= kStageExperts;          // ... only from its own buffer
+            CHECK((e >= 0 && slot.ready(i / kStageExperts, e, src + e)) == own);
+            if (own) CHECK(slot.dst == dst + e);
+            else CHECK(!slot.src && slot.dst);
+            for (int j = 0; j < i; ++j) CHECK(slot.dst != plan.slots[j].dst);
+        }
+    }
+    // Even IDs are predicted in reverse order in both buffers. Odd IDs need their own free slots, and a prediction
+    // in the wrong buffer serves nothing: each group keeps only the hits whose bytes it holds.
+    for (int count : {0, 1, kStageExperts - 1, kStageExperts, kStageExperts + 1, n - 1, n, n + 1}) {
+        std::vector<int> used;
+        for (int e = 0; e < count; ++e) used.push_back(e);
+        Plan plan;
+        for (int i = 0; i < n; ++i) {
+            const int e = 2 * (kStageExperts - 1 - i % kStageExperts);
+            plan.slots[i] = {e, src + e, dst + i, i / kStageExperts};
+        }
+        CHECK(plan.staged(0, src));
+        CHECK(!plan.staged(0, src + 1));
+        CHECK(!plan.staged(0, nullptr));
+        CHECK(!plan.staged(1, src + 1));
+        plan.match(used, std::min(count, kStageExperts));
+        bool taken[n] = {};
+        for (int i = 0; i < n; ++i) {
+            const auto& slot = plan.slots[i];
+            CHECK(slot.dst != nullptr);
+            if (!slot.dst) continue;
+            const auto at = slot.dst - dst;
+            CHECK(at >= 0 && at < n && !taken[at]);
+            if (at >= 0 && at < n) taken[at] = true;
+            const int group = i / kStageExperts;
+            const bool hit = i < count && i % 2 == 0;
+            CHECK(slot.ready(group, i, src + i) == hit);
+            if (hit) CHECK(at == (i < kStageExperts ? kStageExperts : n) - 1 - i / 2);
+            CHECK(!slot.ready(group, i, src + i + 1));  // changed RAM backing
+            CHECK(!slot.ready(group, i + 1, src + i));  // short first launch
+            CHECK(!slot.ready(group + 2, i, src + i));  // reused stage
+        }
+    }
+    CHECK(EarlyExperts::window(384, kStageExperts) == (size_t) (2 * kStageExperts));
+    CHECK(EarlyExperts::window(384, 12) == (size_t) (12 + kStageExperts));
+    CHECK(EarlyExperts::window(20, kStageExperts) == 20u);
+    CHECK(EarlyExperts::window(10, -1) == 10u);
+}
+
 int main() {
+    early_experts();
+    stq_cpu_share();
     constexpr uint64_t GiB = 1ull << 30;
+    // Unaligned mixed-size experts must neither read outside the pack section nor
+    // overwrite a neighbouring slot, even with both ends on different pages.
+    {
+        constexpr uint64_t page = 4096, section = 123, length = 32 * page, largest = 3 * page + 1;
+        for (const uint64_t bytes : {page - 1, page, page + 1, largest}) {
+            for (uint64_t left = 0; left < 2 * page; ++left) {
+                for (uint64_t off : {section + left, section + length - bytes - left}) {
+                    const auto s = file_span(section, length, off, bytes, page);
+                    CHECK(s.offset >= section && s.offset + s.bytes <= section + length);
+                    CHECK(s.offset + s.skip == off && s.skip + bytes <= s.bytes);
+                    CHECK(s.bytes <= file_stride(largest, page));
+                    if (left >= page) CHECK(s.offset % page == 0 && s.bytes % page == 0);
+                }
+            }
+        }
+        for (const uint64_t slot : {page, page + 1, largest, 3792 * page}) {
+            const int pieces = file_pieces(slot, page);
+            const uint64_t need = file_stride(slot, page) * kFileBanks * kFileBatch;
+            CHECK(pieces <= kRingPieces && (uint64_t) pieces * slot >= need);
+            CHECK((uint64_t) (pieces - 1) * slot < need);
+        }
+        CHECK(file_pieces(0, page) == kRingPieces);
+        CHECK(file_pieces(UINT64_MAX, page) == kRingPieces);
+        // All-STQ packs use the banked file reader on one card and on a layer split; peer and non-STQ packs stay off it.
+        CHECK(stq_file_reader_allowed(1, false, true));
+        CHECK(stq_file_reader_allowed(2, false, true));
+        CHECK(!stq_file_reader_allowed(1, true, true));
+        CHECK(!stq_file_reader_allowed(1, false, false));
+        CHECK(!stq_file_reader_allowed(0, false, true));
+        // Single-card and peer-tier main cards (cards == 1) may use moe_iq on uniform non-STQ layers;
+        // split mode (cards > 1), invalid card counts, EXL3/STQ layers, and per-expert layers retain MMQ.
+        CHECK(iq_prefill_allowed(1, false, false));
+        CHECK(!iq_prefill_allowed(2, false, false));
+        CHECK(!iq_prefill_allowed(4, false, false));
+        CHECK(!iq_prefill_allowed(0, false, false));
+        CHECK(!iq_prefill_allowed(-1, false, false));
+        CHECK(!iq_prefill_allowed(1, true, false));
+        CHECK(!iq_prefill_allowed(1, false, true));
+        CHECK(!iq_prefill_allowed(2, true, false));
+        CHECK(!iq_prefill_allowed(2, false, true));
+        const uint64_t stq_slot = 11ull * (1ull << 20);
+        const int stq_pieces = file_pieces(stq_slot, page);
+        CHECK(stq_pieces < kRingPieces);
+        CHECK((uint64_t) stq_pieces * stq_slot >= file_stride(stq_slot, page) * kFileBanks * kFileBatch);
+        CHECK((uint64_t) (kRingPieces - stq_pieces) * stq_slot > 2 * GiB);
+    }
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {
         constexpr int kLayers = 40, kSkip = 20, kWin = 128;
@@ -29,22 +177,112 @@ int main() {
         // saves and resumes: at the stop and past it, not inside the part
         CHECK(may_save(kStop, whole) && may_save(kStop + 7, whole) && may_save(whole, whole));
         CHECK(!may_save(whole - 1, whole) && !may_save(cut, whole) && !may_save(cut - 1, whole));
-        CHECK(may_resume(kStop, kStop, whole) && may_resume(whole, kStop, whole));
-        CHECK(!may_resume(whole - 1, kStop, whole) && !may_resume(cut, kStop, whole) && !may_resume(1, kStop, whole));
+        const auto resumes = [&](int64_t pos, int64_t held, int64_t stop) { return may_resume(pos, held, stop, whole, kWin); };
+        CHECK(resumes(kStop, kStop, kStop + 1) && resumes(whole, kStop, kStop));
+        CHECK(!resumes(whole - 1, kStop, kStop) && !resumes(cut, kStop, kStop) && !resumes(1, kStop, kStop));
         // forward through the part, and a new sequence, need nothing behind them
-        CHECK(may_resume(cut, cut, whole) && may_resume(0, kStop, whole));
+        CHECK(resumes(cut, cut, kStop) && resumes(0, kStop, 1));
+        // a read given up at 8192 goes on to its own stop or a later one; a sooner stop and a decode step need the rows left short
+        CHECK(resumes(8192, 8192, kStop) && resumes(8192, 8192, kStop + 5000));
+        CHECK(!resumes(8192, 8192, kStop - 1) && !resumes(8192, 8192, 8200));
+        CHECK(!may_decode(8192, whole) && may_decode(kStop, whole) && may_decode(0, whole) && may_decode(8192, 0));
+    }
+    // the layers' own starts (first_out): reads after one another, in chunks of any size, leave every layer's rows whole from one
+    // window before what may be saved or resumed on. A row's output is whole when its input and the rows its window reads are.
+    {
+        constexpr int kLayers = 40, kSkip = 20, kWin = 128;
+        for (const int chunk : {1, 100, 256, 1024, 8192})
+            for (const std::vector<int>& reads : {std::vector<int>{5000, 300, 200}, {3000, 700, 2600}, {130, 260, 6000}, {9000, 1, 1, 3000}}) {
+                int total = 0;
+                for (const int n : reads) total += n;
+                std::vector<std::vector<char>> kv((size_t) kLayers, std::vector<char>((size_t) total, 0));
+                int64_t at = 0;
+                int late = 0;
+                for (const int n : reads) {
+                    const int64_t stop = at + n;
+                    for (int64_t pos0 = at; pos0 < stop; pos0 += chunk) {
+                        const int T = (int) std::min<int64_t>(chunk, stop - pos0);
+                        const int cut = (int) std::clamp<int64_t>(far_below(stop, kLayers, kSkip, kWin) - pos0, 0, T);
+                        std::vector<char> in((size_t) T, 1);   // every row reaches the skip layer whole
+                        for (int il = kSkip, r = cut; il < kLayers && r < T; ++il) {
+                            std::vector<char>& own = kv[(size_t) il];
+                            for (int t = r; t < T; ++t) own[(size_t) (pos0 + t)] = in[(size_t) t];
+                            const int out = first_out(stop, kLayers, il, kWin, pos0, cut, T);
+                            CHECK(out >= r);   // the next layer starts no earlier than this one
+                            std::vector<char> next((size_t) T, 0);
+                            for (int t = out; t < T; ++t) {
+                                char ok = 1;
+                                for (int64_t p = std::max<int64_t>(0, pos0 + t - (kWin - 1)); p <= pos0 + t; ++p) ok &= own[(size_t) p];
+                                next[(size_t) t] = ok;
+                            }
+                            in = next;
+                            late += out > cut;
+                            r = out;
+                        }
+                    }
+                    for (int il = kSkip; il < kLayers; ++il)
+                        for (int64_t p = std::max<int64_t>(0, whole_from(stop, kWin) - (kWin - 1)); p < stop; ++p)
+                            CHECK(kv[(size_t) il][(size_t) p]);
+                    at = stop;
+                }
+                CHECK(late > 0);
+            }
+        CHECK(first_out(-1, kLayers, kLayers - 2, kWin, 0, 0, 500) == 0);       // a read that runs every row
+        CHECK(first_out(500, kLayers, kLayers - 2, kWin, 0, 364, 500) == 364);  // a cut later than any layer's start
     }
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
 
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
-    CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
+    CHECK(engram_scratch_rows(kMinChunk) == 5 * kMinChunk);
+    CHECK(engram_scratch_rows(kGridChunk) == 5120);
+    CHECK(engram_scratch_rows(kMaxChunk) == kMaxChunk);
+    // over kMaxChunk: the fewest chunks of at most kLongChunk, spread evenly
+    CHECK(ride_chunk(16384) == 0 && ride_chunk(9000) == 0 && ride_chunk(16385) == 16385);
+    CHECK(ride_chunk(kLongChunk) == kLongChunk && ride_chunk(kLongChunk + 1) == kLongChunk / 2 + 1);
+    CHECK(ride_chunk(61665) == 30833 && ride_chunk(4 * kLongChunk) == kLongChunk);
+    {
+        const uint64_t all = ~0ull, two = chunk_bytes(d, 30833, 61665) + kLongMargin;
+        CHECK(long_chunk(d, 32768, 1 << 30, all, 0) == 32768 && long_chunk(d, 16384, 1 << 30, all, 0) == kMaxChunk);
+        CHECK(long_chunk(d, 61665, 1 << 30, two, kLongMargin) == 30833);
+        CHECK(long_chunk(d, 61665, 1 << 30, two - 1, kLongMargin) == 20555);
+        CHECK(long_chunk(d, 61665, 30833, all, 0) == 20555 && long_chunk(d, 61665, 20555, all, 0) == kMaxChunk);
+        CHECK(long_chunk(d, 61665, 1 << 30, 0, kLongMargin) == kMaxChunk);
+    }
+    CHECK(engram_stripe(kMinChunk) == kMinChunk);
+    CHECK(engram_stripe(kHomeChunk) == 1024);
+    CHECK(engram_stripe(kMaxChunk) == 3072);
+    CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) ==
+          per_token_bytes(d) * 4096 - 1024ull * d.n_embd * sizeof(float));
     // a short chunk's launches hold its rows only; the long ones are capped
     CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
+    // a short read planned for itself: one 2048 chunk when the room holds it, and it degrades to the
+    // short chunk (two chunks) when it does not - never to an error
+    CHECK(plan_chunk(d, chunk_bytes(d, 2048, 1500) + kShortMargin, kShortMargin, std::max(kShortChunk, 1500)).chunk
+          == 2048);
+    CHECK(plan_chunk(d, chunk_bytes(d, 1024, 1500) + kShortMargin, kShortMargin, std::max(kShortChunk, 1500)).chunk
+          == kShortChunk);
+    // and a read shorter than the short chunk still plans the short chunk, so its workspaces stay warm
+    CHECK(plan_chunk(d, workspace_bytes(d, kShortChunk) + kShortMargin, kShortMargin, std::max(kShortChunk, 42)).chunk
+          == kShortChunk);
+    CHECK(stage_rows(6, kMaxChunk + kRideRows, 384) == kMaxChunk + kRideRows);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
+    {
+        Dims flash = d;
+        flash.n_expert = 384;
+        CHECK(stage_rows(6, 8192, 384) == 12288);
+        CHECK(stage_rows(6, 4096, 384) == kStageRows);
+        CHECK(stage_rows(6, 16384, 384) == kStageRows);
+        CHECK(stage_rows(6, 8192, 256) == kStageRows);
+        CHECK(fixed_bytes(flash, 8192) + (100ull << 20) < fixed_bytes(flash, 4096));
+        CHECK(workspace_bytes(flash, 4096) < workspace_bytes(flash, 8192));
+        const auto budget = workspace_bytes(flash, 8192) + kMargin;
+        CHECK(plan_chunk(flash, budget, kMargin, 32000).chunk == 8192);
+        CHECK(plan_chunk(flash, budget - 1, kMargin, 32000).chunk == 4096);
+    }
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
     // plenty of memory: the full chunk
     Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);
@@ -60,6 +298,16 @@ int main() {
     CHECK(f.chunk == 0 && f.error.find("not enough free device memory") != std::string::npos);
     f = plan_chunk(d, 0, 0, kLong);
     CHECK(f.chunk == 0 && !f.error.empty());
+    // the KV pool's budget: the grid's chunk where the context fits beside it, else the largest smaller chunk that lets it
+    {
+        const uint64_t ctx = 1 * GiB, at = [&](int c) { return chunk_bytes(d, c, c) + kMargin; }(kGridChunk);
+        CHECK(pool_budget(d, 2 * GiB + at + ctx, 2 * GiB, ctx) == ctx);
+        const uint64_t half = chunk_bytes(d, kGridChunk / 2, kGridChunk / 2) + kMargin;
+        CHECK(half < at && pool_budget(d, 2 * GiB + at + ctx - 1, 2 * GiB, ctx) == at + ctx - 1 - half);
+        const uint64_t least = chunk_bytes(d, kMinChunk, kMinChunk) + kMargin;
+        CHECK(pool_budget(d, least + 5, 0, ctx) == 5);   // nothing holds the context: what the least chunk leaves
+        CHECK(pool_budget(d, least, 0, ctx) == 0);
+    }
     // an explicit range
     f = plan_chunk(d, 24 * GiB, kMargin, kLong, 1024, 512);
     CHECK(f.chunk == 1024);
@@ -68,14 +316,36 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
-    // the staged groups count from the pairs a chunk of this prompt holds
+    // the staged groups count from the pairs a chunk of this prompt holds: the threshold sits past what any chunk
+    // can hold (the read-ahead ring stays off until a long chunk runs it again), so a planned chunk is its
+    // workspaces alone at every width
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));
-    CHECK(chunk_bytes(d, 16384, 20000) == workspace_bytes(d, 16384) + ahead_bytes(d));
-    // a chunk that fits only without its staged groups does not fit
-    const int64_t pairs_chunk = (kAheadPairs + d.n_used - 1) / d.n_used;
-    CHECK(chunk_bytes(d, (int) pairs_chunk, kLong) == workspace_bytes(d, (int) pairs_chunk) + ahead_bytes(d));
-    CHECK(plan_chunk(d, workspace_bytes(d, 16384) + kMargin, kMargin, kLong).chunk < 16384);
+    CHECK(chunk_bytes(d, 16384, 20000) == workspace_bytes(d, 16384));
+    CHECK(chunk_bytes(d, kMaxChunk, kLong) == workspace_bytes(d, kMaxChunk));
+    // and the full chunk now plans on its workspaces alone
+    CHECK(plan_chunk(d, workspace_bytes(d, 16384) + kMargin, kMargin, kLong).chunk == 16384);
+    // An STQ/EXL3 pack never starts the MMQ read-ahead ring: ahead_bytes is 0 (for both tier_reserve and chunk_bytes),
+    // while MMQ packs keep their full read-ahead reserve.
+    {
+        Dims s = d;
+        s.stq_dq_bytes = 300ull << 20;
+        s.native_experts = false;
+        CHECK(ahead_bytes(d) == kAheadSlots * d.expert_blob_bytes * kStageExperts && ahead_bytes(d) > 0);
+        CHECK(ahead_bytes(s) == 0);
+        CHECK(chunk_bytes(s, 16384, kLong) == workspace_bytes(s, 16384));
+        CHECK(plan_chunk(s, workspace_bytes(s, 16384) + kMargin, kMargin, kLong).chunk == 16384);
+        CHECK(per_token_bytes(s) == per_token_bytes(d) + 2 * (uint64_t) d.n_embd - (uint64_t) d.n_embd * 36 / 32);
+        // Mixed STQ + native packs skip the MMQ read-ahead ring too, while counting both kinds' staging buffers.
+        Dims both = s;
+        both.native_experts = true;
+        CHECK(ahead_bytes(both) == 0);
+        CHECK(chunk_bytes(both, 16384, kLong) == workspace_bytes(both, 16384));
+        const uint64_t rows = (uint64_t) stage_rows(d.n_used, 1024, d.n_expert) * 4;   // a slot's token ids
+        CHECK(fixed_bytes(both, 1024) + kStqStages * (d.expert_blob_bytes + rows) ==
+              fixed_bytes(s, 1024) + 2 * (kStageExperts * d.expert_blob_bytes + rows));
+        CHECK(per_token_bytes(both) == per_token_bytes(s) + (uint64_t) d.n_embd * 36 / 32);
+    }
     // the batched attention is a prompt workspace: it counts in every chunk, so the room a tier leaves beside a short
     // read (the short chunk's workspaces and kShortMargin) holds it, and a chunk is never planned without it
     {
@@ -84,7 +354,7 @@ int main() {
         a.attn_token_bytes = 10272;
         CHECK(workspace_bytes(a, kShortChunk) ==
               workspace_bytes(d, kShortChunk) + a.attn_fixed_bytes + a.attn_token_bytes * kShortChunk);
-        CHECK(workspace_bytes(a, 8192) - workspace_bytes(a, 4096) == per_token_bytes(a) * 4096);
+        CHECK(workspace_bytes(a, 8192) - workspace_bytes(a, 4096) == per_token_bytes(a) * 4096 - 1024ull * a.n_embd * sizeof(float));
         CHECK(plan_chunk(a, workspace_bytes(a, kShortChunk) + kShortMargin, kShortMargin, kShortChunk).chunk == kShortChunk);
         CHECK(plan_chunk(a, workspace_bytes(d, kShortChunk) + kShortMargin, kShortMargin, kShortChunk).chunk < kShortChunk);
     }
@@ -96,6 +366,305 @@ int main() {
     CHECK(keep_positions(kKeepPositions + 4096, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions + 4096);   // too little to free
     CHECK(keep_positions(700000, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
     CHECK(keep_positions(1048576, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
+
+    // Engram layer ordering: picture rows skip Engram completely (nothing staged or timed); text rows sort & filter by n_run
+    {
+        const std::vector<int> layers = {15, 1, -1, 25};
+        CHECK(engram_layer_order(layers, 40, /*picture_rows=*/true).empty());
+        CHECK(engram_layer_order(layers, 40, /*picture_rows=*/false) == (std::vector<size_t>{1, 0, 3}));
+        CHECK(engram_layer_order(layers, 21, /*picture_rows=*/false) == (std::vector<size_t>{1, 0}));
+        CHECK(engram_layer_order(layers, 10, /*picture_rows=*/false) == (std::vector<size_t>{1}));
+        CHECK(engram_layer_order(layers, 1, /*picture_rows=*/false).empty());
+        CHECK(engram_layer_order({}, 40, /*picture_rows=*/false).empty());
+    }
+
+    // Reopened chunk planning: cap at remaining tokens so short trailing chunks stay beside the warm VRAM tier
+    {
+        CHECK(plan_chunk_tokens(0, 10000, 4096, true) == 10000);
+        CHECK(plan_chunk_tokens(10000, 5904, 4096, true) == 5904);
+        CHECK(plan_chunk_tokens(10000, 1808, 1808, false) == 1808);
+        CHECK(plan_chunk_tokens(4500, 404, 404, false) == 404);
+        CHECK(plan_chunk_tokens(4500, 34, 34, false) == 34);
+        CHECK(plan_chunk_tokens(10000, 0, 4096, true) == 10000);
+        CHECK(plan_chunk_tokens(10000, 0, 404, false) == 404);
+        CHECK(plan_chunk_tokens(596, 4904, 4096, true) == 4904);
+        CHECK(plan_chunk_tokens(596, 4096, 4096, false) == 4096);
+        CHECK(plan_chunk_tokens(4500, 100, 404, false) == 404);
+        CHECK(plan_chunk_tokens(0, 0, 404, false) == 404);
+        CHECK(plan_chunk_tokens(0, 0, 4096, true) == 4096);
+        CHECK(plan_chunk_tokens(1000, 0, 4096, true) == 4096);
+    }
+
+    // STQ peer prefill load balancing: symmetric peer-heavy pulls largest-ne experts to main;
+    // main-heavy hands smallest-ne RAM experts to peer; zero/invalid rates safely no-op.
+    {
+        const double link = 63.0e9, rows = 2.1e6;
+        const uint64_t blob = 9500000ull;
+        // 1) Peer holds 200 large experts, main has 0 VRAM / 80 RAM experts -> pulls largest-ne from peer
+        std::vector<StqPeerItem> peer_heavy(200, {300, blob});
+        for (size_t i = 0; i < 40; ++i) peer_heavy[i].rows = 800;
+        std::vector<StqPeerItem> ram_light(80, {150, blob});
+        const StqPeerSplit s1 =
+            plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_heavy, ram_light);
+        CHECK(s1.pull_from_peer > 0);
+        CHECK(s1.give_from_ram == 0);
+        // 2) Main holds 240 RAM experts, peer holds only 40 -> hands smallest-ne RAM experts to peer
+        std::vector<StqPeerItem> peer_small(40, {180, blob});
+        std::vector<StqPeerItem> ram_heavy(240, {220, blob});
+        const StqPeerSplit s2 =
+            plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_small, ram_heavy);
+        CHECK(s2.pull_from_peer == 0);
+        CHECK(s2.give_from_ram > 0 && s2.give_from_ram < ram_heavy.size());
+        // 3) Asymmetric weak peer (1/4 compute) receives fewer RAM experts than symmetric peer
+        const StqPeerSplit s3 = plan_stq_peer_split(link, link * 0.5, rows, rows * 0.25, 16384, 5120, 24, true, 0.0,
+                                                    0.0, peer_small, ram_heavy);
+        CHECK(s3.give_from_ram < s2.give_from_ram);
+        // 4) Non-positive rates safely return 0 moves
+        const StqPeerSplit s4 =
+            plan_stq_peer_split(0.0, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_small, ram_heavy);
+        CHECK(s4.pull_from_peer == 0 && s4.give_from_ram == 0);
+        // 5) Peer-side reduction: with VRAM-resident main + peer-heavy experts, pulls fewer than unreduced (P2P capped at [T])
+        const StqPeerSplit s5_unred = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 180.0 * 550.0,
+                                                          0.0, peer_heavy, {}, /*peer_reduce=*/false);
+        const StqPeerSplit s5_red = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 180.0 * 550.0,
+                                                        0.0, peer_heavy, {}, /*peer_reduce=*/true);
+        CHECK(s5_red.pull_from_peer < s5_unred.pull_from_peer);
+        // 6) Split-mode offload (empty peer_items, main-VRAM items with from_ram=false): offloads ~35-50% to idle partner
+        std::vector<StqPeerItem> split_vram(384, {340, blob, /*from_ram=*/false});
+        const StqPeerSplit s6 = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, {},
+                                                    split_vram, /*peer_reduce=*/true);
+        CHECK(s6.pull_from_peer == 0);
+        CHECK(s6.give_from_ram > 100 && s6.give_from_ram < 250);
+        // 7) Split-mode with weaker partner offloads fewer experts than symmetric partner
+        const StqPeerSplit s7 = plan_stq_peer_split(link, link * 0.5, rows, rows * 0.25, 16384, 5120, 24, true, 0.0,
+                                                    0.0, {}, split_vram, /*peer_reduce=*/true);
+        CHECK(s7.give_from_ram < s6.give_from_ram);
+    }
+
+    // STQ peer prefill reserve: covers at least the smallest chunk candidate's footprint + runtime slack + tier slack
+    // across both uniform and mixed-rate v8 packs (issue #2622).
+    {
+        StqPeerDims sp;
+        sp.n_embd = 5120;
+        sp.n_ff = 1536;
+        sp.max_tokens = kMaxChunk;
+        sp.max_rows = (int64_t) kMaxChunk * 8;
+        sp.max_blob_bytes = 10ull << 20;
+        sp.fused_scratch_bytes = 2ull << 20;
+        sp.fused_plan_bytes = 64;
+
+        const uint64_t fp_min = stq_peer_footprint(sp, kStqPeerMinChunkRows);
+        const uint64_t fp_max = stq_peer_footprint(sp, 2048);
+        const uint64_t res = stq_peer_reserve_bytes(sp);
+        CHECK(fp_min > (448ull << 20));   // the old flat 448 MiB constant was already smaller than footprint(512)
+        CHECK(fp_max > fp_min);
+        CHECK(res == fp_min + kStqPeerSlackBytes + kStqPeerTierSlackBytes);
+        // After open_slots/allocator overhead up to kStqPeerTierSlackBytes, open()'s check still passes.
+        CHECK(res - kStqPeerTierSlackBytes >= fp_min + kStqPeerSlackBytes);
+
+        // Larger mixed-rate v8 blob grows the reserve by 2 * delta (double-buffered d_blob_[2]).
+        StqPeerDims v8 = sp;
+        v8.max_blob_bytes = 35ull << 20;
+        CHECK(stq_peer_reserve_bytes(v8) - res == 2 * (v8.max_blob_bytes - sp.max_blob_bytes));
+
+        // Optional peer-side reduction buffers grow footprint(with_acc=true) without changing the required reserve.
+        const uint64_t fp_acc = stq_peer_footprint(sp, kStqPeerMinChunkRows, /*with_acc=*/true);
+        const uint64_t acc_delta = (uint64_t) sp.max_tokens * (uint64_t) sp.n_embd * 4 + 2 * (uint64_t) sp.max_rows * 4;
+        CHECK(fp_acc == fp_min + acc_delta);
+        CHECK(stq_peer_reserve_bytes(sp) == res);
+
+        // FP16-only activation mode halves d_x_ and omits the FP32-only fused scratch/plan buffers.
+        const uint64_t fp_f16 = stq_peer_footprint(sp, kStqPeerMinChunkRows, /*with_acc=*/false, /*fp16_x=*/true);
+        const uint64_t f16_save =
+            (uint64_t) sp.max_tokens * (uint64_t) sp.n_embd * 2 + sp.fused_scratch_bytes + sp.fused_plan_bytes;
+        CHECK(fp_min - fp_f16 == f16_save);
+
+        // Tight peer VRAM geometry: 5120 x 2304, 16384-token chunk, 11 MiB max blob, with available peer VRAM slightly
+        // below the FP32 512-row footprint + slack. Without fp16_x fallback open() declines; with allow_fp16_x=true it
+        // opens at full 2048 chunk_rows without costing any peer decode slots.
+        StqPeerDims ds = sp;
+        ds.n_ff = 2304;
+        ds.max_blob_bytes = 11ull << 20;
+        const uint64_t avail_tight = 562ull << 20;
+        const uint64_t ds_fp32_min = stq_peer_footprint(ds, kStqPeerMinChunkRows, false, false);
+        CHECK(ds_fp32_min + kStqPeerSlackBytes > avail_tight);
+        const StqPeerConfig no_fb = stq_peer_pick_config(ds, avail_tight, /*enable_reduce=*/false, /*allow_fp16_x=*/false);
+        CHECK(no_fb.chunk_rows == 0);
+        const StqPeerConfig with_fb = stq_peer_pick_config(ds, avail_tight, /*enable_reduce=*/false, /*allow_fp16_x=*/true);
+        CHECK(with_fb.chunk_rows == 2048);
+        CHECK(!with_fb.with_acc);
+        CHECK(with_fb.fp16_x);
+
+        // When ample VRAM is free, FP32 d_x_ is still chosen (unchanged behavior).
+        const StqPeerConfig ample = stq_peer_pick_config(ds, 1024ull << 20, /*enable_reduce=*/false, /*allow_fp16_x=*/true);
+        CHECK(ample.chunk_rows == 2048);
+        CHECK(!ample.fp16_x);
+
+        // With enable_reduce=true, keeps peer-side reduction via fp16_x when FP32+acc would spill over avail.
+        const uint64_t fp_acc_f16 = stq_peer_footprint(ds, 512, /*with_acc=*/true, /*fp16_x=*/true);
+        const uint64_t fp_acc_f32 = stq_peer_footprint(ds, 512, /*with_acc=*/true, /*fp16_x=*/false);
+        CHECK(fp_acc_f16 < fp_acc_f32);
+        const StqPeerConfig red_fb =
+            stq_peer_pick_config(ds, fp_acc_f16 + kStqPeerSlackBytes, /*enable_reduce=*/true, /*allow_fp16_x=*/true);
+        CHECK(red_fb.chunk_rows == 512);
+        CHECK(red_fb.with_acc);
+        CHECK(red_fb.fp16_x);
+
+        // Truly insufficient VRAM still declines cleanly.
+        const StqPeerConfig oom = stq_peer_pick_config(ds, 128ull << 20, /*enable_reduce=*/true, /*allow_fp16_x=*/true);
+        CHECK(oom.chunk_rows == 0);
+
+        // Invalid dimensions yield 0.
+        StqPeerDims bad = sp;
+        bad.max_tokens = 0;
+        CHECK(stq_peer_footprint(bad, kStqPeerMinChunkRows) == 0);
+        CHECK(stq_peer_reserve_bytes(bad) == 0);
+        CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
+    }
+
+    // Shared short-prompt workspace reuse and AttnBatch cacheability boundaries.
+    {
+        CHECK(short_prefill_reusable(true, kShortChunk, 256));
+        CHECK(short_prefill_reusable(true, kShortChunk, kShortChunk));
+        // Prompts in (kShortChunk, kShortPrompt] chunk at kShortChunk and reuse the standing kShortChunk workspace.
+        CHECK(short_prefill_reusable(true, kShortChunk, 1536));
+        CHECK(short_prefill_reusable(true, kShortChunk, kShortPrompt));
+        // A shrunk cached workspace reuses for smaller prompts and reallocates when a larger short chunk arrives.
+        CHECK(short_prefill_reusable(true, 512, 256));
+        CHECK(short_prefill_reusable(true, 512, 512));
+        CHECK(!short_prefill_reusable(true, 512, 1024));
+        CHECK(!short_prefill_reusable(true, 512, kShortPrompt));
+        // Long prompts and empty/zero states never reuse.
+        CHECK(!short_prefill_reusable(false, kShortChunk, 512));
+        CHECK(!short_prefill_reusable(true, 0, 256));
+        CHECK(!short_prefill_reusable(true, kShortChunk, 0));
+
+        CHECK(!attn_batch_cacheable(0));
+        CHECK(!attn_batch_cacheable(-1));
+        CHECK(attn_batch_cacheable(256));
+        CHECK(attn_batch_cacheable(kShortChunk));
+        CHECK(!attn_batch_cacheable(kShortChunk + 1));
+        CHECK(!attn_batch_cacheable(kMaxChunk));
+    }
+
+    // One split card can still have a peer. A single STQ layer rules out the whole mixed pack.
+    CHECK(adaptive_cpu_allowed(1, false, false, false, 0));
+    CHECK(adaptive_cpu_allowed(1, false, false, false, 2));
+    CHECK(!adaptive_cpu_allowed(1, true, false, false, 2));
+    CHECK(!adaptive_cpu_allowed(1, false, true, false, 2));
+    CHECK(!adaptive_cpu_allowed(2, false, false, false, 2));
+    CHECK(!adaptive_cpu_allowed(1, false, false, true, 2));
+    CHECK(!adaptive_cpu_allowed(1, false, false, false, 1));
+
+    // CPU+GPU prefill pricing
+    {
+        CpuPrefillRates r;
+        r.link0 = 56e9;
+        r.rows0 = 2.5e6;
+        r.batch_base_s = 60e-6;
+        r.batch_row_s = 12e-6;
+        r.quant_tok_s = 0.2e-6;
+        r.max_t = 8;
+
+        const double blob = 8.0e6;
+        const double row_b = 5120.0 * 4.0;
+
+        // 1. PCIe-bound routed chunk (T=1024, 159 RAM experts sorted ascending by row count): CPU takes a meaningful share.
+        std::vector<CpuExpertRows> ram_short(159);
+        for (int i = 0; i < 159; ++i) ram_short[(size_t) i] = {4 + i / 6, 4};
+        const int take_short = cpu_prefill_take(r, ram_short, /*main_rows=*/4000, /*main_bytes=*/0.0, blob,
+                                                row_b, row_b, /*max_cpu_rows=*/12288, false);
+        CHECK(take_short >= 30 && take_short <= 100);
+
+        // 2. Larger routed chunk (T=4096, more rows per expert): CPU takes fewer experts than T=1024.
+        std::vector<CpuExpertRows> ram_4k(159);
+        for (int i = 0; i < 159; ++i) ram_4k[(size_t) i] = {20 + i / 2, 20};
+        const int take_4k = cpu_prefill_take(r, ram_4k, /*main_rows=*/15000, /*main_bytes=*/0.0, blob,
+                                             row_b, row_b, /*max_cpu_rows=*/12288, false);
+        CHECK(take_4k >= 10 && take_4k < take_short);
+
+        // 3. Very slow CPU yields 0 (never stalls GPU).
+        CpuPrefillRates slow = r;
+        slow.batch_base_s = 50e-3;
+        CHECK(cpu_prefill_take(slow, ram_short, 4000, 0.0, blob, row_b, row_b, 12288) == 0);
+
+        // 4. Hard max_cpu_rows cap is strictly respected.
+        const int take_cap = cpu_prefill_take(r, ram_short, 4000, 0.0, blob, row_b, row_b, /*max_cpu_rows=*/30);
+        int64_t sum_cap = 0;
+        for (int i = 0; i < take_cap; ++i) sum_cap += ram_short[(size_t) i].pairs;
+        CHECK(sum_cap <= 30 && take_cap > 0);
+
+        // 5. keep_one_gpu prevents taking all experts when every used expert is in RAM.
+        std::vector<CpuExpertRows> all_ram(4, {1, 1});
+        CHECK(cpu_prefill_take(r, all_ram, 0, 0.0, blob, row_b, row_b, 12288, /*keep_one_gpu=*/true) <= 3);
+        std::vector<CpuExpertRows> single_ram(1, {1, 1});
+        CHECK(cpu_prefill_take(r, single_ram, 0, 0.0, blob, row_b, row_b, 12288, /*keep_one_gpu=*/true) == 0);
+
+        // 6. Serialized return H2D prevents offloading when GPU is compute-bound and return bytes exceed saved GPU compute.
+        CpuPrefillRates fast_gpu = r;
+        fast_gpu.rows0 = 1.0e7;
+        std::vector<CpuExpertRows> ram_heavy(10, {500, 400});
+        CHECK(cpu_prefill_take(fast_gpu, ram_heavy, /*main_rows=*/200000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b * 16.0, 12288) == 0);
+
+        // With expensive input quantization the second expert fits only if it reuses the first token.
+        CpuPrefillRates shared = r;
+        shared.quant_tok_s = 85e-6;
+        shared.batch_base_s = 10e-6;
+        CHECK(cpu_prefill_take(shared, {{1, 1}, {1, 0}}, 1, 0, blob, row_b, row_b, 2) == 2);
+        CHECK(cpu_prefill_take(shared, {{1, 1}, {1, 1}}, 1, 0, blob, row_b, row_b, 2) == 1);
+
+        // 7. Compute-bound large chunk (PCIe bytes already hidden behind GPU compute): heavy experts return 0 even
+        // with small_rows enabled, while cold small-row RAM experts offload up to half of t_gpu and stop before heavy ones.
+        std::vector<CpuExpertRows> ram_8k(149, {120, 40});
+        CHECK(cpu_prefill_take(r, ram_8k, /*main_rows=*/28400, /*main_bytes=*/0.0, /*blob=*/3.5e6,
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 0);
+        std::vector<CpuExpertRows> ram_8k_mixed;
+        for (int i = 0; i < 20; ++i) ram_8k_mixed.push_back({3, 3});
+        for (int i = 0; i < 80; ++i) ram_8k_mixed.push_back({120, 40});
+        CHECK(cpu_prefill_take(r, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/0) == 0);
+        CHECK(cpu_prefill_take(r, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 20);
+        CHECK(cpu_prefill_take(slow, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 0);
+
+        // 8. Invalid rates return 0 cleanly.
+        CpuPrefillRates bad{};
+        CHECK(cpu_prefill_take(bad, ram_short, 4000, 0.0, blob, row_b, row_b, 12288) == 0);
+    }
+
+    {   // the copy-ahead choice of a layer and the bytes of its buffer
+        const std::vector<uint32_t> rows = {0, 5, 9, 5, 0, 0, 7, 0};          // experts 1..3 and 6 had rows last chunk
+        const std::vector<int> tier_order = {7, 6, 5, 4, 3, 2, 1, 0};         // the tier's order of use
+        const std::vector<uint8_t> ram = {1, 1, 0, 1, 1, 0, 1, 1};            // 2 is on a card, 5 on the file
+        const auto ram_only = [&](int e) { return ram[(size_t) e] != 0; };
+        const auto ranked = [&](int r) { return tier_order[(size_t) r]; };
+        // seen first, most rows first (2 is skipped: a card holds it), a tie to the lower id; then the tier's order
+        CHECK((stq_ahead_pick(rows, 8, ram_only, ranked) == std::vector<int>{6, 1, 3, 7, 4, 0}));
+        CHECK((stq_ahead_pick(rows, 2, ram_only, ranked) == std::vector<int>{6, 1}));      // the cap cuts the seen ones
+        CHECK((stq_ahead_pick(rows, 4, ram_only, ranked) == std::vector<int>{6, 1, 3, 7}));
+        CHECK(stq_ahead_pick(rows, 0, ram_only, ranked).empty());
+        CHECK(stq_ahead_pick(rows, 8, [](int) { return false; }, ranked).empty());       // nothing in RAM only
+        const std::vector<uint32_t> none(8, 0);                                            // a first chunk: the tier's order alone
+        CHECK((stq_ahead_pick(none, 3, ram_only, ranked) == std::vector<int>{7, 6, 4}));
+        CHECK((stq_ahead_pick(rows, 8, ram_only, [](int) { return 99; }) == std::vector<int>{6, 1, 3}));   // an id out of range is left
+        // the count: half the buffer on a prompt's first chunk, all of it after, an expert for every 32 rows at most
+        CHECK(stq_ahead_count(4096, false) == kStqAhead / 2 && stq_ahead_count(16384, false) == kStqAhead / 2);
+        CHECK(stq_ahead_count(16384, true) == kStqAhead && stq_ahead_count(4096, true) == kStqAhead);
+        CHECK(stq_ahead_count(2048, false) == 64 && stq_ahead_count(2048, true) == 64 && stq_ahead_count(3072, true) == 96);
+        CHECK(stq_ahead_count(kStqAheadFrom, true) == kStqAheadFrom / 32);
+        Dims sd;
+        sd.native_experts = false;
+        sd.stq_dq_bytes = 1;
+        sd.expert_blob_bytes = 7ull << 20;
+        CHECK(stq_ahead_bytes(sd, kStqAheadFrom) == (uint64_t) kStqAhead * sd.expert_blob_bytes);
+        CHECK(stq_ahead_bytes(sd, kStqAheadFrom - 1) == 0);   // a short workspace has none
+        Dims nd = sd;
+        nd.native_experts = true;                              // some layer runs the MMQ products: none
+        CHECK(stq_ahead_bytes(nd, kMaxChunk) == 0);
+        CHECK(workspace_bytes(sd, kMaxChunk) == fixed_bytes(sd, kMaxChunk) + per_token_bytes(sd) * (uint64_t) kMaxChunk);   // no plan counts the buffer
+    }
 
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");

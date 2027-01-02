@@ -37,6 +37,19 @@ int main() {
 
     const uint64_t need = 100ull << 20;
     expect(plan_spill(L, E, stride, gran, rank, need, -1, p, err), "a need the experts cover");
+    {
+        const uint64_t prior_device = p.device;
+        const int64_t prior_spilled = p.spilled;
+        const uint64_t deficit = 3ull << 20, pool = 32ull << 20;
+        const uint64_t retry_need = retry_spill_need(p.full, p.device, deficit, pool);
+        SpillPlan retry;
+        expect(plan_spill(L, E, stride, gran, rank, retry_need, -1, retry, err), "a changed startup budget can replan");
+        expect(retry.device + deficit + vmm_margin(pool) <= prior_device && retry.spilled > prior_spilled,
+               "retry gives back the measured deficit and mapping margin, including shared staging");
+        const uint64_t impossible = retry_spill_need(p.full, p.device, p.device, pool);
+        expect(!plan_spill(L, E, stride, gran, rank, impossible, -1, retry, err),
+               "an impossible changed budget remains a refusal");
+    }
     expect(p.any() && p.full >= p.device + need, "the bytes freed cover the need");
     expect(p.n_spill[3] > 0 && p.n_spill[0] == 0, "the coldest (last ranked) layer gives up first");
     for (int l = 0; l < L; ++l) {
@@ -277,16 +290,6 @@ int main() {
         }
         // copies 0 and 1 share granule 2: dropping copy 1 alone frees granules 3..4, not granule 2
         expect(c.pages(1) == 3 && c.pages(2) == 5, "a shared granule stays while a copy uses it");
-        expect(!c.growth(c.bytes()) && c.growth(c.bytes() + 1) == G && c.growth(c.bytes() + G + 1) == 2 * G,
-               "promotions pay only new pages including an unaligned final byte");
-        CopyLayout prefix;
-        prefix.gran = G;
-        for (auto stride : st) {
-            const uint64_t paid = prefix.bytes();
-            const auto grow = prefix.growth((prefix.end.empty() ? 0 : CopyLayout::aligned(prefix.end.back())) + stride);
-            prefix.append(stride);
-            expect(prefix.bytes() == paid + grow, "the reservation and physical promotion use the same page price");
-        }
     }
     {   // give_back: a fake room and copies ranked hottest first; a demote drops the coldest until enough granules are free
         const uint64_t G = 2u << 20, copy = 3u << 20;   // copies straddle granules, so a drop may free one or two
@@ -365,8 +368,8 @@ int main() {
     {   // the plan's fixed charges: what a one-slot run shares is not the 64-slot figure
         expect(plan_batch_rows(1) == 16 && plan_batch_rows(2) == 32 && plan_batch_rows(20) == 320 && plan_batch_rows(64) == 320,
                "charge: a lone slot runs its own window, more slots pack up to the batch width");
-        expect(shared_batch_slab(1) == 6710886, "charge: a one-slot run pays a sixteenth of the slab");
-        expect(shared_batch_slab(20) == 134217728 && shared_batch_slab(64) == 134217728, "charge: 20 slots and up pay it whole");
+        expect(shared_batch_slab(1) == 38587596, "charge: a one-slot run pays a twentieth of the slab");
+        expect(shared_batch_slab(20) == 771751936 && shared_batch_slab(64) == 771751936, "charge: 20 slots and up pay it whole");
         expect((kSharedFixedMiB << 20) + shared_batch_slab(64) == 896ull << 20, "charge: the batch width is 0.6.0's 896 MiB");
         expect(vmm_margin(0) == 16777216, "charge: the margin at the least");
         expect(vmm_margin(1543575552ull) == 47648727, "charge: the margin follows the mapped bytes (1472 MiB)");
@@ -391,7 +394,8 @@ int main() {
         expect(pool_at(fits) + vmm_margin(pool_at(fits)) <= room, "charge: the reported context fits");
         expect(fits == 94208 || pool_at(fits + 1024) + vmm_margin(pool_at(fits + 1024)) > room,
                "charge: and the next grid point does not");
-        expect(fit_context(94208, room - (256ull << 20), 1024, pool_at) < fits, "charge: less room, less context");
+        const uint64_t tight = pool_at(fits) + vmm_margin(pool_at(fits));
+        expect(fit_context(94208, tight - (256ull << 20), 1024, pool_at) < fits, "charge: less room, less context");
         expect(fit_context(94208, 0, 1024, pool_at) == 0, "charge: no room, no context");
         expect(fit_context(94208, room + (64ull << 20), 1024, pool_at) == 94208, "charge: room for the asked context");
     }

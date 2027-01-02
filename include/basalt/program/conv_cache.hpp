@@ -27,39 +27,52 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <utility>
 #include <vector>
 
 namespace basalt::program::conv_cache {
 
-/// A continuation that re-renders the last reply still holds its entire prompt.
-/// Keep other conversations in RAM instead of copying the whole live KV for a
-/// short discarded reply. A real branch below the last checkpoint still parks.
-inline bool park_branch(int64_t live, int64_t kept, int64_t deepest, int64_t minimum) {
-    if (live < minimum) return false;
-    return kept == 0 || kept < deepest || live - kept >= minimum;
-}
-
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.  `stamps`
 /// are the items' last-use stamps; the caller owns the chain and erases the returned index.  Pure and
 /// deterministic so conv_cache_test.cpp can walk the scenarios by hand.
-inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
+inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, size_t root = 0, size_t anchor = SIZE_MAX) {
     if (cap < 2 || n < 2) return 0;   // no room for root and leaf: the pin is off, the oldest leaves
-    size_t v = 1;                     // the root (0) is pinned; least recent use among the rest
-    for (size_t i = 2; i < n; ++i)
-        if (stamps[i] < stamps[v]) v = i;
+    size_t v = n;
+    for (size_t i = 0; i < n; ++i)
+        if (i != root && (cap < 3 || i != anchor) && (v == n || stamps[i] < stamps[v])) v = i;
+    if (v == n) return root < n ? root : 0;
     return v;
 }
 
-/// The most checkpoints the chains can hold together: `prompt_cache` in the solo chain and in a batch slot's request, two
-/// in every other slot (`slots` 0: the solo chain alone).
-inline size_t pool_most(int64_t prompt_cache, int64_t slots) {
-    if (prompt_cache <= 0) return 0;
-    return (size_t) (slots > 0 ? 2 * (uint64_t) prompt_cache + 2 * (uint64_t) slots : (uint64_t) prompt_cache);
+/// The checkpoints a batch slot keeps between its requests: its shortest (the system prompt, which other chats share)
+/// and its latest turn ends.  At least kSlotCheckpoints, so a client's side request between two turns leaves the turn
+/// before it, and up to `prompt_cache` when `--prompt-cache` is larger so a client that shortens older messages keeps
+/// earlier turn ends to resume from.
+constexpr size_t kSlotCheckpoints = 3;
+
+inline size_t slot_checkpoints(int64_t prompt_cache) {
+    return prompt_cache > (int64_t) kSlotCheckpoints ? (size_t) prompt_cache : kSlotCheckpoints;
 }
 
-/// Retained states, excluding the block a save fills before eviction. Two blocks suffice for one retained state.
+/// The checkpoints inside long prompt parts (ConversationCheckpoint::kPeriodic) a chain keeps beside those, its deepest.
+/// They take only what the pool's other checkpoints leave (pool_most does not count them) and are the first to go.
+constexpr size_t kStrides = 4;
+
+/// The most checkpoints the pool reserves for the chains together.  `slots` 0: the solo chain alone, `prompt_cache`.
+/// One slot: the solo chain and slot 0's kSlotCheckpoints (slot 0 is the solo session: no request sets the solo chain
+/// aside).  More slots: `prompt_cache` in the solo chain and in the chain of a request working in another slot, and
+/// kSlotCheckpoints in every slot.  Individual slots may still retain up to slot_checkpoints(prompt_cache) when the
+/// pool has spare capacity.
+inline size_t pool_most(int64_t prompt_cache, int64_t slots) {
+    if (prompt_cache <= 0) return 0;
+    if (slots <= 0) return (size_t) prompt_cache;
+    if (slots == 1) return (size_t) prompt_cache + kSlotCheckpoints;
+    return (size_t) (2 * (uint64_t) prompt_cache + kSlotCheckpoints * (uint64_t) slots);
+}
+/// The checkpoints every chain of a server holds together (the solo session's and every batch slot's) under a pool of
+/// `pool_bytes`: as many as it fits past the one a save fills before the least recently used leaves, and no more than
+/// the chains can hold (pool_most).  A checkpoint with no bytes takes nothing from the pool.  0: the pool fits fewer
+/// than two.
 inline size_t pool_checkpoints(uint64_t pool_bytes, uint64_t checkpoint_bytes, int64_t prompt_cache, int64_t slots) {
     if (prompt_cache <= 0) return 0;
     const uint64_t most = pool_most(prompt_cache, slots);
@@ -68,52 +81,35 @@ inline size_t pool_checkpoints(uint64_t pool_bytes, uint64_t checkpoint_bytes, i
     return fit < 2 ? 0 : (size_t) std::min(fit - 1, most);
 }
 
-inline constexpr int64_t kDefaultPoolMiB = 4096;
-
-struct PoolPlan {
-    size_t target = 0;   // before host pressure; zero for an unusable numeric limit
-    size_t keep = 0;     // full-sized states, excluding the save
-    size_t add = 0;      // new blocks to reserve, including the save if not already paid for
-};
-
-/// `room` is pinnable RAM after the OS reserve and startup headroom. Already reserved whole blocks
-/// have reduced it. Work in blocks so a very large state or request cannot overflow a byte product.
-inline PoolPlan plan_pool(uint64_t base, bool automatic, uint64_t bytes, int prompt_cache, int slots,
-                          std::optional<uint64_t> room, size_t held) {
-    if (prompt_cache <= 0 || !bytes) return {};
-    const size_t fit = pool_checkpoints(base, bytes, prompt_cache, slots);
-    size_t target = fit;
-    if (automatic) {
-        // Grow for one conversation, not for every possible slot. Preserve a larger base's capacity
-        // for small states, but never grow a profile beyond the unprofiled engine's pool.
-        const size_t limit = pool_checkpoints(uint64_t(kDefaultPoolMiB) << 20, bytes, prompt_cache, 0);
-        target = std::max(fit, limit);
-    }
-    if (!target) return {};
-    const size_t paid = std::min(held, target + 1);
-    const size_t available = room ? (size_t) (*room / bytes) : (fit + 1 > paid ? fit + 1 - paid : 0);
-    const size_t add = std::min(target + 1 - paid, available);
-    if (paid + add < 2) return {target, 0, 0};
-    return {target, paid + add - 1, add};
+/// One root per slot can fill the reserved pool, leaving no room for a later turn.
+inline bool pool_only_fits_roots(size_t pool, int64_t slots) {
+    return pool >= 2 && slots > 1 && pool <= (size_t) slots;
 }
 
 /// The checkpoint to drop once the chains hold more than the pool: `chains[c]` are chain c's stamps, its root first.
-/// Pin roots while there is room for a turn beside them. Otherwise protect each chain's last remaining
-/// state instead: always dropping the only leaf would make every repeat read that turn from its root.
-/// {chains.size(), 0} when every chain is empty.
-inline std::pair<size_t, size_t> pool_victim(const std::vector<std::vector<uint64_t>>& chains, size_t capacity) {
-    const size_t roots = (size_t) std::count_if(chains.begin(), chains.end(), [](const auto& chain) { return !chain.empty(); });
+/// Evict the least recently used non-root before roots. If that would immediately discard the turn just
+/// saved, prefer an older idle slot's lone root. {chains.size(), 0} when every chain is empty.
+inline std::pair<size_t, size_t> pool_victim(const std::vector<std::vector<uint64_t>>& chains,
+                                           const std::vector<size_t>& roots = {},
+                                           const std::vector<bool>& idle = {}, uint64_t saved_turn = 0) {
     size_t vc = chains.size(), vi = 0;
-    bool v_pinned = true;
+    bool v_root = true;
     for (size_t c = 0; c < chains.size(); ++c)
         for (size_t i = 0; i < chains[c].size(); ++i) {
-            const bool pinned = roots < capacity ? i == 0 : chains[c].size() == 1;
-            if (vc == chains.size() || (v_pinned && !pinned) || (v_pinned == pinned && chains[c][i] < chains[vc][vi])) {
+            const bool root = i == (c < roots.size() ? roots[c] : 0);
+            if (vc == chains.size() || (v_root && !root) || (v_root == root && chains[c][i] < chains[vc][vi])) {
                 vc = c;
                 vi = i;
-                v_pinned = pinned;
+                v_root = root;
             }
         }
+    if (saved_turn && !v_root && chains[vc][vi] == saved_turn) {
+        for (size_t c = 0; c < chains.size() && c < idle.size(); ++c)
+            if (idle[c] && chains[c].size() == 1 && chains[c][0] < chains[vc][vi]) {
+                vc = c;
+                vi = 0;
+            }
+    }
     return {vc, vi};
 }
 

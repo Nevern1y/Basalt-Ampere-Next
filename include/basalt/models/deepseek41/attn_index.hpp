@@ -7,13 +7,17 @@
 // may be null. Exact layouts are in the comments below; the cache rows are what the attend kernel reads.
 #pragma once
 
+#include "basalt/model/batch_rows.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::deepseek41 {
 
 constexpr int kMaxT = 8;                ///< tokens per call (a session's own window)
-constexpr int kMaxRows = 64;            ///< rows of a batch window: the sessions' windows side by side, each of at most kMaxT
+constexpr int kMaxRows = 64;            ///< the widest batch window: the sessions' windows side by side, each of at most kMaxT
+/// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
+constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kMaxT, kMaxRows); }
 constexpr int kLatent = 512;            ///< KV latent width (K = V, one head); the last kRopeDim dims are rotated
 constexpr int kRopeDim = 64;
 constexpr int kWindow = 128;            ///< a query attends positions [max(0, p-127), p]
@@ -64,6 +68,17 @@ void rope_freq_table(const RopeParams& p, float* out);
 /// kv_raw is wkv . x, [T][512]. pos[T] int32.
 void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
                const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream);
+
+/// Per-segment ring buffers for ragged multi-segment kv_window_batch (1..kMaxRows rows).
+struct KvWindowBatch {
+    uint8_t* ring[kMaxRows] = {};                      ///< per-segment ring pointer
+    uint8_t row_seg[kMaxRows] = {};                    ///< segment index of row r
+};
+static_assert(sizeof(KvWindowBatch) <= 4096, "KvWindowBatch must fit comfortably in CUDA kernel parameter space");
+
+/// Batched kv_window across ragged segments in one launch; bitwise identical to calling kv_window() per segment.
+void kv_window_batch(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_rows, float rms_eps,
+                     const float* rope_freq, const KvWindowBatch& batch, CacheFormat fmt, void* stream);
 
 // ---- compressor (kv-source layers) ----------------------------------------------------------------------------
 
@@ -150,6 +165,12 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
 void top_rows(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n, const int32_t* pos, int ratio,
               int block_size, void* workspace, void* stream);
 size_t top_rows_workspace_bytes(int max_rows);
+/// The selection of the 12-bit histogram kernel (the BASALT_TOPK12 selection) in the shape the prompt path calls
+/// it: one block per token, token t taking the top K of its own row (`n` apart) over the rows the call's last
+/// position sees (positions ascending, as for the indexer). `pos=nullptr` with `n_tokens=1`: one token's full rows.
+/// The parity test's hook to run both kernels over identical scores, one token or many.
+void top_rows12(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n, const int32_t* pos,
+                int n_tokens, int ratio, void* stream);
 
 /// y[t][o] = dot(w[o][0..in), x[t][0..in)) with bf16 weights, in a multiple of 8, T <= kMaxT.
 void gemv_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream);

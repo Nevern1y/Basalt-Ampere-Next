@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from json.encoder import encode_basestring as _encode_str
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -16,15 +17,15 @@ from serve.models import Dialect
 
 OFFICIAL_SUFFIX = ":opensource"
 SUFFIX = re.compile(r"""\{%-?\s*set\s+HYTK\s*=\s*(['"])(.*?)\1""")
+_JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.S)
 MARK0 = 0xF2100                         # the marks of the dialect's own tokens while a message is rendered
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
 
-def suffix_of(source: str) -> str:
-    """The token suffix a template names (its HYTK variable)."""
-    m = SUFFIX.search(source)
-    if m is None:
-        raise ValueError("this chat template has no HYTK token suffix: not a Hy4-flash template")
-    return m.group(2)
+def suffix_of(source: str | None, default: str = OFFICIAL_SUFFIX) -> str:
+    """Use the template's HYTK suffix when it declares one outside a comment."""
+    m = SUFFIX.search(_JINJA_COMMENT.sub("", source)) if source else None
+    return m.group(2) if m else default
 
 
 class Tags:
@@ -60,8 +61,16 @@ class Hy4Parser:
         self.call: ToolCall | None = None
         self.args: dict = {}
         self.first = True               # no argument written yet
-        self.key, self.schema, self.text_value, self.raw = "", None, False, ""
+        self.key, self.schema, self.text_value = "", None, False
+        self._raw_parts: list[str] = []
         self.block_called = False
+        self._reasoning_hold = (tags.think_end, tags.calls)
+        self._content_hold = (tags.calls,)
+        self._value_hold = (tags.value_end,)
+
+    @property
+    def raw(self) -> str:
+        return "".join(self._raw_parts)
 
     # ------------------------------------------------------------------ helpers
     def _args(self, out: list, piece: str) -> None:
@@ -76,40 +85,89 @@ class Hy4Parser:
     # ------------------------------------------------------------------ text outside the call block
     def _reasoning(self, out: list) -> bool:
         """Advance reasoning; True when the state changed."""
+        buf = self.buf
+        if not buf:
+            return False
+        if "<" not in buf:
+            out.append(Event("reasoning", buf))
+            self.buf = ""
+            return False
         t = self.t
-        end, calls = self.buf.find(t.think_end), self.buf.find(t.calls)
+        end = buf.find(t.think_end)
+        calls = buf.find(t.calls) if self.props else -1     # no tools offered: a call is text as written
         if end >= 0 and (calls < 0 or end < calls):
             if end:
-                out.append(Event("reasoning", self.buf[:end]))
-            self.buf, self.state = self.buf[end + len(t.think_end):], "content"
+                out.append(Event("reasoning", buf[:end]))
+            self.buf, self.state = buf[end + len(t.think_end):], "content"
             return True
         if calls >= 0:                  # the thinking ran straight into the calls
             if calls:
-                out.append(Event("reasoning", self.buf[:calls]))
-            self.buf, self.state, self.sub, self.block_called = self.buf[calls + len(t.calls):], "call", "between", False
+                out.append(Event("reasoning", buf[:calls]))
+            self.buf, self.state, self.sub, self.block_called = buf[calls + len(t.calls):], "call", "between", False
             return True
-        keep = frontend.hold_back(self.buf, (t.think_end, t.calls))
-        if len(self.buf) > keep:
-            out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
-            self.buf = self.buf[len(self.buf) - keep:]
+        keep = frontend.hold_back(buf, self._reasoning_hold)
+        if len(buf) > keep:
+            out.append(Event("reasoning", buf[:len(buf) - keep]))
+            self.buf = buf[len(buf) - keep:]
         return False
 
     def _content(self, out: list) -> bool:
-        calls = self.buf.find(self.t.calls)
+        buf = self.buf
+        if not buf:
+            return False
+        if "<" not in buf:
+            out.append(Event("content", buf))
+            self.buf = ""
+            return False
+        calls = buf.find(self.t.calls) if self.props else -1
         if calls >= 0:
             if calls:
-                out.append(Event("content", self.buf[:calls]))
-            self.buf, self.state, self.sub, self.block_called = self.buf[calls + len(self.t.calls):], "call", "between", False
+                out.append(Event("content", buf[:calls]))
+            self.buf, self.state, self.sub, self.block_called = buf[calls + len(self.t.calls):], "call", "between", False
             return True
-        keep = frontend.hold_back(self.buf, (self.t.calls,))
-        if len(self.buf) > keep:
-            out.append(Event("content", self.buf[:len(self.buf) - keep]))
-            self.buf = self.buf[len(self.buf) - keep:]
+        keep = frontend.hold_back(buf, self._content_hold)
+        if len(buf) > keep:
+            out.append(Event("content", buf[:len(buf) - keep]))
+            self.buf = buf[len(buf) - keep:]
         return False
 
     # ------------------------------------------------------------------ the call block
     def _call(self, out: list) -> bool:
         """Advance inside the call block; True when more may follow in the buffer."""
+        if self.sub == "value":
+            buf = self.buf
+            if "<" not in buf:
+                if buf:
+                    self._raw_parts.append(buf)
+                    if self.text_value and self.stream_tools:
+                        out.append(Event("tool_args", _encode_str(buf)[1:-1], self.call))
+                    self.buf = ""
+                return False
+            t = self.t
+            end = buf.find(t.value_end)
+            if end >= 0:
+                text = buf[:end]
+                if text:
+                    self._raw_parts.append(text)
+                raw = "".join(self._raw_parts)
+                self._raw_parts = []
+                self.args[self.key] = frontend._decode_param(raw, self.schema)
+                if self.stream_tools:
+                    if self.text_value:
+                        self._args(out, _encode_str(text)[1:-1] + '"')
+                    else:
+                        self._args(out, _JSON_ENCODE(self.args[self.key]))
+                self.buf, self.sub = buf[end + len(t.value_end):], "args"
+                return True
+            keep = frontend.hold_back(buf, self._value_hold)
+            cut = len(buf) - keep
+            if cut:
+                text = buf[:cut]
+                self.buf = buf[cut:]
+                self._raw_parts.append(text)
+                if self.text_value and self.stream_tools:
+                    out.append(Event("tool_args", _encode_str(text)[1:-1], self.call))
+            return False
         t = self.t
         if self.sub == "between":
             s = self.buf.lstrip()
@@ -155,8 +213,7 @@ class Hy4Parser:
                 return True
             if not s or t.call_end.startswith(s) or t.key.startswith(s):
                 return False                # a tag still arriving
-            # malformed tag or unexpected text inside a call: close streamed JSON (no tool_call) and recover
-            self._args(out, "}")
+            # malformed tag or unexpected text inside a call: drop the call, its arguments stay open, and recover
             self.call = None
             if s.startswith(t.calls_end) or t.calls_end.startswith(s) or s.startswith(t.call) or t.call.startswith(s):
                 self.buf, self.sub = s, "between"
@@ -171,48 +228,41 @@ class Hy4Parser:
             if tag == t.key_end:
                 self.key, self.buf, self.sub = self.buf[:end], self.buf[end + len(t.key_end):], "open"
                 return True
-            self._args(out, "}")
             self.call = None
             if tag == t.calls_end:
                 self.buf, self.state, self.sub = self.buf[end + len(t.calls_end):], "content", "between"
             else:
                 self.buf, self.sub = self.buf[end + len(t.call_end):], "between"
             return True
-        if self.sub == "open":          # the value's opening follows the key
-            s = self.buf.lstrip()
-            if not s.startswith(t.value):
-                if s and not t.value.startswith(s):     # a key with no value: skip it
-                    self.buf, self.sub = s, "args"
-                    return True
-                return False
-            self.buf, self.sub, self.raw = s[len(t.value):], "value", ""
-            self.schema = self.props.get(self.call.name, {}).get(self.key)
-            text, null = frontend._text_kinds(self.schema)
-            self.text_value = text and not null         # streamed as the text it is; any other value is decoded whole
-            self._args(out, ("" if self.first else ",") + json.dumps(self.key, ensure_ascii=False) + ":")
-            self.first = False
-            if self.text_value:
-                self._args(out, '"')
-            return True
-        end = self.buf.find(t.value_end)    # a value
-        if end >= 0:
-            self.raw += self.buf[:end]
-            self.args[self.key] = frontend._decode_param(self.raw, self.schema)
-            if self.text_value:
-                self._args(out, json.dumps(self.buf[:end], ensure_ascii=False)[1:-1] + '"')
-            else:
-                self._args(out, json.dumps(self.args[self.key], ensure_ascii=False))
-            self.buf, self.sub = self.buf[end + len(t.value_end):], "args"
-            return True
-        keep = frontend.hold_back(self.buf, (t.value_end,))
-        text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
-        self.raw += text
+        s = self.buf.lstrip()           # open: the value's opening follows the key
+        if not s.startswith(t.value):
+            if s and not t.value.startswith(s):     # a key with no value: skip it
+                self.buf, self.sub = s, "args"
+                return True
+            return False
+        self.buf, self.sub = s[len(t.value):], "value"
+        self._raw_parts = []
+        self.schema = self.props.get(self.call.name, {}).get(self.key)
+        text, null = frontend._text_kinds(self.schema)
+        self.text_value = text and not null         # streamed as the text it is; any other value is decoded whole
+        if self.stream_tools:
+            self._args(out, ("" if self.first else ",") + _encode_str(self.key) + ":")
+        self.first = False
         if self.text_value:
-            self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
-        return False
+            self._args(out, '"')
+        return True
 
     # ------------------------------------------------------------------ interface
     def feed(self, delta: str) -> list[Event]:
+        if not self.buf and delta and "<" not in delta:
+            if self.state == "call":
+                if self.sub == "value":
+                    self._raw_parts.append(delta)
+                    if self.text_value and self.stream_tools:
+                        return [Event("tool_args", _encode_str(delta)[1:-1], self.call)]
+                    return []
+            else:
+                return [Event(self.state, delta)]
         self.buf += delta
         out: list[Event] = []
         while True:
@@ -226,20 +276,11 @@ class Hy4Parser:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: flush what is held. A call cut off mid-way is closed without a "tool_call"; text
-        that was only the start of a marker is text."""
+        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call" and its arguments stay
+        open; text that was only the start of a marker is text."""
         out: list[Event] = []
         if self.state == "call":
-            if self.call is not None:
-                if self.sub == "value":
-                    self.raw += self.buf
-                    if self.text_value:
-                        self._args(out, json.dumps(self.buf, ensure_ascii=False)[1:-1] + '"')
-                    else:
-                        self._args(out, json.dumps(frontend._decode_param(self.raw, self.schema), ensure_ascii=False))
-                self._args(out, "}")
-                self.call = None
-            elif not self.block_called:
+            if self.call is None and not self.block_called:
                 prefix = self.t.calls + (self.t.call if self.sub == "name" else "")
                 out.append(Event("content", prefix + self.buf))
         elif self.buf:
@@ -259,6 +300,7 @@ class Hy4Flash(Dialect):
 
     def __init__(self, suffix: str = OFFICIAL_SUFFIX):
         self.tags = Tags(suffix)
+        self.takes_max = True
         self._tokens()
 
     def _tokens(self) -> None:
@@ -268,11 +310,11 @@ class Hy4Flash(Dialect):
         self.image_pad, self.image_start = t.image_pad, t.image_start
 
     def effort_level(self, level):
-        """The frontend's level as the template takes it: `no_think` is the thinking switch's, `max` is its own, and
-        every other level is `high`."""
+        """The frontend's level as the template takes it: `no_think` is the thinking switch's, `max` is its own where
+        it has one, and every other level is `high`."""
         if isinstance(level, int):
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
-        return "max" if level == "max" else "high"
+        return "max" if level == "max" and self.takes_max else "high"
 
     def template_kwargs(self, kwargs):
         out = dict(kwargs)
@@ -283,9 +325,15 @@ class Hy4Flash(Dialect):
         return out
 
     def template(self, source):
-        self.tags = Tags(suffix_of(source))
+        self.tags = Tags(suffix_of(source, self.tags.suffix))
         self._tokens()
-        return frontend.ChatTemplate(source)
+        template = frontend.ChatTemplate(source)
+        try:
+            template.render([{"role": "user", "content": "x"}], reasoning_effort="max")
+            self.takes_max = True
+        except frontend.TemplateRequestError:     # Hy4.1's template stops at `high`
+            self.takes_max = False
+        return template
 
     def parser(self, thinking, tools, stream_tools=True):
         return Hy4Parser(self.tags, thinking=thinking, tools=tools, stream_tools=stream_tools)

@@ -12,52 +12,65 @@ first in a single-slot engine, then in one of B slots for B in (2, 4, 8) (`--max
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from batch_stop_test import Engine, default_fixtures
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from batch_identity import fixture_ids, run_slots as batch_slots  # noqa: E402
 
 PROMPTS = ("conv", "struct", "prose")
 
 
-def fixture_ids(fixtures: Path, name: str) -> str:
-    line = (fixtures / f"{name}.ids").read_text().splitlines()[0].strip()
-    return ",".join(t.strip() for t in line.split(",") if t.strip())
+def default_fixtures(model: str) -> Path:
+    base = ROOT / "data" / "bench"
+    low = Path(model).name.lower()
+    if "inkling" in low and (base / "inkling2" / "conv.ids").is_file():
+        return base / "inkling2"
+    return base
+
+
+class Engine:
+    def __init__(self, cmd: list[str], log_path: Path):
+        self.log = open(log_path, "w")
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
+        self.info = set()
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                raise RuntimeError(f"engine exited before READY (see {log_path})")
+            if line.startswith("INFO "):
+                self.info.update(line.split()[1:])
+            if line.startswith("READY"):
+                break
+
+    def send(self, line: str) -> None:
+        assert self.p.stdin is not None
+        self.p.stdin.write(line + "\n")
+        self.p.stdin.flush()
+
+    def read(self) -> str:
+        assert self.p.stdout is not None
+        line = self.p.stdout.readline()
+        if not line:
+            raise RuntimeError("engine exited unexpectedly")
+        return line.rstrip("\n")
+
+    def stop(self) -> None:
+        try:
+            self.send("QUIT")
+            self.p.wait(timeout=60)
+        except Exception:
+            self.p.kill()
+        finally:
+            self.log.close()
 
 
 def run_slots(eng: Engine, jobs: list[tuple[int, str]], max_new: int) -> dict[int, list[int]]:
-    toks: dict[int, list[int]] = {b: [] for b, _ in jobs}
-    live: set[int] = set()
-
-    def handle(line: str, admitting: int) -> int | None:
-        f = line.split()
-        if f[0] == "T" and admitting >= 0:
-            toks[admitting].append(int(f[1]))
-        elif f[0] in ("BT", "BDONE"):
-            b = int(f[1])
-            if b not in live:
-                raise RuntimeError(f"unexpected {f[0]} for inactive slot {b}")
-            if f[0] == "BT":
-                toks[b].extend(int(x) for x in f[2:])
-            else:
-                live.remove(b)
-        elif f[0] == "BADM":
-            b = int(f[1])
-            if b != admitting or admitting < 0 or f[2] not in ("0", "1", "2"):
-                raise RuntimeError(f"unexpected BADM for slot {b} while admitting {admitting}")
-            if f[2] != "0":
-                live.add(b)
-            return b
-        return None
-
-    for b, ids in jobs:
-        eng.send(f"BGEN {b} {max_new} {ids}")
-        while handle(eng.read("BADM"), b) != b:
-            pass
-    while live:
-        handle(eng.read("BT or BDONE"), -1)
-    return toks
+    return batch_slots(eng, jobs, max_new)[0]
 
 
 def main() -> int:
@@ -76,6 +89,8 @@ def main() -> int:
     fixtures = Path(args.fixtures) if args.fixtures else default_fixtures(args.model)
     flag = "--max-running"
     slot_counts = [int(x) for x in args.slots.split(",") if x.strip()]
+    if not slot_counts or min(slot_counts) < 1 or args.tokens < 1:
+        ap.error("--slots and --tokens must be positive")
 
     with tempfile.TemporaryDirectory(prefix="basalt_batch_spec_") as tmp:
         tmp_dir = Path(tmp)

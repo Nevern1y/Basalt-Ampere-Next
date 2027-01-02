@@ -10,25 +10,6 @@
 
 namespace basalt::program::tokenizer {
 
-namespace {
-
-struct Cp {
-    uint32_t cp;
-    uint16_t fl;
-    size_t next;
-};
-
-inline Cp read_cp(const uint8_t* s, size_t size, const uint16_t* table, size_t i) {
-    if (i >= size) return {kOutOfRange, 0, size};
-    const uint8_t b = s[i];
-    if (b < 0x80) return {b, kAsciiFlags[b], i + 1};
-    size_t len = 0;
-    const uint32_t c = decode_cp(s, size, i, len);
-    return {c, table[c], i + len};
-}
-
-}  // namespace
-
 void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
     ends.clear();
     if (size == 0) return;
@@ -45,7 +26,7 @@ void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
     };
 
     for (size_t pos = 0; pos < size;) {
-        const Cp cur = read_cp(s, size, table, pos);
+        const DecodedCp cur = peek_cp(s, size, table, pos);
 
         // (?i:'s|'t|'re|'ve|'m|'ll|'d)
         if (cur.cp == '\'' && cur.next < size) {
@@ -71,22 +52,15 @@ void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
             if (cur.fl & kLetterOrMark) {
                 run = cur.next;
             } else {
-                const Cp nxt = read_cp(s, size, table, cur.next);
-                if (nxt.fl & kLetterOrMark) run = nxt.next;
+                size_t nxt_end = 0;
+                if (peek_flags(s, size, table, cur.next, nxt_end) & kLetterOrMark) run = nxt_end;
             }
             if (run != 0) {
                 pos = run;
                 while (pos < size) {
-                    const uint8_t b = s[pos];
-                    if (b < 0x80) {
-                        if (!(kAsciiFlags[b] & kLetterOrMark)) break;
-                        ++pos;
-                    } else {
-                        size_t len = 0;
-                        const uint32_t c = decode_cp(s, size, pos, len);
-                        if (!(table[c] & kLetterOrMark)) break;
-                        pos += len;
-                    }
+                    size_t next = 0;
+                    if (!(peek_flags(s, size, table, pos, next) & kLetterOrMark)) break;
+                    pos = next;
                 }
                 add(pos);
                 continue;
@@ -101,21 +75,15 @@ void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
         }
 
         // ' '?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
-        const Cp probe = (cur.cp == ' ') ? read_cp(s, size, table, cur.next) : cur;
-        if (!(probe.fl & kNotPunct)) {
-            pos = probe.fl ? probe.next : cur.next;
-            if (probe.fl) {
+        size_t probe_next = cur.next;
+        const uint16_t probe_fl = (cur.cp == ' ') ? peek_flags(s, size, table, cur.next, probe_next) : cur.fl;
+        if (!(probe_fl & kNotPunct)) {
+            pos = probe_next;
+            if (probe_fl) {
                 while (pos < size) {
-                    const uint8_t b = s[pos];
-                    if (b < 0x80) {
-                        if (kAsciiFlags[b] & kNotPunct) break;
-                        ++pos;
-                    } else {
-                        size_t len = 0;
-                        const uint32_t c = decode_cp(s, size, pos, len);
-                        if (table[c] & kNotPunct) break;
-                        pos += len;
-                    }
+                    size_t next = 0;
+                    if (peek_flags(s, size, table, pos, next) & kNotPunct) break;
+                    pos = next;
                 }
                 while (pos < size && (s[pos] == '\r' || s[pos] == '\n')) ++pos;
             }
@@ -128,7 +96,7 @@ void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
         size_t last_end_rn = 0;
         size_t num_ws = 0;
         while (ws_pos < size) {
-            const Cp w = (ws_pos == pos) ? cur : read_cp(s, size, table, ws_pos);
+            const DecodedCp w = (ws_pos == pos) ? cur : peek_cp(s, size, table, ws_pos);
             if (!(w.fl & kWhitespace)) break;
             prev_ws_pos = ws_pos;
             ws_pos = w.next;

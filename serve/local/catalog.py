@@ -98,15 +98,11 @@ def identify(path: Path) -> str:
 def _features(args, backend):
     if backend == 'basalt':
         return
-    native = ('expert_profile', 'kv', 'atx_activations', 'kv_resident', 'pool_workers', 'adapt_swaps', 'queue_cost', 'short_read',
-              'resident_budget_gib', 'ram_reserve_mib')
-    flags = [name for name in native if getattr(args, name) not in (None, '')]
-    flags += [name for name in ('dense_prefill', 'dense_draft') if getattr(args, name, None)]
-    flags += [name for name in ('dm_a3b', 'vram_value', 'q8_index', 'ampere_top8', 'no_branch_cache') if getattr(args, name)]
+    native = ('expert_profile', 'kv', 'kv_resident', 'pool_workers', 'adapt_swaps', 'short_read',
+              'resident_budget_gib', 'ram_reserve_mib', 'adapter')
+    flags = [name for name in native if getattr(args, name) not in (None, '', [])]
     if args.spec not in (None, 0):
         flags.append('spec')
-    if args.vram_tier != 'auto':
-        flags.append('vram_tier')
     if flags:
         raise Problem('unsupported_feature', f'{backend} does not implement ' + ', '.join('--' + f.replace('_', '-') for f in flags))
 
@@ -175,12 +171,8 @@ def plan(path: Path, options) -> Selection:
                  gpu_mode=args.gpu_mode, gpu_share=args.gpu_share))
     if facts['architecture'] == 'museglimmer' or args.kv is not None:
         facts['requested']['kv'] = args.kv
-        if getattr(args, 'dense_prefill', None) is not None:
-            facts['requested']['dense_prefill'] = args.dense_prefill
-        if getattr(args, 'dense_draft', None):
-            facts['requested']['dense_draft'] = args.dense_draft
-        if 'atx_activations' in facts:
-            facts['requested']['atx_activations'] = args.atx_activations
+    if fmt == 'basalt':
+        facts['requested'].update(vram_reserve_mib=args.vram_reserve_mib, adapters=len(args.adapter))
     facts.update(alias=args.alias, scenario=args.scenario, selection='explicit' if args.backend != 'auto' else 'auto',
                  reason=f'{fmt} container; {backend} implements its local execution path', alternatives=[])
     return Selection(path, args, facts)

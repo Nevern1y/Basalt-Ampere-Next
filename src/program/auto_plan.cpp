@@ -24,7 +24,8 @@ int auto_pool_workers(const AutoInputs& in, AutoAffinity affinity) {
     return basalt::kernels::cpu::auto_pool_workers(in.worker_cores, in.p_cores, in.e_cores, in.hybrid, in.cpu_quota,
                                                    affinity == AutoAffinity::All ? basalt::kernels::cpu::PoolAffinity::All
                                                    : affinity == AutoAffinity::PCores ? basalt::kernels::cpu::PoolAffinity::PCores
-                                                                                      : basalt::kernels::cpu::PoolAffinity::Auto);
+                                                                                      : basalt::kernels::cpu::PoolAffinity::Auto,
+                                                   in.cpus);
 }
 
 AutoPlan choose_auto(const AutoInputs& in) {
@@ -49,10 +50,8 @@ AutoPlan choose_auto(const AutoInputs& in) {
         const uint64_t complement = p.peer_exclusive ? in.complement_peer_excl : in.complement_full;
         const uint64_t extra = p.peer_exclusive ? in.extra_peer_excl : in.extra_full;
         // experts left in the file read through the OS file cache, which keeps its floor beside the copy's
-        const uint64_t keep = basalt::core::pinned_cache_keep(
-            basalt::core::file_cache_keep(in.ram_available, in.floor_bytes, false, complement, in.file_cache),
-            in.unpinnable_bytes);
-        const uint64_t floor = in.floor_bytes + keep;
+        const uint64_t floor =
+            in.floor_bytes + basalt::core::file_cache_keep(in.ram_available, in.ram_physical, in.floor_bytes, false, complement, in.file_cache);
         const uint64_t room = in.ram_available > floor ? in.ram_available - floor : 0;
         p.resident_bytes = (std::min)(room, complement + extra);
         p.resident_gb = (double) p.resident_bytes / kGiB;
@@ -69,7 +68,14 @@ AutoPlan choose_auto(const AutoInputs& in) {
         p.pool_workers = g.pool_workers_value;
         p.pool_workers_src = AutoSource::Given;
     } else {
-        p.pool_workers = auto_pool_workers(in, p.pool_affinity);
+        const auto aff = p.pool_affinity == AutoAffinity::All    ? basalt::kernels::cpu::PoolAffinity::All
+                       : p.pool_affinity == AutoAffinity::PCores ? basalt::kernels::cpu::PoolAffinity::PCores
+                                                                 : basalt::kernels::cpu::PoolAffinity::Auto;
+        const auto cnt = basalt::kernels::cpu::auto_pool_count(
+            in.worker_cores, in.p_cores, in.p_threads, in.e_cores, in.hybrid, in.cpu_quota, g.pool_affinity, aff, in.cpus,
+            in.guest_topology);
+        p.pool_workers = cnt.workers;
+        p.pool_workers_low = cnt.low;
     }
     return p;
 }

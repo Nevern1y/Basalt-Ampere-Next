@@ -10,8 +10,8 @@ const options = (sel, values) => values.forEach(v => sel.add(new Option(v, v)));
 function config() {
   const values = fields(picker);
   values.max_context = Number(values.max_context);
-  for (const key of ["max_running", "spec", "kv_resident"]) values[key] = values[key] === "" ? null : Number(values[key]);
-  for (const key of ["kv", "atx_activations", "dense_prefill", "dense_draft"]) if (!values[key]) values[key] = null;
+  for (const key of ["max_running", "spec", "vram_reserve_mib"]) values[key] = values[key] === "" ? null : Number(values[key]);
+  for (const key of ["kv", "kv_resident"]) if (!values[key]) values[key] = null;
   return values;
 }
 
@@ -57,25 +57,12 @@ function act(id, fn) {
 }
 function execution(info) {
   const parts = [`${info.context.toLocaleString()} tokens`, `slots ${info.slots}`];
-  if (info.atx_activations) parts.push(`ATX activations ${info.atx_activations}`);
-  if (info.dense_tier) {
-    const journal = info.kv_sink ? ` (sink=${info.kv_sink} fp16, tail=${info.kv_tail} ${info.kv_recent})` : "";
-    const host = info.host_kv_bytes == null ? "" : info.host_kv_bytes ? `, ${mib(info.host_kv_bytes / 1048576)} host KV` : ", resident";
-    parts.push(`dense-policy: tier=${info.dense_tier} | kv=${info.kv}${journal} | attn=${info.dense_attn}${host} | prefill=${info.dense_input} | spec=${info.dense_spec}`);
-  } else {
-    if (info.kv) parts.push(`KV ${info.kv}`);
-    if (info.dense_prefill) parts.push(`Prompt gate/up ${info.dense_prefill}`);
-    if (info.attention) parts.push(`attention ${info.attention}`);
-  }
+  if (info.kv) parts.push(`KV ${info.kv}`);
   if (info.swa_kv) parts.push(`SWA KV ${info.swa_kv}`);
   if (info.spec != null) parts.push(info.spec > 1 ? `${info.drafter || "verify"} ×${info.spec}` : "draft off");
   if (info.vision != null) parts.push(`vision ${info.vision ? "on" : "off"}`);
   if (info.expert_slots != null) parts.push(`${info.expert_slots} GPU expert slots`);
-  if (info.atx_activations && Number.isFinite(info.gpu_weight_bytes)) {
-    const host = info.host_weight_bytes + info.host_embedding_bytes + info.host_selector_bytes;
-    parts.push(`GPU weights ${mib(Math.ceil(info.gpu_weight_bytes / 1048576))}`);
-    if (Number.isFinite(host)) parts.push(`Host weights ${mib(Math.ceil(host / 1048576))}`);
-  }
+  if (info.draft_bytes) parts.push(`DFlash tensors ${mib(Math.ceil(info.draft_bytes / 1048576))}`);
   return parts.join(" · ");
 }
 function details(plan, title) {
@@ -88,9 +75,8 @@ function details(plan, title) {
     ...(plan.cache_bytes ? [["Additional disk", mib(Math.ceil(plan.cache_bytes / 1048576))]] : []),
     ["Requested", `${plan.requested.context ?? "auto"} tokens · slots ${plan.requested.slots ?? "auto"} · draft ${plan.requested.spec ?? "auto"} · vision ${plan.requested.vision}`
       + (plan.requested.kv ? ` · KV ${plan.requested.kv}` : "")
-      + (plan.requested.dense_prefill ? ` · Prompt gate/up ${plan.requested.dense_prefill}` : "")
-      + (plan.requested.dense_draft ? ` · Draft source ${plan.requested.dense_draft}` : "")
-      + (plan.requested.atx_activations ? ` · ATX activations ${plan.requested.atx_activations}` : "")],
+      + (plan.requested.kv_resident != null ? ` · KV placement ${plan.requested.kv_resident}` : "")
+      + (plan.requested.vram_reserve_mib != null ? ` · Reserve ${mib(plan.requested.vram_reserve_mib)}` : "")],
     ["Planned", execution(plan)], ["Host budget", mib(plan.host_mib)],
     ...(plan.context_limit ? [["Model limit", `${plan.context_limit.toLocaleString()} tokens`]] : []),
     ...(plan.gpu_layers != null ? [["GPU layers", `${plan.gpu_layers} / ${plan.geometry.block_count + 1}`]] : []),
@@ -119,7 +105,7 @@ function modelButtons() {
 function update(s) {
   if (!current) {
     options(picker.elements.backend, s.backends); options(picker.elements.scenario, s.scenarios);
-    for (const [key, value] of Object.entries(s.defaults)) picker.elements[key].value = value ?? "";
+    for (const [key, value] of Object.entries(s.defaults)) picker.elements[key].value = value === "hybrid-kvarn7v6" ? "compressed" : value ?? "";
     $("hub").hidden = !s.downloads;
     s.examples.forEach((row, i) => $("examples").add(new Option(row.artifact + " · " + row.repo, i)));
     if (s.plan) details(s.plan, "Registered model");

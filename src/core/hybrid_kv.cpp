@@ -77,6 +77,7 @@ bool HybridKvPolicy::prepare(int64_t pos, int rows, void* stream, std::string& e
         return false;
     }
     reset_ = false;
+    written_ = pos ? std::max(written_, pos + rows) : rows;
     if (sealed_ == pending) return true;
     if (cfg_.sink + int64_t(sealed_) * cfg_.group < pos - cfg_.ring() ||
         cfg_.sink + int64_t(pending) * cfg_.group > pos) {
@@ -179,6 +180,7 @@ bool HybridKvPolicy::restore(const ConversationKv& in, int64_t pos) {
         if (cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
     }
     sealed_ = groups;
+    written_ = pos;
     if (projection_ && groups) {
         std::string err;
         return seal_hybrid(cfg_, warm_, view(0), 0, 0, nullptr, err) && cudaStreamSynchronize(nullptr) == cudaSuccess;

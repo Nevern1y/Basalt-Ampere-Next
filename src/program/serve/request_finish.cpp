@@ -1,8 +1,24 @@
 // src/program/serve/request_finish.cpp - request complete operations.
+#include "err_line.hpp"
+#include "basalt/log_text.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
 namespace basalt::program::serve {
+
+std::string PromptSummary::line(double deferred_ms) const {
+    const double total = prompt_ms + deferred_ms, net = read_ms + deferred_ms;
+    char count[64], text[256];
+    if (cancelled)
+        std::snprintf(count, sizeof count, "%lld of %lld", (long long) read, (long long) (tokens - reused));
+    else
+        std::snprintf(count, sizeof count, "%lld", (long long) read);
+    std::snprintf(text, sizeof text,
+                  "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), net read in %.0f ms (%.1f tok/s)",
+                  (long long) tokens, (long long) reused, count, total, total > 0 ? 1000.0 * read / total : 0.0,
+                  net, net > 0 ? 1000.0 * read / net : 0.0);
+    return text;
+}
 
 // the VRAM share of the experts looked up while decoding; experts a bus copy or another GPU served are in neither
 // count, so that share is said beside it
@@ -33,7 +49,7 @@ bool Request::leave_in_slot() {
         runtime_.live = std::move(solo_book.live);
         runtime_.live_imgs = std::move(solo_book.live_imgs);
         runtime_.live_ok = solo_book.live_ok;
-        runtime_.cvec_cached = solo_book.cvec;
+        runtime_.adapter_cached = solo_book.adapter;
         runtime_.checks = std::move(solo_book.checks);
         if (solo_moved) {   // its cells went to this request (hold_slot)
             runtime_.live.clear();
@@ -44,6 +60,56 @@ bool Request::leave_in_slot() {
         runtime_.solo_draft_back(!solo_moved);
     }
     return ok;
+}
+
+void Request::restore_decode_only_neutral() {
+    set_adapter(0);
+    decode_adapter_on = false;
+    runtime_.ckd_finish();
+    auto drop_live = [&] {
+        runtime_.live.clear();
+        runtime_.live_imgs.clear();
+        runtime_.live_ok = false;
+        runtime_.adapter_cached = 0;
+        if (runtime_.conversations) runtime_.conversations->limit_reuse(0);
+    };
+    if (runtime_.o.prompt_cache > 0 && neutral_snap.has_value()) {
+        if (checkpoint_mount(*neutral_snap)) {
+            runtime_.live = std::move(neutral_snap->ids);
+            runtime_.live_imgs = std::move(neutral_snap->imgs);
+            runtime_.adapter_cached = 0;
+            runtime_.live_ok = true;
+            runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {
+                                      return c.ids.size() > runtime_.live.size();
+                                  }),
+                                  runtime_.checks.end());
+        } else {
+            basalt::log::warn("basalt serve", "restoring a decode-only prompt snapshot failed (%s); the slot's prefix is dropped",
+                              runtime_.err.c_str());
+            runtime_.err.clear();
+            runtime_.checks.clear();
+            drop_live();
+        }
+        neutral_snap.reset();
+        return;
+    }
+    neutral_snap.reset();
+    if (runtime_.o.prompt_cache > 0) {
+        if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
+            if (checkpoint_mount(*c)) {
+                runtime_.live = c->ids;
+                runtime_.live_imgs = c->imgs;
+                runtime_.adapter_cached = 0;
+                runtime_.live_ok = true;
+                return;
+            }
+            basalt::log::warn("basalt serve", "restoring a decode-only fallback checkpoint failed (%s); the slot's prefix is dropped",
+                              runtime_.err.c_str());
+            runtime_.err.clear();
+            runtime_.checks.clear();
+        }
+    }
+    drop_live();
 }
 
 Flow Request::complete() {
@@ -57,9 +123,9 @@ Flow Request::complete() {
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
     }
     runtime_.ckd_finish();
-    // A stopped solo read still owns the cells before its completed checkpoints. Rewind its running state
-    // before caching the slot, rather than dropping those checkpoints with an invalid live conversation.
-    if (cancelled && solo_req && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
+    // A stopped read still owns the cells before its completed checkpoints. Rewind its running state before its
+    // slot keeps them, rather than holding those checkpoints with an invalid live conversation (which no park moves out).
+    if (cancelled && yielded_at < 0 && runtime_.o.prompt_cache > 0 && !(req_decode_only && decode_adapter_on)) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
             if (!checkpoint_mount(*c)) {
                 basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
@@ -81,31 +147,27 @@ Flow Request::complete() {
     // stopped it part-way
     fresh = n - resume;
     read_n = cancelled ? std::clamp<int64_t>(runtime_.pp_reached - resume, 0, fresh) : fresh;
-    if (!cancelled && resume == 0 && runtime_.conversations->enabled()) runtime_.conversations->observe_read(read_n, prompt_ms);
     // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused> [hits] [lookups]
     //      [RAM blobs] [file blobs] [file MB]   (file tiers; appended, so an older server reads the rest)
     //      [prompt tokens read]   (fewer than <prompt> - <reused> when a cancel stopped the read)
     //      [offloaded]   (the decode's routed experts the GPU read over PCIe or another GPU computed;
     //                    not in [lookups])
     //      [windows]   (the decode windows of this run; a window's tokens are the server's tokens per window)
-    ram_out = runtime_.ram_stop.load() || !kv_stop.empty();
+    //      [read ms]   (the net prompt read: from the RESUME to the read's end, without the restore's time)
+    std::string ram_msg;
+    {
+        std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
+        ram_msg = runtime_.ram_stop_reason;
+    }
+    ram_out = !ram_msg.empty() || !kv_stop.empty();
     if (!kv_stop.empty()) {
         basalt::log::warn("basalt serve", "request stopped after %lld tokens: %s", (long long) produced_n,
                           kv_stop.c_str());
         std::printf("ERR %s\n", kv_stop.c_str());
     } else if (ram_out) {
         // the client gets the reason as the request's error; the engine stays up for the next request
-        uint64_t avail = 0, floor = 0;
-        basalt::platform::MemoryStalls stalls;
-        (void) basalt::platform::ram_guard_level(&avail, &floor, &stalls);
-        // what the engine grew by since it was ready, and what the rest of the drop in free RAM went to
-        const uint64_t rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
-        const uint64_t own = rss > runtime_.ready_rss ? rss - runtime_.ready_rss : 0;
-        const uint64_t drop = runtime_.ready_avail > avail ? runtime_.ready_avail - avail : 0;
-        const std::string msg = basalt::platform::ram_stop_message(avail, floor, basalt::platform::ram_hard_floor(floor),
-                                                                   stalls, drop > own ? drop - own : 0, own);
-        basalt::log::error("basalt", "%s", msg.c_str());
-        std::printf("ERR %s\n", msg.c_str());
+        basalt::log::error("basalt", "%s", ram_msg.c_str());
+        std::printf("ERR %s\n", ram_msg.c_str());
     }
     runtime_.stats_tick(true);   // the request's last counts, ahead of its end
     for (const std::string& l : runtime_.gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
@@ -113,26 +175,20 @@ Flow Request::complete() {
     if (yielded_at < 0 && runtime_.admit_slot < 0)
         if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld\n",
+    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld %.1f\n",
                 (long long) produced_n,
                 (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                 (long long) resume, (long long) dc.hits, (long long) dc.lookups,
                 (long long) dc.ram_blobs, (long long) dc.file_blobs, dc.file_mb, (long long) read_n,
-                (long long) dc.offloaded, (long long) windows);
+                (long long) dc.offloaded, (long long) windows, read_ms);
     std::fflush(stdout);
     // Drain the main adaptive pipeline once the reply is out. A peer refill can still own an unpublished slot.
     if (!tiers_settle()) {
-        std::printf("ERR an adaptive refill failed\n");
+        emit_err("an adaptive refill failed");
         return Flow::error;
     }
     if (!runtime_.batch_on()) runtime_.stats_peer_slots();
-    if (cancelled)
-        std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
-    else
-        std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
-    char prompt_txt[192];
-    std::snprintf(prompt_txt, sizeof prompt_txt, "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s)", (long long) n,
-                  (long long) resume, read_txt, prompt_ms, prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0);
+    const PromptSummary prompt{n, resume, read_n, prompt_ms, read_ms, cancelled};
     bool in_batch = false;
     if (runtime_.admit_slot >= 0) {   // the slots: BADM <slot> <1 = continues in the batch windows | 0 = done>
         bool cont = ram_out ? false : batch_first ? !cancelled && (int64_t) runtime_.live.size() == p
@@ -160,26 +216,38 @@ Flow Request::complete() {
             slot_set_sampling(runtime_.admit_slot);   // the request's own sampling, row by row
             BSlot& sl = runtime_.bs[(size_t) runtime_.admit_slot];
             auto sfx = std::move(sl.sfx);
+            auto ng = std::move(sl.ng);
+            auto nbuf = std::move(sl.nbuf);
             sl = BSlot{};
             sl.sfx = std::move(sfx);
+            sl.ng = std::move(ng);
+            sl.nbuf = std::move(nbuf);
             sl.active = true;
-            if (capture) {
-                capture->continue_in_slot();
-                sl.capture = std::move(capture);
-            }
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);
             sl.x = x;
             sl.p = p;
-            if (defer_read >= 0) {   // the slot reads the rest of the prompt in its windows, then takes the turn checkpoint
-                sl.pend.assign(ids.begin() + defer_read + 1, ids.begin() + n);
-                sl.pend_check = part_checkpoint(n - 1);
+            if (defer_read >= 0) {   // the slot takes any turn checkpoint still ahead of the deferred read
+                sl.pend.assign(ids32.begin() + defer_read + 1, ids32.begin() + n);
+                if (turn_at > defer_read) sl.pend_check = turn_at;
+                sl.pend_anchor = sl.pend_check >= 0 && turn_anchor;
+                sl.pend_limit = slot_source >= 0 || incoming_lent || !shared_at.empty();
             }
             sl.produced = batch_first ? 0 : 1;
             sl.drawn0 = reply_drawn();
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
-            sl.sum_prompt = prompt_txt;
+            if (basalt::core::diagnostics().decode_timing) {
+                sl.decode_timing.emplace();
+                sl.decode_timing->adapt0 = runtime_.slot_session(runtime_.admit_slot).decode_adapt_stats();
+                sl.decode_timing->first_tokens = sl.produced;
+            }
+            // a token the slot writes first ends this pass's first-token clock
+            sl.first_token_timing = std::move(first_token_timing);
+            first_token_timing.reset();
+            if (sl.first_token_timing && !sl.first_token_timing->emitted)
+                sl.first_token_timing->mark(FirstTokenTiming::Setup, sl.t0);
+            sl.sum_prompt = prompt;
             sl.sum_ms = decode_ms;
             sl.sum_drafts_accepted = draft_accepted;
             sl.sum_drafts_offered = draft_offered;
@@ -187,27 +255,36 @@ Flow Request::complete() {
             sl.sum_lookups = dc.lookups;
             sl.sum_offloaded = dc.offloaded;
             in_batch = true;
-            // The solo-backed slot owns these tokens until the next restore.
-            // Keep the reserved decode headroom instead of copying and regrowing.
-            if (runtime_.slot0_solo()) {
-                sl.ids = std::move(runtime_.live);
-                sl.imgs = std::move(runtime_.live_imgs);
-            } else {
-                sl.ids = runtime_.live;
-                sl.imgs = runtime_.live_imgs;
-            }
-            sl.cvec = runtime_.cvec_cached;
+            sl.ids = runtime_.live;
+            sl.adapter = runtime_.adapter_cached;
+            sl.decode_adapter = req_decode_only ? req_adapter : 0;
+            sl.decode_only = req_decode_only;
+            sl.neutral_snap = std::move(neutral_snap);
+            if (req_decode_only) decode_adapter_on = false;
+            sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
+            if (ppl != nullptr) {
+                sl.gate = std::move(ppl_own);
+                sl.gate_t = std::max(1, req_ppl_t);
+                sl.gate_score = req_ppl_score != 0;
+                basalt::log::info("basalt ppl", "slot %d gate at p=%lld x=%d first=%lld gate-token=%d", runtime_.admit_slot,
+                                  (long long) sl.p, (int) sl.x, (long long) sl.gate->first(), (int) sl.gate->token(sl.gate->first()));
+            }
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
-            // the slot keeps its conversation's longest checkpoint (its next turn) and its shortest (the
-            // system prompt, which other requests may share)
-            select_slot_checkpoints(runtime_.checks, sl.ids,
+                            sl.grammar_resamples = grammar_resamples;
+                            sl.script_guard = script_guard;
+                            sl.bias = req_bias_present ? req_bias : std::vector<float>{};
+            // the slot keeps its conversation's shortest checkpoint (the system prompt, which other requests may
+            // share) and its longest ones (its next turn, and the turn before it for a turn after a side request)
+            select_slot_checkpoints(runtime_.checks, runtime_.live,
                                     [](const int32_t* a, size_t n_ids, const int32_t* b) {
                                         return basalt::core::conversation_ids_equal(a, n_ids, b);
                                     },
-                                    sl.checks);
+                                    sl.checks, runtime_.req_imgs.size() > 1 ? runtime_.req_imgs.back().start : -1,
+                                    media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id),
+                                    basalt::program::conv_cache::slot_checkpoints(runtime_.o.prompt_cache));
             basalt::log::info("basalt batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
-                         (long long) sl.ids.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
+                         (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
         }
         if (!cont) {   // the request ends here, not in the batch: its summary now (slot_b == admit_slot for an admitted request)
             if (const std::string sum = runtime_.gaps.take_request_summary(runtime_.admit_slot); !sum.empty()) basalt::log::raw_text(sum);
@@ -217,18 +294,28 @@ Flow Request::complete() {
         std::fflush(stdout);
         runtime_.admit_slot = -1;
     }
-    if (solo_req) {   // the conversation stays in the slot it ran in
+    if (req_decode_only && decode_adapter_on && !in_batch) restore_decode_only_neutral();
+    if (in_slot && !in_batch) {   // the conversation stays in the slot it ran in (a batch admission's too, ended here)
         slot_state_back(slot_b);
         if (yielded_at < 0) {   // (a read that gave way was parked in the slot already)
             BSlot& sb = runtime_.bs[(size_t) slot_b];
             auto sfx = std::move(sb.sfx);
+            auto ng = std::move(sb.ng);
+            auto nbuf = std::move(sb.nbuf);
             sb = BSlot{};
             sb.sfx = std::move(sfx);
-            sb.ids = std::move(runtime_.live);
-            sb.cvec = runtime_.cvec_cached;
-            sb.imgs = std::move(runtime_.live_imgs);
+            sb.ng = std::move(ng);
+            sb.nbuf = std::move(nbuf);
+            sb.ids = runtime_.live;
+            sb.adapter = runtime_.adapter_cached;
+            sb.imgs = runtime_.live_imgs;
             sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
+            if (sb.cached && req_decode_only) {
+                sb.p = (int64_t) sb.ids.size();
+                sb.x = -1;
+            }
             sb.idle_busy = runtime_.busy_now();
+            sb.idle_wall = Clock::now();
             if (sb.cached) sb.checks = std::move(runtime_.checks);
             if (sb.cached && !slot_draft_keep(slot_b)) {
                 runtime_.err.clear();
@@ -238,15 +325,19 @@ Flow Request::complete() {
     }
     if (in_slot) {   // the solo session and its bookkeeping again
         if (!leave_in_slot()) {
-            std::printf("ERR %s\n", runtime_.err.c_str());
+            emit_err("%s", runtime_.err.c_str());
             return Flow::error;
         }
     } else {
         runtime_.solo_idle_busy = runtime_.busy_now();
+        runtime_.solo_idle_wall = Clock::now();
     }
     if (!in_batch) {   // a request that goes on in a batch slot: the slot's end prints its summary
+        if (gguard != nullptr) Runtime::log_grammar_counts(*gguard, grammar_resamples);
+        if (first_token_timing && first_token_timing->emitted)
+            basalt::log::info("basalt serve", "%s", first_token_timing->line().c_str());
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
-                          prompt_txt, (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
+                          prompt.line().c_str(), (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
                           (long long) draft_accepted, (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");
         report_request(dc);
     }

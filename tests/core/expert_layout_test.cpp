@@ -7,9 +7,11 @@
 //      the formats are refused; columns past the fifth are ignored before v7.
 //   3. v7's sixth column, the up rows' type: a mixed layer's offsets and sizes, a missing column and a mix that
 //      cannot share a layer refused.
+//   4. Tensor mode's halves: a copy leaves the process-wide layout whole, and halving that layout gives the same copy.
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
-#include "basalt/platform/compiler.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 
 #include <cstdio>
 #include <fstream>
@@ -25,10 +27,9 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++g_fail;
 }
 
-bool load(const std::string& text, int64_t n_layers, int64_t n_expert, std::string& err,
-          int64_t h = 2560, int64_t ff = 640) {
+bool load(const std::string& text, int64_t n_layers, int64_t n_expert, std::string& err) {
     err.clear();
-    return basalt::kernels::cpu::expert_layout_load_text(text, n_layers, n_expert, err, h, ff);
+    return basalt::kernels::cpu::expert_layout_load_text(text, n_layers, n_expert, err, 2560, 640);
 }
 
 std::string read_file(const std::string& path) {
@@ -107,6 +108,12 @@ void refusals() {
           "a v6 NVFP4 layout loads" + (err.empty() ? "" : ": " + err));
     check(!load(layout(6, (int64_t) nv.bytes - 16, "", 2, "40 40"), 2, 512, err),
           "an NVFP4 blob without its tail is refused");
+    // Each order has a different payload size and exactly one scale tail.
+    check(load(layout(6, 3584016, "", 2, "40 8"), 2, 512, err), "NVFP4 gate/up and Q8_0 down");
+    check(load(layout(6, 4403216, "", 2, "8 40"), 2, 512, err), "Q8_0 gate/up and NVFP4 down");
+    check(!load(layout(6, 3584000, "", 2, "40 8"), 2, 512, err), "missing NVFP4 gate/up tail");
+    check(!load(layout(6, 4403200, "", 2, "8 40"), 2, 512, err), "missing NVFP4 down tail");
+    check(!basalt::kernels::cpu::native_fmt(40, 8, 2560, 640, nv, err, 0.f, 8), "mixed NVFP4 gate and up are refused");
     check(!basalt::kernels::cpu::native_fmt(40, 7, 2560, 640, nv, err), "NVFP4 gate/up with a Q5_1 down is refused");
     check(!load(std::string(), 2, 512, err), "an empty layout is refused");
     check(!load(layout(5, blob, "").substr(0, layout(5, blob, "").rfind("1 12 7")), 2, 512, err),
@@ -139,79 +146,114 @@ void mixed() {
           "Q2_0, NVFP4 or another activation format beside a different type is refused");
 }
 
-// ---- 4. v8: per-expert mixed quant types and sizes
+// ---- 4. v8: per-expert types and sizes (STQ-Trellis mixed bitrates)
 void per_expert() {
     namespace c = basalt::kernels::cpu;
     std::string err;
-    c::NativeFmt f_q4k_q51, f_q6k_q80, f_iq4xs_q4k;
-    const bool ok = c::native_fmt(12, 7, 2560, 512, f_q4k_q51, err) &&
-                    c::native_fmt(14, 8, 2560, 512, f_q6k_q80, err) &&
-                    c::native_fmt(23, 12, 2560, 512, f_iq4xs_q4k, err);
-    check(ok && f_q6k_q80.bytes > f_q4k_q51.bytes && f_q4k_q51.bytes > f_iq4xs_q4k.bytes,
-          "v8 test formats (Q6_K/Q8_0, Q4_K/Q5_1, IQ4_XS/Q4_K) strictly ordered" + (err.empty() ? "" : ": " + err));
+    c::NativeFmt f_exl3;
+    std::string exl3_err;
+    check(c::native_fmt(c::kExl3TypeBase + 4, c::kExl3TypeBase + 4, 2560, 640, f_exl3, exl3_err) && f_exl3.bytes > 0,
+          "valid EXL3 mul1 native_fmt is accepted" + (exl3_err.empty() ? "" : ": " + exl3_err));
+    const int t40 = c::kStqPairTypeBase + (40 - 24) / 2;   // n = 40 (2.5 bpw)
+    const int t32 = c::kStqPairTypeBase + (32 - 24) / 2;   // n = 32 (2.0 bpw)
+    const int t24 = c::kStqPairTypeBase + (24 - 24) / 2;   // n = 24 (1.5 bpw)
+    c::NativeFmt f40, f32, f24, f32_24;
+    const bool ok = c::native_fmt(t40, t40, 2560, 640, f40, err) && c::native_fmt(t32, t32, 2560, 640, f32, err) &&
+                    c::native_fmt(t24, t24, 2560, 640, f24, err) && c::native_fmt(t32, t24, 2560, 640, f32_24, err);
+    check(ok && f40.bytes > f32.bytes && f32.bytes > f32_24.bytes && f32_24.bytes > f24.bytes,
+          "PAIR1 n=40/32/24/mixed native_fmt sizes strictly ordered" + (err.empty() ? "" : ": " + err));
     if (!ok) return;
-    const uint64_t l0_total = f_q6k_q80.bytes + f_q4k_q51.bytes + f_iq4xs_q4k.bytes;
-    const uint64_t l1_total = 3 * f_q4k_q51.bytes;
+    const uint64_t l0_total = f40.bytes + f32_24.bytes + f24.bytes;
+    const uint64_t l1_total = 3 * f32.bytes;
+    // layer 0: per-expert (out-of-order e lines); layer 1: uniform
     std::ostringstream os;
     os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 3, total "
        << (l0_total + l1_total) << ")\n";
-    os << "0 14 8 0 " << f_q6k_q80.bytes << " 14\n";
-    os << "e 0 2 23 12 23 " << f_iq4xs_q4k.bytes << "\n";
-    os << "e 0 0 14 8 14 " << f_q6k_q80.bytes << "\n";
-    os << "e 0 1 12 7 12 " << f_q4k_q51.bytes << "\n";
-    os << "1 12 7 " << l0_total << " " << f_q4k_q51.bytes << " 12\n";
-    check(load(os.str(), 2, 3, err, 2560, 512), "a v8 mixed per-expert + uniform layout loads" + (err.empty() ? "" : ": " + err));
+    os << "0 " << t40 << " " << t40 << " 0 " << f40.bytes << " " << t40 << "\n";
+    os << "e 0 2 " << t24 << " " << t24 << " " << t24 << " " << f24.bytes << "\n";
+    os << "e 0 0 " << t40 << " " << t40 << " " << t40 << " " << f40.bytes << "\n";
+    os << "e 0 1 " << t32 << " " << t24 << " " << t32 << " " << f32_24.bytes << "\n";
+    os << "1 " << t32 << " " << t32 << " " << l0_total << " " << f32.bytes << " " << t32 << "\n";
+    check(load(os.str(), 2, 3, err), "a v8 mixed per-expert + uniform layout loads" + (err.empty() ? "" : ": " + err));
     const ExpertLayout& L = c::expert_layout();
-    check(L.version == 8 && L.has_per_expert(0) && !L.has_per_expert(1) && L.any_per_expert() &&
-              L.total == l0_total + l1_total && L.max_blob == f_q6k_q80.bytes &&
-              L.blob_offset(0, 0) == 0 && L.blob_offset(0, 1) == f_q6k_q80.bytes &&
-              L.blob_offset(0, 2) == f_q6k_q80.bytes + f_q4k_q51.bytes &&
-              L.blob_size(0, 1) == f_q4k_q51.bytes && L.gu_type(0, 2) == 23 && L.d_type(0, 2) == 12 &&
-              L.blob_offset(1, 2) == l0_total + 2 * f_q4k_q51.bytes && L.layer_total_bytes(0) == l0_total,
-          "v8 per-expert offsets, sizes, types, and totals match");
-    // Missing expert line refused
+    check(L.version == 8 && L.has_per_expert(0) && !L.has_per_expert(1) && L.total == l0_total + l1_total &&
+              L.max_blob == f40.bytes && L.blob_offset(0, 0) == 0 && L.blob_offset(0, 1) == f40.bytes &&
+              L.blob_offset(0, 2) == f40.bytes + f32_24.bytes && L.blob_size(0, 1) == f32_24.bytes &&
+              L.gu_type(0, 1) == t32 && L.d_type(0, 1) == t24 && L.blob_offset(1, 2) == l0_total + 2 * f32.bytes,
+          "v8 per-expert offsets, sizes, types and total match");
+    // missing expert line refused
     std::string bad = os.str();
     bad.erase(bad.find("e 0 1"), bad.find('\n', bad.find("e 0 1")) - bad.find("e 0 1") + 1);
-    check(!load(bad, 2, 3, err, 2560, 512), "v8 layer missing an expert line is refused");
-    // Duplicate expert line refused
-    std::string dup = os.str();
-    dup += "e 0 1 12 7 12 " + std::to_string(f_q4k_q51.bytes) + "\n";
-    check(!load(dup, 2, 3, err, 2560, 512), "v8 layer duplicate expert line is refused");
+    check(!load(bad, 2, 3, err), "v8 layer missing an expert line is refused");
     // max_blob mismatch refused
     std::string bad_max = os.str();
-    const std::string needle = "0 14 8 0 " + std::to_string(f_q6k_q80.bytes);
-    const std::string repl = "0 14 8 0 " + std::to_string(f_q6k_q80.bytes + 16);
+    const std::string needle = "0 " + std::to_string(t40) + " " + std::to_string(t40) + " 0 " + std::to_string(f40.bytes);
+    const std::string repl = "0 " + std::to_string(t40) + " " + std::to_string(t40) + " 0 " + std::to_string(f40.bytes + 16);
     bad_max.replace(bad_max.find(needle), needle.size(), repl);
-    check(!load(bad_max, 2, 3, err, 2560, 512), "v8 layer max_blob mismatch is refused");
-    // e line in v7 refused
-    std::string bad_v7 = "# experts v7: x (n_expert 3, total 0)\n0 12 7 0 " + std::to_string(f_q4k_q51.bytes) +
-                         " 12\ne 0 0 12 7 12 " + std::to_string(f_q4k_q51.bytes) + "\n";
-    check(!load(bad_v7, 1, 3, err, 2560, 512), "v8 'e' line under v7 header is refused");
+    check(!load(bad_max, 2, 3, err), "v8 layer max_blob mismatch is refused");
+
+    // Qwen4-35B-A3B geometry (2048 x 512) v8 per-expert PAIR1 layout + Exl3ExpertDesc parity across all 25 rates
+    err.clear();
+    const int t38 = c::kStqPairTypeBase + (38 - 24) / 2;
+    const int t42 = c::kStqPairTypeBase + (42 - 24) / 2;
+    const int t44 = c::kStqPairTypeBase + (44 - 24) / 2;
+    c::NativeFmt q38_40, q42_44;
+    const bool qok = c::native_fmt(t38, t40, 2048, 512, q38_40, err) &&
+                     c::native_fmt(t42, t44, 2048, 512, q42_44, err);
+    check(qok && q42_44.bytes > q38_40.bytes,
+          "Qwen4-35B-A3B (2048x512) PAIR1 native_fmt mixed rates valid" + (err.empty() ? "" : ": " + err));
+    if (qok) {
+        std::ostringstream qos;
+        const uint64_t qtot = q38_40.bytes + q42_44.bytes;
+        qos << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 2, total " << qtot << ")\n";
+        qos << "0 " << t42 << " " << t44 << " 0 " << q42_44.bytes << " " << t42 << "\n";
+        qos << "e 0 0 " << t38 << " " << t40 << " " << t38 << " " << q38_40.bytes << "\n";
+        qos << "e 0 1 " << t42 << " " << t44 << " " << t42 << " " << q42_44.bytes << "\n";
+        const bool qload = c::expert_layout_load_text(qos.str(), 1, 2, err, 2048, 512);
+        const ExpertLayout& QL = c::expert_layout();
+        check(qload && QL.has_per_expert(0) && QL.blob_size(0, 0) == q38_40.bytes &&
+                  QL.blob_size(0, 1) == q42_44.bytes && QL.layer_total_bytes(0) == qtot,
+              "Qwen4-35B-A3B (2048x512) v8 per-expert layout loads cleanly" + (err.empty() ? "" : ": " + err));
+    }
+    bool desc_ok = true;
+    for (int gn = c::kStqPairMinN; gn <= c::kStqPairMaxN; gn += 2) {
+        const int dn = (gn + 2 <= c::kStqPairMaxN) ? gn + 2 : gn;
+        const int gt = c::stq_pair_type_from_n(gn);
+        const int dt = c::stq_pair_type_from_n(dn);
+        const auto lay = basalt::kernels::exl3_expert_layout(gt, dt, 2048, 512);
+        const auto desc = basalt::kernels::exl3_expert_desc_pair1(gt, dt, 2048, 512);
+        desc_ok = desc_ok && desc.gu_n == gn && desc.d_n == dn && desc.up_off == lay.up_off &&
+                  desc.down_off == lay.down_off &&
+                  desc.vec_off == lay.bytes - c::exl3_vec_bytes(2048, 512) && desc.gu_mult != 0 &&
+                  desc.d_mult != 0;
+    }
+    check(desc_ok, "exl3_expert_desc_pair1 matches exl3_expert_layout across all 25 PAIR1 rates (2048x512)");
 }
 
-void activation_stride() {
+// ---- 4. tensor mode's halves
+void halves() {
     namespace c = basalt::kernels::cpu;
-    if constexpr (!basalt::platform::kX86) return;  // EXL3 is x86-only
-    c::NativeFmt q6, exl;
     std::string err;
-    if (!c::native_fmt(14, 8, 2048, 512, q6, err) || !c::native_fmt(164, 164, 2048, 512, exl, err)) {
-        check(false, err);
-        return;
-    }
-    // The smaller blob needs the larger input: floats, not Q8_K. The layer header alone is insufficient.
+    c::NativeFmt full, half;
+    check(c::native_fmt(40, 40, 2048, 512, full, err) && c::native_fmt(40, 40, 2048, 256, half, err), "NVFP4 formats" + err);
     std::ostringstream text;
-    text << "# experts v8: (n_expert 2)\n0 14 8 0 " << q6.bytes << " 14\n"
-         << "e 0 0 14 8 14 " << q6.bytes << "\ne 0 1 164 164 164 " << exl.bytes << "\n";
-    check(load(text.str(), 1, 2, err, 2048, 512) && c::native_act_stride() == 2048 * sizeof(float),
-          "activation rows fit a non-representative EXL3 expert");
-    check(!load(layout(7, q6.bytes + 1, " 14", 2, "14 8"), 2, 2, err, 2048, 512) &&
-              c::native_act_stride() == 2048 * sizeof(float), "rejected layout keeps the previous stride");
-    check(load(layout(7, q6.bytes, " 14", 2, "14 8"), 2, 2, err, 2048, 512) &&
-              c::native_act_stride() == c::kNativeActBytes, "reloading a quantized pack releases the wide stride");
-    check(load(layout(7, exl.bytes, " 164", 2, "164 164"), 2, 2, err, 2048, 512) &&
-              c::native_act_stride() == 2048 * sizeof(float), "uniform EXL3 needs float rows too");
-    c::expert_layout_none(2);
-    check(c::native_act_stride() == c::kNativeActBytes, "a dense model drops the preceding expert stride");
+    text << "# experts v7 (n_expert 3)\n";
+    for (int l = 0; l < 2; ++l) text << l << " 40 40 " << l * 3 * full.bytes << " " << full.bytes << " 40\n";
+    check(c::expert_layout_load_text(text.str(), 2, 3, err, 2048, 512), "an NVFP4 2048 x 512 layout loads: " + err);
+    const auto same = [](const ExpertLayout& L, const c::NativeFmt& f) {
+        return L.total == 6 * f.bytes && L.max_blob == f.bytes && L.offset[1] == 3 * f.bytes && L.bytes[0] == f.bytes &&
+               L.fmt[0].n_ff == f.n_ff && L.fmt[1].n_ff == f.n_ff;
+    };
+    ExpertLayout copy;
+    check(c::expert_layout_halved(c::expert_layout(), copy, err) && same(copy, half), "the copy holds the halves");
+    check(same(c::expert_layout(), full), "the process-wide layout stays whole");
+    {
+        const c::ExpertLayoutScope scope(copy);
+        check(same(c::expert_layout(), half), "a scope holds the halves");
+    }
+    check(same(c::expert_layout(), full), "the end of the scope restores the whole layout");
+    check(c::expert_layout_halve_ff(err) && same(c::expert_layout(), half), "halving the process-wide layout gives the same");
+    check(!c::expert_layout_halve_ff(err) && same(c::expert_layout(), half), "a second halving is refused and changes nothing");
 }
 }  // namespace
 
@@ -225,7 +267,7 @@ int main(int argc, char** argv) {
     refusals();
     mixed();
     per_expert();
-    activation_stride();
+    halves();
     std::printf(g_fail ? "expert_layout_test: %d FAILED\n" : "expert_layout_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

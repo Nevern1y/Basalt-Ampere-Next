@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Basalt-Ampere — NVIDIA Ampere (sm_86 / sm_80) Local LLM Inference Engine">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0D1117"/>
+      <stop offset="0.55" stop-color="#0B1017"/>
+      <stop offset="1" stop-color="#0E1520"/>
+    </linearGradient>
+    <radialGradient id="glowEmber" cx="0.14" cy="0.16" r="0.45">
+      <stop offset="0" stop-color="#F2662B" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#F2662B" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowGreen" cx="0.88" cy="0.15" r="0.38">
+      <stop offset="0" stop-color="#76B900" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#76B900" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ember" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFC566"/>
+      <stop offset="0.55" stop-color="#F2662B"/>
+      <stop offset="1" stop-color="#C9461C"/>
+    </linearGradient>
+    <linearGradient id="ampereAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#8CE000"/>
+      <stop offset="1" stop-color="#4FB82C"/>
+    </linearGradient>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#161D27"/>
+      <stop offset="1" stop-color="#111720"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1280" height="640" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1280" height="640" fill="url(#glowEmber)"/>
+  <rect x="0" y="0" width="1280" height="640" fill="url(#glowGreen)"/>
+
+  <!-- Subtle outer frame -->
+  <rect x="20" y="20" width="1240" height="600" rx="20" fill="none" stroke="#26303D" stroke-width="1.5"/>
+
+  <!-- 7-hexagon Basalt column mark -->
+  <g transform="translate(54, 42) scale(2.15)">
+    <polygon points="47.59,23.90 54.60,27.95 54.60,36.05 47.59,40.10 40.57,36.05 40.57,27.95" fill="#465362"/>
+    <polygon points="39.79,37.40 46.81,41.45 46.81,49.55 39.79,53.60 32.78,49.55 32.78,41.45" fill="#37424E"/>
+    <polygon points="24.21,37.40 31.22,41.45 31.22,49.55 24.21,53.60 17.19,49.55 17.19,41.45" fill="#465362"/>
+    <polygon points="16.41,23.90 23.43,27.95 23.43,36.05 16.41,40.10 9.40,36.05 9.40,27.95" fill="#37424E"/>
+    <polygon points="24.21,10.40 31.22,14.45 31.22,22.55 24.21,26.60 17.19,22.55 17.19,14.45" fill="#546373"/>
+    <polygon points="39.79,10.40 46.81,14.45 46.81,22.55 39.79,26.60 32.78,22.55 32.78,14.45" fill="#465362"/>
+    <polygon points="32.00,23.90 39.01,27.95 39.01,36.05 32.00,40.10 24.99,36.05 24.99,27.95" fill="url(#ember)"/>
+  </g>
+
+  <!-- Wordmark & Badges -->
+  <text x="196" y="114" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="64" font-weight="800" letter-spacing="-1.8" fill="#F0F6FC">Basalt-Ampere</text>
+
+  <rect x="198" y="130" width="276" height="32" rx="16" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
+  <circle cx="218" cy="146" r="5" fill="url(#ampereAccent)"/>
+  <text x="232" y="151" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="13.5" font-weight="700" letter-spacing="0.5" fill="#8B949E">NVIDIA AMPERE · <tspan fill="#E6EDF3">sm_86 / sm_80</tspan></text>
+
+  <!-- Top-right release + OS pill -->
+  <rect x="920" y="64" width="302" height="38" rx="19" fill="#182230" stroke="#388BFD" stroke-opacity="0.5" stroke-width="1.2"/>
+  <text x="1071" y="88" text-anchor="middle" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="15" font-weight="700" fill="#79C0FF">v0.12.0-ampere.4 · Linux &amp; Windows</text>
+
+  <text x="1220" y="134" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="15" font-weight="600" fill="#8B949E">RTX 3090 · 3080 · A6000 · A100</text>
+  <text x="1220" y="156" text-anchor="end" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="13.5" fill="#6E7681">All 13 model families · OpenAI &amp; Anthropic API</text>
+
+  <!-- Section header -->
+  <text x="58" y="210" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="0.8" fill="#8B949E">SINGLE RTX 3090 (24 GB, 400 W) — MEASURED COLD BENCHMARKS</text>
+  <line x1="628" y1="204" x2="1222" y2="204" stroke="#21262D" stroke-width="1.5"/>
+
+  <!-- Card 1: Muse-Glimmer 1.5 30B NVFP4 -->
+  <rect x="58" y="232" width="276" height="278" rx="14" fill="url(#cardBg)" stroke="#30363D" stroke-width="1.4"/>
+  <rect x="58" y="232" width="276" height="4" rx="2" fill="url(#ember)"/>
+  <text x="80" y="270" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="18" font-weight="700" fill="#F0F6FC">Muse-Glimmer 1.5</text>
+  <text x="80" y="292" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="13.5" fill="#8B949E">30B NVFP4 · 16.3 GiB VRAM</text>
+  <text x="80" y="362" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="52" font-weight="800" fill="#FFA94D">791 <tspan font-size="22" font-weight="700" fill="#D29922">t/s</tspan></text>
+  <text x="80" y="386" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="14" font-weight="600" fill="#C9D1D9">Structured decode (DFlash 2)</text>
+  <line x1="80" y1="406" x2="312" y2="406" stroke="#21262D" stroke-width="1"/>
+  <text x="80" y="436" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="15" font-weight="700" fill="#58A6FF">3,216 t/s <tspan font-size="13" font-weight="500" fill="#8B949E">16K prefill</tspan></text>
+  <text x="80" y="464" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="14" fill="#8B949E">Chat: <tspan font-weight="700" fill="#E6EDF3">129 t/s</tspan> · 100% VRAM</text>
+  <text x="80" y="489" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12.5" fill="#6E7681">96.0% struct accept · INT8 KV</text>
+
+  <!-- Card 2: Mistral 5 Nano MXFP4 -->
+  <rect x="354" y="232" width="276" height="278" rx="14" fill="url(#cardBg)" stroke="#30363D" stroke-width="1.4"/>
+  <rect x="354" y="232" width="276" height="4" rx="2" fill="#A371F7"/>
+  <text x="376" y="270" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="18" font-weight="700" fill="#F0F6FC">Mistral 5 Nano</text>
+  <text x="376" y="292" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="13.5" fill="#8B949E">MXFP4 · 52.0 GiB VRAM + RAM</text>
+  <text x="376" y="362" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="52" font-weight="800" fill="#D2A8FF">727 <tspan font-size="22" font-weight="700" fill="#A371F7">t/s</tspan></text>
+  <text x="376" y="386" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="14" font-weight="600" fill="#C9D1D9">Structured decode (MTP)</text>
+  <line x1="376" y1="406" x2="608" y2="406" stroke="#21262D" stroke-width="1"/>
+  <text x="376" y="436" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="15" font-weight="700" fill="#58A6FF">162 t/s <tspan font-size="13" font-weight="500" fill="#8B949E">chat ·</tspan> <tspan fill="#E6EDF3">179 t/s</tspan> <tspan font-size="13" font-weight="500" fill="#8B949E">prose</tspan></text>
+  <text x="376" y="464" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="14" fill="#8B949E">64K prefill: <tspan font-weight="700" fill="#E6EDF3">4,594 t/s</tspan></text>
+  <text x="376" y="489" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12.5" fill="#6E7681">97.2% struct accept · VRAM + RAM</text>
+
+  <!-- Card 3: Qwen4-35B-A3B STQ 4.0 bpw -->
+  <rect x="650" y="232" width="276" height="278" rx="14" fill="url(#cardBg)" stroke="#30363D" stroke-width="1.4"/>
+  <rect x="650" y="232" width="276" height="4" rx="2" fill="#388BFD"/>
+  <text x="672" y="270" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="18" font-weight="700" fill="#F0F6FC">Qwen4-35B-A3B</text>
+  <text x="672" y="292" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="13.5" fill="#8B949E">STQ-4.000bpw · 31.5 GiB</text>
+  <text x="672" y="362" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="52" font-weight="800" fill="#58A6FF">270 <tspan font-size="22" font-weight="700" fill="#388BFD">t/s</tspan></text>
+  <text x="672" y="386" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="14" font-weight="600" fill="#C9D1D9">Chat decode (DFlash 2)</text>
+  <line x1="672" y1="406" x2="904" y2="406" stroke="#21262D" stroke-width="1"/>
+  <text x="672" y="436" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="15" font-weight="700" fill="#FFA94D">591 t/s <tspan font-size="13" font-weight="500" fill="#8B949E">structured decode</tspan></text>
+  <text x="672" y="464" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="14" fill="#8B949E">64K prefill: <tspan font-weight="700" fill="#E6EDF3">5,676 t/s</tspan></text>
+  <text x="672" y="489" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12.5" fill="#6E7681">226 t/s prose · 59.2% / 94.6% acc</text>
+
+  <!-- Card 4: Qwen4-35B-A3B UD-Q4_K_M -->
+  <rect x="946" y="232" width="276" height="278" rx="14" fill="url(#cardBg)" stroke="#30363D" stroke-width="1.4"/>
+  <rect x="946" y="232" width="276" height="4" rx="2" fill="url(#ampereAccent)"/>
+  <text x="968" y="270" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="18" font-weight="700" fill="#F0F6FC">Qwen4-35B-A3B</text>
+  <text x="968" y="292" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="13.5" fill="#8B949E">UD-Q4_K_M · 37.3 GiB</text>
+  <text x="968" y="362" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="48" font-weight="800" fill="#7EE787">6,318 <tspan font-size="22" font-weight="700" fill="#3FB950">t/s</tspan></text>
+  <text x="968" y="386" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="14" font-weight="600" fill="#C9D1D9">64K prefill throughput</text>
+  <line x1="968" y1="406" x2="1200" y2="406" stroke="#21262D" stroke-width="1"/>
+  <text x="968" y="436" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="15" font-weight="700" fill="#FFA94D">436 t/s <tspan font-size="13" font-weight="500" fill="#8B949E">struct ·</tspan> <tspan fill="#58A6FF">229 t/s</tspan> <tspan font-size="13" font-weight="500" fill="#8B949E">chat</tspan></text>
+  <text x="968" y="464" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="14" fill="#8B949E">16K prefill: <tspan font-weight="700" fill="#7EE787">4,599 t/s</tspan></text>
+  <text x="968" y="489" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12.5" fill="#6E7681">63.6% / 92.1% acc · VRAM + RAM</text>
+
+  <!-- Footer bar -->
+  <rect x="58" y="534" width="1164" height="54" rx="10" fill="#131922" stroke="#21262D" stroke-width="1"/>
+  <text x="80" y="566" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="14" fill="#8B949E">basalt-bench --community (v0.12.0-ampere.4 · 223fe496f0) · driver 595.112.13 · CUDA 13.5 · SLSA verified</text>
+  <text x="1200" y="566" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'SFMono-Regular', monospace" font-size="15" font-weight="700" fill="#E6EDF3">github.com/dunkman/Basalt-Ampere</text>
+</svg>

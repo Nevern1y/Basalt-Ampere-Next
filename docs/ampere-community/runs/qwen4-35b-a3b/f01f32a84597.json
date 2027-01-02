@@ -1,0 +1,39 @@
+{
+  "submitter": "SVWebo",
+  "date": "2026-12-31",
+  "commit": "223fe496f0",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3060",
+      "vram_gib": 12,
+      "power_w": 170,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 25.1,
+      "sm_mhz": 1912,
+      "mem_mhz": 7301
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "12th Gen Intel Core i5-12400, 6 cores",
+  "ram_gbps": 38.2,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 1689.4,
+  "prefill_64k_tps": 3104.4,
+  "decode_tps": 190.0,
+  "decode_conv_tps": 126.6,
+  "decode_struct_tps": 234.5,
+  "decode_prose_tps": 103.3,
+  "accept_conv_pct": 61.2,
+  "accept_struct_pct": 92.5,
+  "accept_prose_pct": 49.6,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Pack: Qwen4-35B-A3B-NVFP4.basalt from jesdga/Qwen4-35B-A3B-Basalt, read from a ZFS dataset with recordsize=16K."
+}

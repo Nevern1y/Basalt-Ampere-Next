@@ -6,39 +6,42 @@
 #include <utility>
 #include <vector>
 
+#include "basalt/adapter/adapter.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/model/flag_defaults.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/platform/memory.hpp"
-#include "basalt/program/conv_cache.hpp"
 #include "basalt/program/gpu_select.hpp"
 
 namespace basalt::program {
 
 /// The context of every model without --max-context.
-inline constexpr int64_t kDefaultContext = 8192;
+inline constexpr int64_t kDefaultContext = model::flag_default::max_context;
+static_assert((uint64_t) model::flag_default::ram_reserve_mib << 20 == basalt::platform::kDefaultRamReserveBytes,
+              "--ram-reserve-mib starts at the platform's own reserve");
 
 /// The flags every model takes.
 struct CommonOptions {
     virtual ~CommonOptions() = default;
     std::string model;                ///< --model: the .basalt file every loader reads from
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
-    int64_t max_new = 16;
+    int64_t max_new = model::flag_default::max_new;
     int64_t max_context = kDefaultContext;
     /// `--stall-seconds N`: how long a served request's heartbeat (tokens, prompt chunks, verify windows) may stand
     /// still before the engine is ended so the server starts it again, instead of a spin kernel holding the GPU
     /// forever.  A prompt layer that reads its experts from the pack can take longer than a decode step, so a pack
     /// that spills raises it (#1076).  0 = never.
-    int stall_seconds = 60;
+    int stall_seconds = model::flag_default::stall_seconds;
     bool greedy = true;
-    uint64_t seed = 0;
-    int top_k = 20;
-    float top_p = 0.95f;
-    float temperature = 1.0f;
+    uint64_t seed = (uint64_t) model::flag_default::seed;
+    int top_k = model::flag_default::top_k;
+    float top_p = (float) model::flag_default::top_p;
+    float temperature = (float) model::flag_default::temperature;
     /// The files the source tensors are read from: the model file, which serves them as a GGUF.
     std::vector<std::string> native_shards;
-    int pool_workers = 0;         ///< >0 = the user's worker count; otherwise the start-up pick
+    int pool_workers = model::flag_default::pool_workers;   ///< >0 = the user's worker count; otherwise the start-up pick
     /// The pool's core layout; the start-up pick unless given
     basalt::kernels::cpu::PoolAffinity pool_affinity = basalt::kernels::cpu::PoolAffinity::Auto;
     /// CS-T `--resident-budget-gib N`: the resident mode with a RAM budget - the N GiB of experts the GPU cache does
@@ -47,96 +50,130 @@ struct CommonOptions {
     uint64_t resident_budget = 0;
     /// Slots of VRAM-resident experts.  **0 = off, and off is the default.**  Switching the cache on moves work off the
     /// CPU pool (the model's hit kernel).
-    int expert_cache = 0;
+    int expert_cache = model::flag_default::expert_cache;
     /// Multi-GPU: the VRAM a card after the main one leaves free
-    int peer_reserve_mib = 600;
+    int peer_reserve_mib = model::flag_default::peer_reserve_mib;
+    bool peer_reserve_given = false;  // honour an explicit reserve even when it equals the default
+    std::vector<int> peer_reserves_mib; ///< --gpu order, excluding the main card
+    int peer_reserve_for(size_t peer) const {
+        return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
+    }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
+    std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name: taken by the models that have places for them
+    /// --ablate FILE: an external direction bank applied at inference time by the models that take it.
+    std::string ablate_file;
+    bool prompt_replay = false;   ///< --prompt-replay: a prompt read's later layers run its last window of rows only
+    bool short_text_guard = false;   ///< --short-text-guard: a short text's rows keep off the experts of its first token
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
-    std::string atx_activations;  ///< Effective ATX projection input type, empty for packs without ATX.
-    std::string dense_prefill;    ///< Independent gate/up precision for native prompt rows only.
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;
     /// --route-tail-skip, --route-prior: taken by the mixture-of-experts models (basalt/model/route_flags.hpp)
     basalt::model::RouteFlags route;
-    /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
-    /// VRAM), for the models that take it
+    /// --kv-resident N|host: K/V streaming (N cells in VRAM, rest in page-locked RAM; 0: all in VRAM) or host NUMA VMM
+    /// backing for the models that take it
     int64_t kv_resident = 0;
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
-    std::string ple_io = "direct";
-    int diag_rows = 0;
+    std::string ple_io = model::flag_default::ple_io;
+    int64_t engram_cache_rows = model::flag_default::ple_row_cache;
+    bool ple_io_given = false;        ///< Explicit --ple-io suppresses automatic selection.
+    int diag_rows = model::flag_default::diag_rows;
     /// --diag-gpu-cut N: diagnostic, a two-card split's second card from layer N on, whatever the shares give (0: off)
-    int diag_gpu_cut = 0;
+    int diag_gpu_cut = model::flag_default::diag_gpu_cut;
     /// The engine's expert profile for the model (--expert-profile, else data/profiles/<key>.prof, cli::profile_key),
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.
     std::string expert_profile;
-    /// `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session and the KV state, minus
-    /// this reserve for the graphs, the hit scratch and the head.
-    int vram_reserve_mib = 700;
+    /// Where to save learned expert placement between requests and at server shutdown.
+    std::string expert_profile_save;
+    double expert_profile_save_min = model::flag_default::expert_profile_save_every;
+    /// --vram-reserve-mib: the VRAM the main card leaves free, read once --vram-reserve-mib is given; unset, each model
+    /// takes its own default (models/vram_reserve.hpp).
+    int vram_reserve_mib = model::flag_default::vram_reserve_mib;
     bool vram_reserve_given = false;   // --vram-reserve-mib on the command line (no smaller automatic reserve)
-    int dense_vram_min_mib = 0;       // nonzero only after a dense pack's policy has been resolved
     /// --grammar on|off: a request's "grammar" key is enforced on the sampled tokens (the vocabulary is read from the
     /// pack at start).  Off: the key is ignored and the decode loop pays one pointer test per window.
     bool grammar = false;
+    /// --script-filter off|auto|ban-cjk: suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai,
+    /// Arabic) in replies without touching the hot path. off (default, exact): disabled; auto: -10.0 logit penalty on
+    /// scripts absent from the prompt with adaptive unlock; ban-cjk: hard -inf ban on CJK/Hangul;
+    /// ban-latin: -10.0 penalty on Latin letters when the last user turn has none, with Latin allowed
+    /// inside inline code and fenced code.
+    enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2, ban_latin = 3 };
+    ScriptFilter script_filter = ScriptFilter::off;
     /// --more-samplers on|off: --serve takes a request's tfs, typ, top_a, xtc, dyna and sm keys.  Off (the default)
     /// a request that sets one of them to more than off is refused, naming the flag.
     bool more_samplers = false;
-    bool kv_pool = true;               ///< --kv-pool on|off: a model with a KV pool backs every slot's cells from it (off: each slot's own, fixed)
+    int64_t kv_floor = 0;              ///< --kv-pool: 0 (on) the KV pool grows and shrinks with its conversations; N tokens (or core::kKvFloorFull) of it are held from start and never trimmed
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).
-    /// The model makes its slots from its KV pool (ModelAdapter::pool_slots): --max-running caps them.
+    /// A served start runs --max-running slots, 1 when unset (ModelAdapter::pooled_slots).
     int batch = 0;
-    /// --max-running N: the most requests a model whose slots come from its KV pool runs at once (vLLM's max_num_seqs;
-    /// 0: the model's own most, ModelAdapter::pool_slots)
-    int max_running = 0;
+    /// --max-running N: the most requests a model that batches runs at once (vLLM's max_num_seqs; 0: unset, one). The
+    /// model sizes its batch windows and slot buffers from it (model::batch_window_rows).
+    int max_running = model::flag_default::max_running;
     bool resident_budget_given = false;  // --resident-budget-gib on the command line
     bool pool_affinity_given = false;    // --pool-affinity on the command line
     bool pool_workers_given = false;     // --pool-workers on the command line
     /// Stop when the model emits an end-of-turn token (the pack's own, or --eos-ids).
     bool stop_eos = false;
     /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.
-    int64_t ram_reserve_mib = (int64_t) (basalt::platform::kDefaultRamReserveBytes >> 20);
+    int64_t ram_reserve_mib = model::flag_default::ram_reserve_mib;
     std::vector<int64_t> eos_ids;
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);
     /// empty = GPU 0 alone.  --gpu-plan prints the choice and exits.
     std::string gpu, gpu_mode, gpu_share;
     basalt::model::GpuCards gpus;      ///< the cards chosen, main first, with their mode and shares (set by cli::select_gpus)
     bool gpu_plan = false;
+    /// --plan-reclaim-mib: memory --gpu-plan counts as free on top of the driver's figure, per card (a running server the
+    /// planned start replaces holds it now)
+    std::vector<GpuReclaim> plan_reclaim;
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
     std::string model_name;            ///< the pack's community-row name from the model registry (empty when unknown), for --gpu-plan
-    std::string model_quant;           ///< the registry's weight format label, not a compatibility decision
-    bool single_gpu_pack = false;       ///< the pack's layout restricts the adapter's GPU modes
     std::string quality_flags;         ///< the flags the quality gate starts this model with, for --gpu-plan
     std::string community_kv;          ///< the model registry's KV format for community rows, for --gpu-plan
     int quality_window = 1;            ///< the widest window the gate scores on this model (0: as the request asks)
     int plan_spec = 0;                 ///< the verify window this start would run, for --gpu-plan (0: plain decode)
-    std::string plan_drafter;          ///< the drafter this start would run, for --gpu-plan and INFO (empty: none)
     /// Speculative decoding with a verify window of this many tokens (the last accepted token and spec-1 drafts);
     /// 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for the exactness test).
-    int spec = 0;
+    int spec = model::flag_default::spec;
     bool spec_given = false;           ///< --spec on the command line
     /// The suffix drafter (prompt lookup): when the text being written repeats an earlier stretch of the context (code
     /// edits, quoted input, tool-call JSON) by at least this many tokens, a window may hold what followed it there instead
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
-    int suffix_draft = 3;
-    bool suffix_draft_given = false;   ///< --suffix-draft explicitly passed on the command line
-    bool lookup_only = false;         ///< Verify history without loading the pack's optional drafter.
-    bool require_dflash = false;      ///< An explicit neural source may not resolve to history or plain decode.
+    int suffix_draft = model::flag_default::suffix_draft;
+    /// --suffix-draft on the command line: a model that runs lookup-only beside its drafter tells the flag apart from
+    /// its default (Muse Glimmer).
+    bool suffix_draft_given = false;
+    /// The n-gram pool lookup (--ngram-draft): the length of the context window hashed as the key (0 = off). It opens
+    /// the lookup window on its own (--spec N with --ngram-draft on; no --suffix-draft needed, and beside a drafter)
+    /// and proposes from a flat table of the n-gram windows of its history, competing with the suffix drafter through
+    /// the draft policy (basalt/spec/ngram_pool.hpp). Muse Glimmer: a positive value (like an explicit positive
+    /// --suffix-draft) replaces its drafter with lookup-only windows, and runs only with --serve.
+    int ngram_draft = model::flag_default::ngram_draft;
+    /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
+    /// Read by the models with an MTP; the serve INFO line reports it for every model.
+    int mtp_max_t = model::flag_default::mtp_max_t;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
     bool reproducible = false;
     std::string spec_oracle;
-    int draft_experts = 32;            ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
-    int drafter_device = -1;           ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
+    int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
+    std::string drafter;   ///< --drafter: which of the pack's drafters runs (empty: the model's default)
+    int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
+    bool kv_host_vmm = false;          ///< --kv-resident host|auto: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
+    bool kv_host_vmm_auto = false;     ///< --kv-resident auto: keep as many global KV layers in VRAM as fit, spill overflow to host VMM
+    bool mmap_experts = false;         ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
+    bool diag_sleep_refuse = false;    ///< --diag-sleep-refuse: a SLEEP is refused after the peer tiers sleep
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
-    int diag_tier_ram = -1, diag_tier_vram = -1;   ///< --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
+    /// --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
+    int diag_tier_ram = model::flag_default::diag_tier_ram, diag_tier_vram = model::flag_default::diag_tier_vram;
     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
     std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
     bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --max-running N sessions (model/batch_check.hpp)
@@ -147,7 +184,7 @@ struct CommonOptions {
     std::vector<std::string> images;       ///< --image FILE ... with --image-at N: the picture's block goes before token N
     std::vector<int64_t> image_at;
     bool image_pad_given = false;
-    int64_t image_pad_id = -1;             ///< --image-pad-id: the prompt token that stands for a picture's rows (--serve)
+    int64_t image_pad_id = model::flag_default::image_pad_id;   ///< --image-pad-id: the prompt token that stands for a picture's rows (--serve)
     int64_t video_pad_id = -1;             ///< the token that stands for a video group's rows: the pack's own, -1 for none
     /// Stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
@@ -162,27 +199,60 @@ struct CommonOptions {
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
-    int prompt_cache = 6;
+    int prompt_cache = model::flag_default::prompt_cache;
+    /// --serve: also checkpoint a long prompt part at multiples of N tokens, its deepest ones (0 = turn boundaries only)
+    int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
+    /// --serve: keep an earlier boundary for edits near the end of a long text read.
+    bool late_edit_checkpoint = false;
+    // Keep only exact prefill snapshots when the decoder changes recurrent state.
+    bool prefill_only_cache = false;
+    // LPTune: the learned recurrent-state edit, one per continuing response. Opt-in; off by default.
+    bool lptune = false;
+    std::string lptune_file;
+    float lptune_strength = 1.0f;
+    bool lptune_strength_given = false;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
-    int64_t checkpoint_pool_mib = conv_cache::kDefaultPoolMiB;
-    bool checkpoint_pool_auto = false;      ///< auto:N: N is a starting budget, not a user cap
-    size_t checkpoint_block_bytes = 0;      ///< block size budgeted before placing experts, including all stages
-    int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
-    int conversation_cache_slots = 4;
-    int64_t conversation_cache_min_free_mib = 2560;
-    int conversation_cache_min_tokens = 0;   ///< --serve: park only conversations of at least N tokens (0 = park every one)
+    int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;
+    int64_t conversation_cache_prefault_mib = model::flag_default::conversation_cache_prefault_mib;   // diagnostic bounded background park allocation
+    int64_t conversation_cache_mib = model::flag_default::conversation_cache_mib;   // opt-in host RAM for independent conversations
+    bool conversation_cache_page_lock = true;
+    int conversation_cache_slots = model::flag_default::conversation_cache_slots;
+    int64_t conversation_cache_min_free_mib = model::flag_default::conversation_cache_min_free_mib;
+    /// --serve: park only conversations of at least N tokens (0 = park every one)
+    int conversation_cache_min_tokens = model::flag_default::conversation_cache_min_tokens;
+    int conversation_idle_seconds = model::flag_default::conversation_idle_seconds;   // 0: an idle conversation never expires
+    /// --serve: the disk tier stores only conversations of at least N tokens (-1 = the model's own floor)
+    int conversation_cache_disk_min_tokens = model::flag_default::conversation_cache_disk_min_tokens;
     /// --serve: the folder of the disk tier (the server names one inside the model cache folder): a conversation
     /// that leaves the session or the RAM cache, and every one the process holds when it ends, is written there and
     /// read back when a prompt starts with it, after a restart too (conversation_store.hpp)
     std::string conversation_cache_dir;
-    int64_t conversation_cache_disk_mib = 0;   ///< byte budget of the disk tier, least recently used first; above 0 turns it on
+    /// byte budget of the disk tier, least recently used first; above 0 turns it on
+    int64_t conversation_cache_disk_mib = model::flag_default::conversation_cache_disk_mib;
+    /// --serve: the RAM, in MiB, the conversations on their way to the disk hold at one time (each is whole in RAM from
+    /// its copy off the card until its files are written).  A conversation whose image is larger is not written that
+    /// way: a park the RAM tier cannot hold may instead be written from the session (--conversation-cache-park-mode).
+    int64_t conversation_cache_disk_queue_mib = model::flag_default::conversation_cache_disk_queue_mib;
+    /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
+    /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
+    /// often it was reused and how long it has sat idle since)
+    enum class ConversationEviction { Lru, Value };
+    ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
+    /// --serve: how a parked conversation reaches the disk tier.  Auto (the default): written from the session when the
+    /// RAM tier could never hold its image or RAM cannot admit it, and as a whole image otherwise.  Stream: written
+    /// from the session wherever the disk tier will take it, the RAM tier keeping only what streaming cannot take
+    /// (conversations below the disk tier's token floor, models that copy their cells, no disk tier).  Image: always a
+    /// whole image admitted into RAM first, held there until the writer has it.  A stream that cannot run (another one
+    /// going on, the disk tier not taking it) falls back to Auto's routes either way.
+    enum class ConversationParkMode { Auto, Stream, Image };
+    ConversationParkMode conversation_cache_park_mode = ConversationParkMode::Auto;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
-    int64_t prompt_cache_root = 2048;
+    int64_t prompt_cache_root = model::flag_default::prompt_cache_root;
     /// --serve: the token that opens a chat turn (the pack's own, or --turn-token).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
-    int64_t turn_token = -1;
+    int64_t turn_token = model::flag_default::turn_token;
     bool turn_token_given = false;
     /// The token of the role that opens the model's reply after turn_token (the template's TokenNames::reply_role; -1:
     /// none): a boundary that opens the reply is the new turn's header, never the chain's root.
@@ -191,10 +261,11 @@ struct CommonOptions {
     /// root goes past a run of leading system turns, to the end of the last.
     int64_t system_role_token = -1;
     /// --serve (opt-in): the role token of a short turn the server puts right before the new assistant turn (the
-    /// "system" of a trailing reasoning-effort turn).  When the turn before the last <|im_start|> opens with it,
-    /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.
-    /// -1 = off (the checkpoint at the last <|im_start|>).
-    int64_t tail_role_token = -1;
+    /// "system" of a trailing reasoning-effort turn).  When the turn before the last turn opener starts with
+    /// `<turn_token><tail_role_token>` (two-token templates, `reply_role_token >= 0`) or `<tail_role_token>` within
+    /// 64 tokens (single-token templates, `reply_role_token < 0`), the checkpoint goes in front of that turn instead.
+    /// -1 = off (the checkpoint at the last turn opener).
+    int64_t tail_role_token = model::flag_default::tail_role_token;
     /// A flag on in this start that changes the model's output: the flag as typed and the warning line that says how.
     struct LossyFlag {
         std::string flag, effect;

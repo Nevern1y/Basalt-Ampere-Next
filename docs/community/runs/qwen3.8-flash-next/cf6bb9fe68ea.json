@@ -1,0 +1,44 @@
+{
+  "submitter": "jinsoojinsoo",
+  "date": "2026-12-13",
+  "commit": "a9e0d930af",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 23.5
+    },
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 300,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 6.2
+    }
+  ],
+  "ram_gib": 252,
+  "cpu": "AMD Ryzen Threadripper PRO 3975WX, 32 cores",
+  "ram_gbps": 111.2,
+  "os": "Linux",
+  "quant": "Q4_K_XL",
+  "kv": "int8",
+  "prefill_16k_tps": 3141.7,
+  "prefill_64k_tps": 3985.9,
+  "decode_tps": 175.6,
+  "decode_conv_tps": 115.8,
+  "decode_struct_tps": 224.7,
+  "decode_prose_tps": 95.2,
+  "accept_conv_pct": 74.3,
+  "accept_struct_pct": 97.7,
+  "accept_prose_pct": 61.6,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 7.0,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "Peer beats split on this box: split mode gave 1785.1/3292.0 prefill, 172.8 decode tps. GPU1 sits on PCIe 4.0 x4."
+}

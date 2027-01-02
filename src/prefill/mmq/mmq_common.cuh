@@ -13,21 +13,19 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <memory>
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#error "the MMQ kernels require compute capability 8.0 or newer"
+#error "the MMQ kernels are built for compute capability 8.0 / 8.6 / 8.9 (an older peer) and 12.0 only"
 #endif
 
 #define WARP_SIZE 32
@@ -42,22 +40,11 @@
 
 [[noreturn]] void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
 
-// Keep the failing CUDA call site without embedding the builder's checkout path.
-template <size_t N>
-constexpr auto mmq_source_name(const char (&path)[N]) {
-    size_t start = N - 1;
-    while (start && path[start - 1] != '/' && path[start - 1] != '\\') --start;
-    std::array<char, N> name{};
-    for (size_t i = start; i < N; ++i) name[i - start] = path[i];
-    return name;
-}
-
 #define CUDA_CHECK(err)                                                                   \
     do {                                                                                  \
         auto err_ = (err);                                                                \
         if (err_ != cudaSuccess) {                                                        \
-            static constexpr auto file_ = mmq_source_name(__FILE__);                      \
-            ggml_cuda_error(#err, __func__, file_.data(), __LINE__, cudaGetErrorString(err_)); \
+            ggml_cuda_error(#err, __func__, __FILE__, __LINE__, cudaGetErrorString(err_)); \
         }                                                                                 \
     } while (0)
 
@@ -92,9 +79,15 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 // Below sm_90 (an Ada peer tier) the intrinsics lower to griddepcontrol, which does not exist there: both
 // become no-ops and the host side launches these kernels the plain way.
 static __device__ __forceinline__ void ggml_cuda_pdl_sync() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
 }
 
 static __device__ __forceinline__ void ggml_cuda_pdl_lc() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // Kernels that use programmatic dependent launch take no __restrict__ pointers.
@@ -193,6 +186,7 @@ struct ggml_cuda_type_traits;
         static constexpr int bs = sizeof(BLOCK);    \
     }
 
+MMQ_TYPE_TRAITS(GGML_TYPE_Q1_0, QK1_0, QR1_0, QI1_0, block_q1_0);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q2_0, QK2_0, QR2_0, QI2_0, block_q2_0);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q8_0, QK8_0, QR8_0, QI8_0, block_q8_0);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q5_0, QK5_0, QR5_0, QI5_0, block_q5_0);
@@ -237,15 +231,13 @@ struct ggml_cuda_device_info {
 
 const ggml_cuda_device_info & ggml_cuda_info();
 
+constexpr int kMaxFixupElements = 128 * 128;
+
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
+    virtual bool reserve(size_t size) = 0;
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
-    virtual void * alloc_on_stream(size_t size, size_t * actual_size, cudaStream_t stream) {
-        (void) stream;
-        return alloc(size, actual_size);
-    }
-    virtual bool reserve(size_t size) { (void) size; return false; }
     virtual void free(void * ptr, size_t size) = 0;
 };
 
@@ -296,12 +288,14 @@ struct ggml_cuda_pool_alloc {
 // Scratch memory for the launches of one device.
 struct ggml_backend_cuda_context {
     int device;
-    std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES];
+    ggml_cuda_pool * pools[GGML_CUDA_MAX_DEVICES] = {};   // owned
 
     explicit ggml_backend_cuda_context(int device) : device(device) {}
     ~ggml_backend_cuda_context();
+    ggml_backend_cuda_context(const ggml_backend_cuda_context &) = delete;
+    ggml_backend_cuda_context & operator=(const ggml_backend_cuda_context &) = delete;
 
-    static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(int device);
+    static ggml_cuda_pool * new_pool_for_device(int device);
 
     ggml_cuda_pool & pool(int device) {
         if (pools[device] == nullptr) {

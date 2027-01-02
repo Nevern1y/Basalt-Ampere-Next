@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/kernels/q80_vhead_parity.cpp - the Q8_0 head in bit planes (q80p) and its two-stage verify head.
 //   1. The planes: a head packed and unpacked again holds the same bytes.
-//   2. q80p_mmvq on the planes against native_mmvq on the Q8_0 rows: bitwise at 1..8 columns, each column the bits of
-//      its one-column call; against a CPU reference (double) on sampled rows.  Over a split's two row ranges (the first
+//   2. q80p_mmvq on the planes against the chain reference (a CPU model of q80p_dot.cuh): bitwise at 1..8 columns, each
+//      column the bits of its one-column call (solo == batch); against a CPU reference (double) on sampled rows.  Over a split's two row ranges (the first
 //      rows of the head, a copy of the rest): the same bits as the whole head's rows.
 //   3. q80p_vhead at K = 1, 20, 64: per column the K largest entries (by value, then lower id) are the exact head's ids
 //      in the same order with the same bits, every other entry is at or above its exact logit and below the K-th, the
@@ -16,6 +16,7 @@
 // a head's spread of near-top logits, and random columns quantized by native_quantize_q8_1.
 //   q80_vhead_parity [rows] [iters]
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q80_screen.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
 
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <thread>
 #include <vector>
 
 namespace k = basalt::kernels;
@@ -72,7 +74,169 @@ std::vector<int> top_ids(const float* y, int rows, int n) {
     id.resize((size_t) n);
     return id;
 }
+
+// The head's exact logit, on the CPU (include/basalt/kernels/q80p_dot.cuh): per 32-block the exact integer dot, dd = d_w d_x,
+// 32 streams (blocks s, s + 32, ...) of fma chains, then the streams added by xor distance 16, 8, 4, 2, 1.
+float chain_ref(const uint8_t* row, const uint8_t* xq, int nb, int blk_bytes_w) {
+    float st[32];
+    for (int s = 0; s < 32; ++s) {
+        float acc = 0.0f;
+        bool first = true;
+        for (int b = s; b < nb; b += 32) {
+            __half dw, dx;
+            std::memcpy(&dw, row + (size_t) b * blk_bytes_w, 2);
+            std::memcpy(&dx, xq + (size_t) b * 36, 2);
+            int si = 0;
+            for (int l = 0; l < 32; ++l) si += (int) (int8_t) row[(size_t) b * blk_bytes_w + 2 + l] * (int) (int8_t) xq[(size_t) b * 36 + 4 + l];
+            const float dd = __half2float(dw) * __half2float(dx);
+            acc = first ? dd * (float) si : std::fmaf(dd, (float) si, acc);
+            first = false;
+        }
+        st[s] = acc;
+    }
+    for (int o = 16; o > 0; o >>= 1)
+        for (int s = 0; s < o; ++s) st[s] = st[s] + st[s + o];
+    return st[0];
+}
+// out[c * rows + r] for columns 0..ncols-1 (x column c at xq + c * nb * 36)
+std::vector<float> chain_table(const std::vector<uint8_t>& hw, const uint8_t* xq, int ncols, int rows, int nb) {
+    std::vector<float> out((size_t) ncols * rows);
+    const size_t rb = (size_t) nb * kBlk;
+    const unsigned nt = std::max(1u, std::thread::hardware_concurrency());
+    std::vector<std::thread> th;
+    for (unsigned t = 0; t < nt; ++t)
+        th.emplace_back([&, t] {
+            for (int r = (int) t; r < rows; r += (int) nt)
+                for (int c = 0; c < ncols; ++c)
+                    out[(size_t) c * rows + r] = chain_ref(&hw[(size_t) r * rb], xq + (size_t) c * nb * 36, nb, kBlk);
+        });
+    for (auto& x : th) x.join();
+    return out;
+}
 bool same_bits(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
+
+// Compare the wide exact pass with the CPU chain reference bit for bit, including the first
+// one-group widths and the boundary where a second column group starts.
+int wide_check(int n_in, int rows, cudaStream_t s) {
+    constexpr int kCols = 224;
+    const int nb = n_in / 32;
+    const size_t rb = (size_t) nb * kBlk;
+    std::mt19937 rng(7 + n_in);
+    std::uniform_int_distribution<int> code(-127, 127);
+    std::uniform_real_distribution<float> sc(0.001f, 0.02f), xv(-1.0f, 1.0f);
+    std::vector<uint8_t> hw((size_t) rows * rb);
+    for (int r = 0; r < rows; ++r)
+        for (int b = 0; b < nb; ++b) {
+            const __half d = __float2half(sc(rng));
+            std::memcpy(&hw[(size_t) r * rb + (size_t) b * kBlk], &d, 2);
+            for (int l = 0; l < 32; ++l) hw[(size_t) r * rb + (size_t) b * kBlk + 2 + l] = (uint8_t) (int8_t) code(rng);
+        }
+    std::vector<float> hx((size_t) kCols * n_in);
+    for (float& v : hx) v = xv(rng);
+    void *w8 = nullptr, *wp = nullptr, *xq = nullptr;
+    float *xf = nullptr, *y0 = nullptr, *y1 = nullptr;
+    const size_t xb = k::native_q8_1_bytes(n_in, kCols), xcol = (size_t) nb * 36;
+    ck(cudaMalloc(&w8, hw.size()), "wide w8");
+    ck(cudaMalloc(&wp, hw.size()), "wide wp");
+    ck(cudaMalloc(&xq, xb), "wide xq");
+    ck(cudaMalloc((void**) &xf, hx.size() * 4), "wide xf");
+    ck(cudaMalloc((void**) &y0, (size_t) kCols * rows * 4), "wide y0");
+    ck(cudaMalloc((void**) &y1, (size_t) kCols * rows * 4), "wide y1");
+    ck(cudaMemcpy(w8, hw.data(), hw.size(), cudaMemcpyHostToDevice), "wide w8 up");
+    ck(cudaMemcpy(wp, hw.data(), hw.size(), cudaMemcpyHostToDevice), "wide wp up");
+    ck(cudaMemcpy(xf, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "wide x up");
+    k::q80p_pack(wp, n_in, rows, s);
+    k::native_quantize_q8_1(xf, xq, n_in, kCols, s);
+    std::vector<uint8_t> hxq(xb);
+    ck(cudaMemcpyAsync(hxq.data(), xq, xb, cudaMemcpyDeviceToHost, s), "wide xq down");
+    ck(cudaStreamSynchronize(s), "wide xq sync");
+    const std::vector<float> one = chain_table(hw, hxq.data(), kCols, rows, nb);
+    std::vector<float> got(one.size());
+    int fail = 0;
+    for (const int nc : {6, 7, 8, 9, 16, 17, 40, 96, 224}) {
+        ck(cudaMemsetAsync(y1, 0xff, (size_t) kCols * rows * 4, s), "wide clear");
+        k::q80p_mmvq(wp, xq, y1, n_in, rows, nc, s);
+        ck(cudaMemcpyAsync(got.data(), y1, (size_t) nc * rows * 4, cudaMemcpyDeviceToHost, s), "wide got");
+        ck(cudaStreamSynchronize(s), "wide sync");
+        const bool ok = std::memcmp(got.data(), one.data(), (size_t) nc * rows * 4) == 0;
+        std::printf("q80p_mmvq n_in %d rows %d ncols %d (wide pass): %s\n", n_in, rows, nc,
+                    ok ? "bitwise the chain reference" : "DIFFERS");
+        if (!ok) fail = 1;
+    }
+    if (k::q80_screen_supported(n_in)) {   // the drafter's screen over the planes: every rescored logit is the chain reference's bits, and a column alone
+        // (T = 1) lists what it lists in the window
+        constexpr int kK = 64, kStride = 264;
+        void *sc = nullptr, *scr = nullptr, *scr1 = nullptr;
+        float *lp = nullptr, *lp1 = nullptr, *lg = nullptr;
+        int32_t* id = nullptr;
+        ck(cudaMalloc(&sc, k::q80_screen_bytes(n_in, rows)), "screen");
+        ck(cudaMalloc(&scr, k::q80_screen_topk_scratch_bytes(rows, 8)), "screen scratch");
+        ck(cudaMalloc(&scr1, std::max(k::q80_screen_scratch_bytes(rows), k::q80_screen_topk_scratch_bytes(rows, 1))), "screen scratch 1");
+        ck(cudaMalloc((void**) &lp, (size_t) 8 * kStride * 4), "lp");
+        ck(cudaMalloc((void**) &lp1, (size_t) kStride * 4), "lp1");
+        ck(cudaMalloc((void**) &lg, 4), "lg");
+        ck(cudaMalloc((void**) &id, 4), "id");
+        k::q80_screen_pack(wp, n_in, rows, sc, s, true);
+        int bad = 0, bad_solo = 0, listed = 0, bad_top1 = 0;
+        for (const int nc : {1, 3, 8}) {
+            ck(cudaMemsetAsync(lp, 0, (size_t) 8 * kStride * 4, s), "lp clear");
+            k::q80_screen_topk(sc, wp, xq, n_in, rows, nc, kK, scr, lp, kStride, s, true);
+            std::vector<float> a((size_t) nc * kStride);
+            ck(cudaMemcpyAsync(a.data(), lp, a.size() * 4, cudaMemcpyDeviceToHost, s), "lp down");
+            ck(cudaStreamSynchronize(s), "lp sync");
+            for (int c = 0; c < nc; ++c) {
+                k::q80_screen_topk(sc, wp, (const uint8_t*) xq + (size_t) c * nb * 36, n_in, rows, 1, kK, scr1, lp1, kStride, s, true);
+                std::vector<float> b((size_t) kStride);
+                ck(cudaMemcpyAsync(b.data(), lp1, b.size() * 4, cudaMemcpyDeviceToHost, s), "lp1 down");
+                ck(cudaStreamSynchronize(s), "lp1 sync");
+                bad_solo += std::memcmp(&a[(size_t) c * kStride], b.data(), 4 * (2 + 2 * kK)) != 0;
+                for (int j = 0; j < kK; ++j) {
+                    int r;
+                    std::memcpy(&r, &a[(size_t) c * kStride + 2 + 2 * j], 4);
+                    if (r < 0) continue;
+                    ++listed;
+                    bad += !same_bits(a[(size_t) c * kStride + 3 + 2 * j], one[(size_t) c * rows + r]);
+                }
+            }
+        }
+        for (int c = 0; c < 8; ++c) {
+            k::q80_screen_top1(sc, wp, (const uint8_t*) xq + (size_t) c * nb * 36, n_in, rows, scr1, id, s, lg, nullptr, true);
+            int32_t hid = 0;
+            float hl = 0;
+            ck(cudaMemcpyAsync(&hid, id, 4, cudaMemcpyDeviceToHost, s), "id down");
+            ck(cudaMemcpyAsync(&hl, lg, 4, cudaMemcpyDeviceToHost, s), "lg down");
+            ck(cudaStreamSynchronize(s), "top1 sync");
+            bad_top1 += !same_bits(hl, one[(size_t) c * rows + (size_t) hid]);
+        }
+        std::printf("planes screen n_in %d: %d rescored logits, differ from the chain reference %d; topk solo != batch %d; "
+                    "top1 logit != reference %d\n", n_in, listed, bad, bad_solo, bad_top1);
+        if (bad || bad_solo || bad_top1 || listed == 0) fail = 1;
+        cudaFree(sc); cudaFree(scr); cudaFree(scr1); cudaFree(lp); cudaFree(lp1); cudaFree(lg); cudaFree(id);
+    }
+    if (std::getenv("WIDE_TIME")) {   // the wide pass against 8-column launches, over a head too big for L2
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        for (const int nc : {16, 32, 64, 96, 224}) {
+            float tw = 0, tt = 0;
+            for (int rep = 0; rep < 2; ++rep) {
+                cudaEventRecord(e0, s);
+                for (int i = 0; i < 20; ++i) k::q80p_mmvq(wp, xq, y1, n_in, rows, nc, s);
+                cudaEventRecord(e1, s); cudaEventSynchronize(e1);
+                cudaEventElapsedTime(&tw, e0, e1);
+                cudaEventRecord(e0, s);
+                for (int i = 0; i < 20; ++i)
+                    for (int c0 = 0; c0 < nc; c0 += 8)
+                        k::q80p_mmvq(wp, (const uint8_t*) xq + (size_t) c0 * xcol, y1 + (size_t) c0 * rows, n_in, rows, 8, s);
+                cudaEventRecord(e1, s); cudaEventSynchronize(e1);
+                cudaEventElapsedTime(&tt, e0, e1);
+            }
+            std::printf("wide time n_in %d rows %d ncols %d: wide %.1f us, 8-column launches %.1f us\n", n_in, rows, nc,
+                        tw * 50, tt * 50);
+        }
+    }
+    cudaFree(w8); cudaFree(wp); cudaFree(xq); cudaFree(xf); cudaFree(y0); cudaFree(y1);
+    return fail;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -115,6 +279,7 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
+    if (std::getenv("WIDE_ONLY")) return wide_check(2048, rows, s);
     void *w8 = nullptr, *wp = nullptr, *xq = nullptr, *scratch = nullptr;
     float *xf = nullptr, *y0 = nullptr, *y1 = nullptr;
     int* kd = nullptr;
@@ -136,12 +301,12 @@ int main(int argc, char** argv) {
     ck(cudaMemcpyAsync(hxq.data(), xq, xb, cudaMemcpyDeviceToHost, s), "xq down");
 
     // ---- 1. the planes round trip
-    k::q80p_pack(wp, rows, s);
+    k::q80p_pack(wp, kNin, rows, s);
     {
         void* rt = nullptr;
         ck(cudaMalloc(&rt, hw.size()), "rt");
         ck(cudaMemcpyAsync(rt, wp, hw.size(), cudaMemcpyDeviceToDevice, s), "rt copy");
-        k::q80p_unpack(rt, rows, s);
+        k::q80p_unpack(rt, kNin, rows, s);
         std::vector<uint8_t> back(hw.size());
         ck(cudaMemcpyAsync(back.data(), rt, back.size(), cudaMemcpyDeviceToHost, s), "rt down");
         ck(cudaStreamSynchronize(s), "rt sync");
@@ -153,11 +318,8 @@ int main(int argc, char** argv) {
 
     // ---- 2. the exact pass
     std::vector<float> one((size_t) kMaxT * rows);   // each column at one column
-    for (int c = 0; c < kMaxT; ++c) {
-        k::native_mmvq(8, w8, (const uint8_t*) xq + (size_t) c * 80 * 36, y0, kNin, rows, 1, s);
-        ck(cudaMemcpyAsync(&one[(size_t) c * rows], y0, (size_t) rows * 4, cudaMemcpyDeviceToHost, s), "one");
-    }
     ck(cudaStreamSynchronize(s), "one sync");
+    one = chain_table(hw, hxq.data(), kMaxT, rows, kBpr);
     {
         double max_abs = 0.0, max_rel = 0.0;
         std::vector<int> sample(planted);
@@ -169,21 +331,26 @@ int main(int argc, char** argv) {
                 max_abs = std::max(max_abs, e);
                 max_rel = std::max(max_rel, e / std::max(1e-6, std::fabs(ref)));
             }
-        std::printf("native_mmvq vs CPU reference (%zu rows x %d columns): max abs %.3e, max rel %.3e\n", sample.size(),
+        std::printf("chain reference vs the double reference (%zu rows x %d columns): max abs %.3e, max rel %.3e\n", sample.size(),
                     kMaxT, max_abs, max_rel);
     }
     for (int nc = 1; nc <= kMaxT; ++nc) {
-        k::native_mmvq(8, w8, xq, y0, kNin, rows, nc, s);
         k::q80p_mmvq(wp, xq, y1, kNin, rows, nc, s);
-        std::vector<float> a((size_t) nc * rows), b(a.size());
-        ck(cudaMemcpyAsync(a.data(), y0, a.size() * 4, cudaMemcpyDeviceToHost, s), "a");
+        std::vector<float> b((size_t) nc * rows);
         ck(cudaMemcpyAsync(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost, s), "b");
         ck(cudaStreamSynchronize(s), "exact sync");
-        const bool vs_native = std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
-        const bool vs_one = std::memcmp(b.data(), one.data(), b.size() * 4) == 0;
-        std::printf("q80p_mmvq ncols %d: vs native_mmvq %s, vs one column each %s\n", nc, vs_native ? "bitwise" : "DIFFERS",
-                    vs_one ? "bitwise" : "DIFFERS");
-        if (!vs_native || !vs_one) fail = 1;
+        const bool vs_ref = std::memcmp(b.data(), one.data(), b.size() * 4) == 0;
+        bool vs_solo = true;   // each column alone (T = 1) is its bits in the window
+        for (int c = 0; c < nc; ++c) {
+            k::q80p_mmvq(wp, (const uint8_t*) xq + (size_t) c * 80 * 36, y0, kNin, rows, 1, s);
+            std::vector<float> a((size_t) rows);
+            ck(cudaMemcpyAsync(a.data(), y0, (size_t) rows * 4, cudaMemcpyDeviceToHost, s), "a");
+            ck(cudaStreamSynchronize(s), "solo sync");
+            vs_solo = vs_solo && std::memcmp(a.data(), &b[(size_t) c * rows], (size_t) rows * 4) == 0;
+        }
+        std::printf("q80p_mmvq ncols %d: vs the chain reference %s, solo == batch %s\n", nc, vs_ref ? "bitwise" : "DIFFERS",
+                    vs_solo ? "bitwise" : "DIFFERS");
+        if (!vs_ref || !vs_solo) fail = 1;
     }
     // a split's two row ranges, each run as a head of its own
     const int split_rows = (int) ((int64_t) rows * 201984 / 248320) / 256 * 256;
@@ -209,6 +376,9 @@ int main(int argc, char** argv) {
         }
         cudaFree(wq);
     }
+
+    if (wide_check(2048, 5000, s) || wide_check(2560, 4099, s)) fail = 1;
+    if (std::getenv("WIDE_TIME") && wide_check(2048, 200000, s)) fail = 1;
 
     // ---- 3. the two-stage head
     const int keeps[3] = {1, 20, 64};
@@ -246,15 +416,16 @@ int main(int argc, char** argv) {
                 }
             }
             rescored[(size_t) ki * (kMaxT + 1) + nc] = (double) n_exact / nc;
-            const bool bad = top_bad || below || above_kth || width_bad;
+            const bool no_prune = K > 0 && rows >= 4096 && (double) n_exact / nc >= 0.5 * rows;
+            const bool bad = top_bad || below || above_kth || width_bad || no_prune;
             if (K == 0)
                 std::printf("q80p_vhead K 0 ncols %d: %s (columns not the exact head %ld, column differs from one column %d)\n",
                             nc, bad ? "FAIL" : "ok", top_bad, (int) width_bad);
             else
                 std::printf("q80p_vhead K %2d ncols %d: %s (top-K entries differing %ld, entries below the exact logit %ld, "
                             "inexact entries reaching the K-th %ld, column differs from one column %d; exact entries per "
-                            "column %.0f)\n", K, nc, bad ? "FAIL" : "ok", top_bad, below, above_kth, (int) width_bad,
-                            rescored[(size_t) ki * (kMaxT + 1) + nc]);
+                            "column %.0f%s)\n", K, nc, bad ? "FAIL" : "ok", top_bad, below, above_kth, (int) width_bad,
+                            rescored[(size_t) ki * (kMaxT + 1) + nc], no_prune ? " [NO PRUNING]" : "");
             if (bad) fail = 1;
         }
         if (K == 0) continue;
@@ -309,29 +480,45 @@ int main(int argc, char** argv) {
         void *wq = nullptr, *scr1 = nullptr, *list = nullptr, *link = nullptr, *input = nullptr, *xq1 = nullptr;
         int* kd1 = nullptr;
         float* y2 = nullptr;
+        int devices = 0;
+        ck(cudaGetDeviceCount(&devices), "device count");
+        const int peer = devices > 1 && r0 == split_rows ? 1 : 0;
+        cudaStream_t ps = s;
+        ck(cudaStreamSynchronize(s), "weights ready");
+        ck(cudaSetDevice(peer), "share device");
+        if (peer) ck(cudaStreamCreateWithFlags(&ps, cudaStreamNonBlocking), "peer stream");
         ck(cudaMalloc(&wq, (size_t) r1 * kRb), "share");
-        ck(cudaMemcpyAsync(wq, (const uint8_t*) wp + (size_t) r0 * kRb, (size_t) r1 * kRb, cudaMemcpyDeviceToDevice, s),
-           "share copy");
+        const auto* weights = (const uint8_t*) wp + (size_t) r0 * kRb;
+        if (peer) ck(cudaMemcpyPeerAsync(wq, peer, weights, 0, (size_t) r1 * kRb, ps), "peer copy");
+        else ck(cudaMemcpyAsync(wq, weights, (size_t) r1 * kRb, cudaMemcpyDeviceToDevice, ps), "local copy");
         ck(cudaMalloc((void**) &y2, (size_t) kMaxT * r1 * 4), "y2");
         ck(cudaMalloc(&scr1, k::q80p_vhead_scratch_bytes()), "scratch1");
-        ck(cudaMemset(scr1, 0, k::q80p_vhead_scratch_bytes()), "scratch1 zero");
+        ck(cudaMemsetAsync(scr1, 0, k::q80p_vhead_scratch_bytes(), ps), "scratch1 zero");
         ck(cudaHostAlloc(&list, k::q80p_vhead_list_bytes(kMaxT, r1), cudaHostAllocMapped | cudaHostAllocPortable), "list");
         ck(cudaHostAlloc(&link, k::q80p_vhead_link_bytes(), cudaHostAllocMapped | cudaHostAllocPortable), "link");
         std::memset(link, 0, k::q80p_vhead_link_bytes());
         ck(cudaHostAlloc(&input, k::q80p_vhead_input_bytes(kNin, kMaxT), cudaHostAllocMapped | cudaHostAllocPortable), "in");
         ck(cudaMalloc(&xq1, xb), "xq1");
         ck(cudaMalloc((void**) &kd1, sizeof(int)), "k1");
-        unsigned seq = 0;
-        // one stream here, in the order the cards meet: this card posts and publishes before the share fetches and lists
+        ck(cudaStreamSynchronize(ps), "share ready");
+        ck(cudaSetDevice(0), "main device");
+        auto* words = static_cast<unsigned*>(link);
+        words[0] = 0x7ffffffeu;
+        std::printf("split head rollover on device %d\n", peer);
         auto split_head = [&](int nc) {
             ck(cudaStreamSynchronize(s), "seq sync");
-            ((volatile unsigned*) link)[0] = ++seq;
+            const unsigned prev = words[0];
+            k::q80p_vhead_begin(link);
+            if (words[0] != (prev == 0x7fffffffu ? 1u : prev + 1)) fail = 1;
             k::q80p_vhead_post(xq, kNin, nc, kd, input, link, s);
             k::q80p_vhead(wp, xq, y1, kNin, rows, nc, kd, scratch, s, r0, (unsigned*) link);
-            k::q80p_vhead_fetch(input, link, xq1, kd1, kNin, nc, scr1, s);
-            k::q80p_vhead(wq, xq1, y2, kNin, r1, nc, kd1, scr1, s, -1, nullptr, (const unsigned*) link);
-            k::q80p_vhead_list(y2, r1, nc, kd1, scr1, list, link, s);
+            if (peer) ck(cudaSetDevice(peer), "peer launch");
+            k::q80p_vhead_fetch(input, link, xq1, kd1, kNin, nc, scr1, ps);
+            k::q80p_vhead(wq, xq1, y2, kNin, r1, nc, kd1, scr1, ps, -1, nullptr, (const unsigned*) link);
+            k::q80p_vhead_list(y2, r1, nc, kd1, scr1, list, link, ps);
+            if (peer) ck(cudaSetDevice(0), "main launch");
             k::q80p_vhead_merge(y1, rows, r0, nc, r1, kd, list, link, s);
+            if (peer) ck(cudaStreamSynchronize(ps), "peer drain");
         };
         for (int K : {1, 20, 64, 0}) {
             ck(cudaMemcpyAsync(kd, &K, sizeof(int), cudaMemcpyHostToDevice, s), "k up");
@@ -411,7 +598,10 @@ int main(int argc, char** argv) {
             if (differ) fail = 1;
             cudaFree(o0); cudaFree(o1); cudaFree(qd); cudaFree(p0); cudaFree(p1);
         }
+        ck(cudaSetDevice(peer), "share cleanup");
+        if (peer) ck(cudaStreamDestroy(ps), "destroy peer stream");
         cudaFree(wq); cudaFree(y2); cudaFree(scr1); cudaFree(xq1); cudaFree(kd1); cudaFreeHost(list); cudaFreeHost(link);
+        ck(cudaSetDevice(0), "restore device");
         cudaFreeHost(input);
     }
 
@@ -472,14 +662,13 @@ int main(int argc, char** argv) {
         ck(cudaMemset(scr0, 0, k::q80p_vhead_scratch_bytes()), "scratch0 zero");
         ck(cudaMalloc(&xq1, xb), "xq1");
         ck(cudaMalloc((void**) &kd1, sizeof(int)), "k1");
-        unsigned seq = 0;
         for (int nc = 1; nc <= kMaxT; ++nc) {
             float tot[4] = {0, 0, 0, 0};
             for (int it = 0; it < iters; ++it)
                 for (int v : {2, 0, 1}) {   // the share (after this card's post and publication, untimed), then this card
                     if (v == 2) {
                         ck(cudaStreamSynchronize(s), "seq sync");
-                        ((volatile unsigned*) link)[0] = ++seq;
+                        k::q80p_vhead_begin(link);
                         k::q80p_vhead_post(xq, kNin, nc, kd, input, link, s);
                         k::q80p_vhead(wp, xq, y1, kNin, rows, nc, kd, scr0, s, r0, (unsigned*) link);
                     }

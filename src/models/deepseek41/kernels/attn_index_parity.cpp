@@ -7,6 +7,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <deque>
 #include <numeric>
 #include <random>
 
@@ -172,10 +173,13 @@ uint64_t fnv(uint64_t h, const void* p, size_t n) {
 // The bf16 projections and the compressor's rows, index keys and state at the real geometry hash to the bits of the
 // kernels they replaced (frozen): their sums are bitwise-neutral.
 void test_frozen(Verdict& v) {
-    const uint64_t kGemv = frozen_for_device(0xbcf5bf9e8c0478ccull, 0x258e734e874cae57ull);
-    const uint64_t kComp = frozen_for_device(0xf66492ac94ff28d9ull, 0xd2ec8ec03dfea810ull);
     uint64_t hg = 1469598103934665603ull, hc = hg;
     const auto x = randn((size_t) kMaxT * D, 61, 1.f);
+    // normal_distribution draws differ across standard libraries. Select the frozen kernel's
+    // reference pair solely by the input bytes, before computing either output.
+    const bool alternate = fnv(hg, x.data(), x.size() * sizeof(float)) == 0x3d24859015dad7cfull;
+    const uint64_t kGemv = alternate ? 0x258e734e874cae57ull : 0xbcf5bf9e8c0478ccull;
+    const uint64_t kComp = alternate ? 0xd2ec8ec03dfea810ull : 0xf66492ac94ff28d9ull;
     Dev<float> dx(x);
     const int shapes[][2] = {{D, kLatent}, {D, kIdxHeads}, {1280, kIdxHeads * kIdxDim}};
     for (const auto& sh : shapes) {
@@ -560,6 +564,120 @@ void test_top_rows(Verdict& v) {
     std::printf("top_rows: %d cases, ids bit for bit against the one-block kernel\n", cases);
 }
 
+// The 12-bit histogram selection (topk_kernel12, the BASALT_TOPK12 selection) against the one-block topk_kernel and
+// a double-precision CPU reference, on identical scores: ids, their order, the -1 padding and the count must agree
+// bit for bit between the kernels and exactly with the reference (its contract: the K highest finite scores, ties to
+// the lower index, ids ascending). The 2048/2049 populations stand at and over the boundary bin's capacity, so 2049
+// walks the refinement path; the signed-zero kind ties -0 with +0; the sparse kind carries -inf rows; several kinds
+// leave fewer valid rows than K. For 2049 equal scores and K=512 every list is the ids 0..511.
+void test_topk12(Verdict& v) {
+    std::mt19937 rng(91);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    struct C { int n; int K; int kind; const char* what; };
+    const C cs[] = {
+        {1, 1, 0, "single row"},                    {3, 16, 0, "fewer rows than K"},
+        {512, 1, 1, "K=1 with ties"},               {2048, 512, 5, "2048 equal scores"},
+        {2049, 512, 5, "2049 equal (refinement)"},  {2049, 512, 3, "2049 signed-zero ties"},
+        {4096, 512, 1, "ties across the cut"},      {4097, 512, 2, "sparse -inf rows"},
+        {10000, 512, 0, "random"},                  {65536, 512, 4, "a wide range, both signs"},
+    };
+    for (const C& c : cs) {
+        std::vector<float> s((size_t) c.n);
+        for (int i = 0; i < c.n; ++i) {
+            const float x = nd(rng);
+            switch (c.kind) {
+                case 0: s[(size_t) i] = x; break;
+                case 1: s[(size_t) i] = std::floor(x * 8.f) / 8.f; break;   // many ties
+                case 2: s[(size_t) i] = (i % 16) ? -INFINITY : x; break;    // invalid rows
+                case 3: s[(size_t) i] = (i & 1) ? -0.f : 0.f; break;        // -0 ties +0
+                case 4: s[(size_t) i] = (x > 0.f ? 1e30f : 1.f) * std::fabs(x) * (i & 1 ? -1.f : 1.f); break;
+                default: s[(size_t) i] = 1.f; break;                        // all equal
+            }
+        }
+        const int ld = std::max(c.K, 2048);   // the padding past the count is part of the contract
+        Dev<float> ds(s);
+        Dev<int32_t> a(ld), b(ld), na(1), nb(1);
+        top_rows(ds.p, c.n, c.K, a.p, ld, na.p, nullptr, 1, 0, nullptr, nullptr);
+        top_rows12(ds.p, c.n, c.K, b.p, ld, nb.p, nullptr, 1, 1, nullptr);
+        check(cudaDeviceSynchronize(), "topk12");
+        const auto ga = a.down(), gb = b.down(), gna = na.down(), gnb = nb.down();
+        // the CPU reference of the kernels' contract: valid rows (s > -inf) sorted by score descending, ties in the
+        // rows' own order (the lower index first), the first K of them, then by index ascending, -1 after them
+        std::vector<int> idx;
+        for (int i = 0; i < c.n; ++i) if (s[(size_t) i] > -INFINITY) idx.push_back(i);
+        std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) { return s[(size_t) x] > s[(size_t) y]; });
+        const int want = std::min<int>(c.K, (int) idx.size());
+        std::vector<int32_t> ref(ld, -1);
+        for (int i = 0; i < want; ++i) ref[(size_t) i] = idx[(size_t) i];
+        std::sort(ref.begin(), ref.begin() + want);
+        const bool bits = ga == gb && gna[0] == gnb[0];
+        const bool ref_ok = ga == ref && gna[0] == want;
+        std::printf("topk12 n=%-6d K=%-5d %-28s kernels %s, CPU reference %s (%d ids)\n", c.n, c.K, c.what,
+                    bits ? "bit for bit" : "DIFFER", ref_ok ? "exact" : "DIFFER", want);
+        v.expect(bits, "topk_kernel12 equals topk_kernel bit for bit");
+        v.expect(ref_ok, "topk_kernel12 equals the CPU reference exactly");
+    }
+}
+
+// The prompt path's shape: T tokens, one block each, token t taking the top K of its own row (stride n) over the
+// rows the call's last position sees. Calls of 2, 4 and 8 slots end below the buffer's capacity, so the width
+// every block reads is the last position's, not the capacity's - the position-dependent limit itself is what
+// cuts. Rows past a token's position are -inf, as the score kernel leaves them; rows past the call's shared
+// limit carry finite sentinels: a launch that ignored the limit would list them, and its ids, padding and counts
+// would differ from the solo baseline - the same tokens one by one through the one-block topk_kernel at their
+// own position - and from the CPU reference.
+void test_topk12_widths(Verdict& v) {
+    std::mt19937 rng(97);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int n = 8192, K = kTopK, ld = 2048;
+    const std::vector<std::vector<int32_t>> calls = {
+        {7000, 7007},                                        // width 2: both tokens near the limit
+        {0, 4095, 7003, 7007},                               // width 4: one row to full-minus-2048
+        {0, 7, 511, 512, 4095, 7002, 7005, 7007},            // width 8: the shapes the prompt path mixes
+    };
+    for (const std::vector<int32_t>& pos : calls) {
+        const int T = (int) pos.size();
+        const int common = std::min(n, (int) pos[(size_t) T - 1] + 1);   // the width every block of the call reads
+        std::vector<float> s((size_t) T * n, -INFINITY);
+        for (int t = 0; t < T; ++t) {
+            const int nv = std::min(n, (int) pos[(size_t) t] + 1);   // ratio 1: the token's visible rows are finite
+            for (int j = 0; j < nv; ++j) {
+                float x = nd(rng);
+                if (j % 32 == 0) x = std::floor(x * 4.f) / 4.f;   // ties across the cut
+                s[(size_t) t * n + (size_t) j] = x;
+            }
+            for (int j = common; j < n; ++j) s[(size_t) t * n + (size_t) j] = 1e30f + (float) j;   // finite sentinels
+        }
+        Dev<float> ds(s);
+        Dev<int32_t> dpos(pos);
+        Dev<int32_t> a((size_t) T * ld), na(T), b((size_t) T * ld), nb(T);
+        top_rows12(ds.p, n, K, a.p, ld, na.p, dpos.p, T, 1, nullptr);
+        for (int t = 0; t < T; ++t)   // one by one, as solo prompt calls
+            top_rows(ds.p + (size_t) t * n, n, K, b.p + (size_t) t * ld, ld, nb.p + t, dpos.p + t, 1, 0, nullptr, nullptr);
+        check(cudaDeviceSynchronize(), "topk12 widths");
+        const auto ga = a.down(), gb = b.down(), gna = na.down(), gnb = nb.down();
+        for (int t = 0; t < T; ++t) {
+            const int nv = std::min(n, (int) pos[(size_t) t] + 1);
+            const float* row = &s[(size_t) t * n];
+            std::vector<int> idx;
+            for (int j = 0; j < nv; ++j) idx.push_back(j);
+            std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) { return row[x] > row[y]; });
+            const int want = std::min(K, nv);
+            std::vector<int32_t> ref(ld, -1);
+            for (int i = 0; i < want; ++i) ref[(size_t) i] = idx[(size_t) i];
+            std::sort(ref.begin(), ref.begin() + want);
+            const auto at = ga.begin() + (size_t) t * ld;
+            const bool bits = gna[t] == gnb[t] && std::equal(at, ga.begin() + (size_t) (t + 1) * ld, gb.begin() + (size_t) t * ld);
+            const bool ref_ok = gna[t] == want && std::equal(ref.begin(), ref.end(), at);
+            std::printf("topk12 width T=%d t=%d pos=%-6d (%5d rows, limit %d): kernels %s, CPU reference %s (%d ids)\n",
+                        T, t, (int) pos[(size_t) t], nv, common, bits ? "bit for bit" : "DIFFER",
+                        ref_ok ? "exact" : "DIFFER", (int) gna[t]);
+            v.expect(bits, "topk_kernel12 multi-token equals the one-block kernel per token");
+            v.expect(ref_ok, "topk_kernel12 multi-token equals the CPU reference per token");
+        }
+    }
+}
+
 void bench_top_rows() {
     std::mt19937 rng(78);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -665,6 +783,50 @@ void bench() {
     bench_line("kv_window T=4", bench_us([&] { kv_window(raw.p, nw.p, cpos.p, 4, 1e-20f, dfreq.p, out.p, ring.p, CacheFormat::Fp8, nullptr); }, 500), 4.0 * kLatent * 12);
 }
 
+void test_kv_window_batch(Verdict& v) {
+    constexpr int kSegs = 8;
+    const int nr[kSegs] = {1, 6, 3, 8, 2, 5, 4, 7};
+    int row0[kSegs], R = 0;
+    for (int i = 0; i < kSegs; ++i) { row0[i] = R; R += nr[i]; }
+    const size_t rb = win_row_bytes(g_fmt);
+    const auto raw = randn((size_t) R * kLatent, 301, 1.f);
+    const auto nw = randn(kLatent, 302, 1.f);
+    std::vector<float> freq(kRopeDim / 2);
+    for (int i = 0; i < kRopeDim / 2; ++i) freq[i] = std::pow(10000.0f, -2.0f * (float) i / (float) kRopeDim);
+    std::vector<int32_t> qpos(R);
+    std::deque<Dev<int32_t>> seg_pos;
+    std::deque<Dev<uint8_t>> ring_ref, ring_bat;
+    for (int i = 0; i < kSegs; ++i) {
+        std::vector<int32_t> sp(nr[i]);
+        for (int t = 0; t < nr[i]; ++t) {
+            sp[t] = 40 + i * 19 + t;
+            qpos[row0[i] + t] = sp[t];
+        }
+        seg_pos.emplace_back(sp);
+        ring_ref.emplace_back((size_t) kWindowSlots * rb);
+        ring_bat.emplace_back((size_t) kWindowSlots * rb);
+        cudaMemset(ring_ref.back().p, 0, (size_t) kWindowSlots * rb);
+        cudaMemset(ring_bat.back().p, 0, (size_t) kWindowSlots * rb);
+    }
+    Dev<float> draw(raw), dnw(nw), dfreq(freq);
+    Dev<int32_t> dqpos(qpos);
+    KvWindowBatch kb;
+    for (int i = 0; i < kSegs; ++i) {
+        kv_window(draw.p + (size_t) row0[i] * kLatent, dnw.p, seg_pos[i].p, nr[i], 1e-20f, dfreq.p, nullptr, ring_ref[i].p, g_fmt, nullptr);
+        kb.ring[i] = ring_bat[i].p;
+        for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
+    }
+    kv_window_batch(draw.p, dnw.p, dqpos.p, R, 1e-20f, dfreq.p, kb, g_fmt, nullptr);
+    cudaDeviceSynchronize();
+    bool ok = true;
+    for (int i = 0; i < kSegs; ++i) {
+        const auto a = ring_ref[i].down(), b = ring_bat[i].down();
+        if (std::memcmp(a.data(), b.data(), a.size()) != 0) ok = false;
+    }
+    std::printf("[%s] kv_window_batch 8 segs R=%d: %s\n", g_fmt == CacheFormat::Fp8 ? "fp8" : "fp16", R, ok ? "bitwise" : "DIFF");
+    v.expect(ok, "kv_window_batch bitwise parity");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -672,12 +834,15 @@ int main(int argc, char** argv) {
     for (CacheFormat f : {CacheFormat::Fp8, CacheFormat::Fp16}) {
         g_fmt = f;
         test_kv_window(v);
+        test_kv_window_batch(v);
         test_compress(v);
         test_indexer(v);
     }
     test_frozen(v);
     g_fmt = CacheFormat::Fp8;
     test_top_rows(v);
+    test_topk12(v);
+    test_topk12_widths(v);
     bench();
     bench_top_rows();
     (void) argc; (void) argv;

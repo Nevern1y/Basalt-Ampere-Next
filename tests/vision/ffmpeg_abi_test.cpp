@@ -47,6 +47,9 @@ int main() {
     eq(AV_PIX_FMT_P010LE, row->pix_fmt_p010, "AV_PIX_FMT_P010LE");
     eq(offsetof(AVHWDeviceContext, hwctx), row->hwdev_hwctx, "AVHWDeviceContext.hwctx");
     eq(offsetof(AVBufferRef, data), ff::kBufferData, "AVBufferRef.data");
+    eq(offsetof(AVFrameSideData, data), ff::kSideDataData, "AVFrameSideData.data");
+    eq(offsetof(AVFrameSideData, size), ff::kSideDataSize, "AVFrameSideData.size");
+    eq(AV_FRAME_DATA_DISPLAYMATRIX, ff::kDisplayMatrix, "AV_FRAME_DATA_DISPLAYMATRIX");
     eq(AV_PIX_FMT_YUV420P, ff::kPixFmtYuv420p, "AV_PIX_FMT_YUV420P");
     eq(AV_PIX_FMT_NV12, ff::kPixFmtNv12, "AV_PIX_FMT_NV12");
     eq(AV_PIX_FMT_YUV420P10LE, ff::kPixFmtYuv420p10, "AV_PIX_FMT_YUV420P10LE");
@@ -60,6 +63,8 @@ int main() {
     eq(offsetof(AVFrame, width), ff::kFrameWidth, "AVFrame.width");
     eq(offsetof(AVFrame, height), ff::kFrameHeight, "AVFrame.height");
     eq(offsetof(AVFrame, format), ff::kFrameFormat, "AVFrame.format");
+    eq(offsetof(AVFrame, pts), ff::kFramePts, "AVFrame.pts");
+    eq(offsetof(AVPacket, pts), ff::kPacketPts, "AVPacket.pts");
     eq(offsetof(AVPacket, stream_index), ff::kPacketStreamIndex, "AVPacket.stream_index");
     eq(AVMEDIA_TYPE_VIDEO, ff::kMediaTypeVideo, "AVMEDIA_TYPE_VIDEO");
     eq(AV_PIX_FMT_RGB24, ff::kPixFmtRgb24, "AV_PIX_FMT_RGB24");
@@ -68,6 +73,7 @@ int main() {
     eq(SWS_ACCURATE_RND, ff::kSwsAccurateRnd, "SWS_ACCURATE_RND");
     eq(AVERROR_EOF, ff::kErrorEof, "AVERROR_EOF");
     eq(AVERROR(EAGAIN), ff::kErrorEagain, "AVERROR(EAGAIN)");
+    eq(AVERROR(EINVAL), ff::kErrorInval, "AVERROR(EINVAL)");
     eq(AV_LOG_QUIET, ff::kLogQuiet, "AV_LOG_QUIET");
     eq(AV_NUM_DATA_POINTERS, ff::kNumDataPointers, "AV_NUM_DATA_POINTERS");
     std::printf("ffmpeg_abi: libavformat %d headers %s the table\n", LIBAVFORMAT_VERSION_MAJOR, bad ? "DIFFER FROM" : "match");

@@ -1,0 +1,31 @@
+{
+  "submitter": "jinsoojinsoo",
+  "date": "2026-12-13",
+  "commit": "a9e0d930af",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 23.7
+    }
+  ],
+  "ram_gib": 252,
+  "cpu": "AMD Ryzen Threadripper PRO 3975WX, 32 cores",
+  "ram_gbps": 108.9,
+  "os": "Linux",
+  "quant": "Q4_K",
+  "kv": "int8",
+  "prefill_16k_tps": 5265.6,
+  "prefill_64k_tps": 5598.1,
+  "decode_tps": 139.0,
+  "decode_conv_tps": 141.6,
+  "decode_struct_tps": 138.7,
+  "decode_prose_tps": 138.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Self-converted from Qwen4-35B-A3B-Q4_K_M.gguf (--compat-bf16); no MTP drafter on the GGUF route, so plain decode."
+}

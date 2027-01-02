@@ -1,0 +1,47 @@
+{
+  "submitter": "SpencerGraffunder",
+  "date": "2026-12-29",
+  "commit": "f81bbd5e3f",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3080",
+      "vram_gib": 20,
+      "power_w": 320,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 8.1,
+      "sm_mhz": 1920,
+      "mem_mhz": 9251
+    },
+    {
+      "name": "RTX 3080",
+      "vram_gib": 20,
+      "power_w": 320,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 8.4,
+      "sm_mhz": 1905,
+      "mem_mhz": 9251
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "Intel Xeon W-3223, 8 cores",
+  "ram_gbps": 81.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7309.5,
+  "prefill_64k_tps": 9736.8,
+  "decode_tps": 350.4,
+  "decode_conv_tps": 223.4,
+  "decode_struct_tps": 450.9,
+  "decode_prose_tps": 187.4,
+  "accept_conv_pct": 64.6,
+  "accept_struct_pct": 94.6,
+  "accept_prose_pct": 59.7,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+}

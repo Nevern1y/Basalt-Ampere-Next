@@ -3,34 +3,36 @@
 #include "models/museglimmer/session_internal.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/phase_budget.hpp"
-#include "basalt/core/diag.hpp"
 
 namespace basalt::models::museglimmer {
 
-size_t Session::running_bytes_at(int64_t pos) const {
-    size_t n = journal_.active() ? journal_.config().checkpoint(pos) : 0;
+size_t Session::running_bytes() const {
+    size_t n = journal_.active() ? journal_.config().max_checkpoint() : 0;
     for (int c = 0; c < m_.cut().cards(); ++c)   // a card's rings in one range
         for (int l = m_.cut().begin(c); l < m_.cut().end(c); ++l)
             if (g_.swa[(size_t) l]) {
-                n += (size_t) std::min<int64_t>(pos, g_.window) * (size_t) caches_[(size_t) l].cs;
+                n += (size_t) g_.window * (size_t) caches_[(size_t) l].cs;
                 break;
             }
     return n;
 }
 
+// A checkpoint is each card's rings as they lie, its layers side by side in a cell: over another cut the same number of bytes is
+// another order. One card's is a cut nowhere: a file without words may be a split's from before there were any.
+bool Session::disk_identity_extra(std::string& out) const {
+    out = "rings cut";
+    for (int c = 1; c < m_.cut().cards(); ++c) out += " " + std::to_string(m_.cut().begin(c));
+    return true;
+}
+
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (save && stale_) return stale();
-    if (pos < 0 || pos > m_.context()) return {model::Status::Error, "museglimmer: checkpoint outside the context"};
-    const int64_t margin = prompt_chunk(g_);
-    const int64_t written = std::max<int64_t>((int64_t) hist_.size(), tail_pos_ + 1);
-    if (save && written - pos > margin)
-        return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(margin) + " positions past the checkpoint"};
+    if (save && ((int64_t) hist_.size() - pos > checkpoint_lag_rows() || (journal_.active() && !journal_.retains(pos))))
+        return {model::Status::Error, "museglimmer: the checkpoint is older than the retained KV history"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "museglimmer: a checkpoint past the session's position"};
-    st.head.clear();
-    st.regions.clear();
+    if (journal_.active()) journal_.checkpoint(pos, st);
     st.peer_regions.clear();
     st.further.clear();
-    if (journal_.active()) journal_.checkpoint(pos, st);
     for (int card = 0; card < m_.cut().cards(); ++card) {
         // a later card's rings: the first one's in peer_regions, the rest's in further
         std::vector<core::DeviceRegion> regions;
@@ -72,28 +74,93 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     return {};
 }
 
-bool Session::rewind_reply(int64_t prefix) {
-    // A linear verification can have written more cells than the batch returned to the
-    // client. Count *all* those writes against the ring margin, not just accepted rows.
-    if (!g_.atx_only || stale_ || tail_pos_ >= 0 || prefix < 1 || prefix > (int64_t) hist_.size() ||
-        (int64_t) hist_.size() - prefix > prompt_chunk(g_)) return false;
-    head_rows_ = 0;
-    return running_restored(prefix, nullptr).ok();
+model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    keep_before(pos);
+    mirrored_ = 0;
+    cells_valid_ = std::min(cells_valid_, std::max<int64_t>(pos, 0));
+    if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
+    if (journal_.active()) journal_.restored(pos);
+    const bool was_stale = stale_;
+    stale_ = false;
+    if (was_stale) draft_reset(pos);
+    else if (ds_) note_rewind(*ds_, pos);   // restore_cells already reset a parked or swapped slot
+    return {};
 }
 
-model::Result Session::running_restored(int64_t pos, const uint8_t*) {
-    if (journal_.active()) journal_.truncate(pos);
-    tail_pos_ = -1;
-    if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
-    // The positional prefix is still this session's on a rewind. Keep its surviving DFlash
-    // cells as well. A park/restore or a released slot has already invalidated them.
-    if (ds_) {
-        const int64_t from = ds_->from;
-        const bool live = !stale_ && from < pos && pos <= ds_->end;
-        draft_reset(pos);
-        if (live) ds_->from = from;
+bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const {
+    if (!copies_cells() || &from == this || &from.m_ != &m_ || from.stale_ || positions < 0 || positions > m_.context() ||
+        positions > from.cells_valid_ || caches_.size() != from.caches_.size() ||
+        pooled_.size() != from.pooled_.size() || pooled_.size() != (size_t) m_.cut().cards())
+        return false;
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        if (!pooled_[(size_t) c].usable() || !from.pooled_[(size_t) c].usable()) return false;
+        if (!from.pooled_[(size_t) c].empty() && positions > from.pooled_[(size_t) c].backed()) return false;
+    }
+    const auto card_stream = [](const Session& s, int c) -> cudaStream_t {
+        if (c == 0) return s.stream_;
+        return s.sh_ && s.sh_->split && (size_t) c < s.sh_->split->cards.size()
+            ? s.sh_->split->cards[(size_t) c].stream
+            : nullptr;
+    };
+    plan.add_stream(m_.device_of(0), stream_);
+    plan.add_stream(m_.device_of(0), from.stream_);
+    for (const Session* owner : {this, &from}) {
+        if (!owner->sh_) continue;
+        if (cudaStream_t bs = owner->sh_->prompt.beside_stream()) plan.add_stream(m_.device_of(0), bs);
+        if (!owner->sh_->split) continue;
+        const SplitShared& sp = *owner->sh_->split;
+        if (sp.stage0_stream) plan.add_stream(m_.device_of(0), sp.stage0_stream);
+        if (sp.head_stream) plan.add_stream(m_.device_of(0), sp.head_stream);
+        for (int c = 1; c < m_.cut().cards(); ++c)
+            if ((size_t) c < sp.cards.size() && sp.cards[(size_t) c].stream)
+                plan.add_stream(m_.device_of(c), sp.cards[(size_t) c].stream);
+    }
+    const size_t row = cell_bytes();
+    for (int l = 0; l < g_.n_layers; ++l) {
+        const SegKv& a = caches_[(size_t) l];
+        const SegKv& b = from.caches_[(size_t) l];
+        if (a.cap != b.cap || a.cs != b.cs || a.vcs != b.vcs) return false;
+        if (g_.swa[(size_t) l]) continue;   // window cells are restored from the checkpoint's rings
+        if (positions > a.cap) return false;
+        const int c = m_.card_of(l);
+        const int dev = m_.device_of(c);
+        const cudaStream_t to_s = card_stream(*this, c), from_s = card_stream(from, c);
+        if (!to_s || !from_s) return false;
+        plan.rows(a.k, b.k, row, positions, a.cs, b.cs, dev, to_s, from_s);
+        plan.rows(a.v, b.v, row, positions, a.vcs, b.vcs, dev, to_s, from_s);
+    }
+    std::string err;
+    return plan.valid(err);
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    return src != nullptr && cells_plan(*src, positions, plan);
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    if (src == nullptr || !cells_plan(*src, positions, plan))
+        return {model::Status::Refused, "museglimmer: incompatible positional caches"};
+    std::string err;
+    if (!plan.drain(err)) {
+        cells_valid_ = 0;
+        stale_ = true;
+        return {model::Status::Error, "museglimmer: " + err};
+    }
+    if (model::Result b = kv_back(positions); !b.ok()) return b;
+    keep_before(0);
+    mirrored_ = 0;
+    cells_valid_ = 0;
+    draft_reset(positions);
+    if (!plan.copy(err)) {
+        stale_ = true;
+        return {model::Status::Error, "museglimmer: " + err};
     }
     stale_ = false;
+    cells_valid_ = positions;
     return {};
 }
 
@@ -106,20 +173,79 @@ size_t Session::cells_bytes(int64_t positions) const {
 }
 
 // A global layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run.
+int64_t Session::reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const {
+    if (!reuses_restored_cells() || positions <= 0 || positions > m_.context() || restored_tokens_ <= 0 ||
+        reuse.unchanged_tokens <= 0 || reuse.unchanged_tokens > reuse.captured_tokens ||
+        reuse.captured_tokens > m_.context() || !reuse.stages.empty() || reuse.kv.empty() ||
+        restored_image_ != reinterpret_cast<uintptr_t>(reuse.kv.data())) return 0;
+    const size_t run = (size_t) reuse.captured_tokens * cell_bytes();
+    size_t i = 0;
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l]) continue;
+        if (i >= reuse.kv.size()) return 0;
+        const auto& k = reuse.kv[i++];
+        const LayerShape s = g_.shape(l);
+        if (k.format != cell_format() || k.page_size != 1 || k.cells != reuse.captured_tokens ||
+            k.heads != s.n_kv || k.head_dim != s.hd || k.k.size() != run || k.v.size() != run ||
+            !k.k_scale.empty() || !k.v_scale.empty() || !k.pooled.empty()) return 0;
+    }
+    return i == reuse.kv.size() ? std::min({positions, restored_tokens_, reuse.unchanged_tokens}) : 0;
+}
+
+size_t Session::cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const {
+    if (!reuse || journal_.active()) return cells_bytes(positions);
+    if (!reusable_prefix(positions, *reuse)) return SIZE_MAX;
+    const size_t run = (size_t) positions * cell_bytes();
+    size_t peak = reuse->bytes();
+    for (const auto& k : reuse->kv) {
+        for (const auto* b : {&k.k, &k.v}) {
+            const size_t now = b->bytes(), next = b->allocation_peak(run, true);
+            if (next == SIZE_MAX || next < now || next - now > SIZE_MAX - peak) return SIZE_MAX;
+            peak += next - now;
+        }
+    }
+    return peak;
+}
+
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    return save_global(kv, positions, nullptr, nullptr);
+}
+
+model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                         core::ConversationKvReuse& reuse, size_t* reused_bytes) {
+    return save_global(kv, positions, &reuse, reused_bytes);
+}
+
+model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                  core::ConversationKvReuse* reuse, size_t* reused_bytes) {
+    if (reused_bytes) *reused_bytes = 0;
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess || !split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
-    kv.clear();
+    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "museglimmer: stream failed before transferring global KV"};
+    if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     if (journal_.active()) {
-        if (!journal_.save(kv.emplace_back(), positions)) return {model::Status::Error, "museglimmer: cannot park hybrid KV"};
+        if (reuse) *reuse = {};
+        kv.clear();
+        if (!journal_.save(kv.emplace_back(), positions)) return {model::Status::Error, "museglimmer: saving the sealed cache failed"};
         return {};
     }
+    const int64_t prefix = reuse ? reusable_prefix(positions, *reuse) : 0;
+    const size_t skip = (size_t) prefix * cell_bytes();
+    if (skip) {
+        if (&kv != &reuse->kv) kv = std::move(reuse->kv);
+        reuse->unchanged_tokens = prefix;
+        restored_tokens_ = 0;
+    } else {
+        if (reuse) *reuse = {};
+        kv.clear();
+    }
+    size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
         const LayerShape s = g_.shape(l);
         const size_t run = (size_t) positions * cell_bytes();
-        core::ConversationKv k;
+        core::ConversationKv& k = skip ? kv[i] : kv.emplace_back();
         k.format = cell_format();
         k.page_size = 1;
         k.cells = positions;
@@ -128,45 +254,44 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         const int64_t cs = caches_[(size_t) l].cs;
         const size_t row = cell_bytes();
         const auto down = [&](const void* dev, core::ConversationBuffer& to) {
-            return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
+            return to.visit(skip, to.size() - skip, [&](uint8_t* p, size_t n, size_t at) {
                 return core::cells_copy(p, (uint8_t*) dev, at, n, row, cs, true);
             });
         };
-        k.k.resize_for_overwrite(run);
-        k.v.resize_for_overwrite(run);
+        k.k.resize_for_overwrite(run, nullptr, skip != 0);
+        k.v.resize_for_overwrite(run, nullptr, skip != 0);
         const core::OnDevice on(m_.device_of(m_.card_of(l)));   // [split] the cells' card: its pool maps them for it alone
         if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
             return {model::Status::Error, "museglimmer: reading a cache back failed"};
-        kv.push_back(std::move(k));
+        ++i;
     }
+    if (reused_bytes) *reused_bytes = 2 * i * skip;
     return {};
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    keep_before(0);
+    mirrored_ = 0;
+    cells_valid_ = 0;
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
+    if (model::Result b = kv_back(positions); !b.ok()) return b;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "museglimmer: stream failed before restoring global KV"};
+    draft_reset(positions);
     if (journal_.active()) {
-        if (model::Result b = kv_back(positions); !b.ok()) return b;
-        if (kv.size() != 1 || cudaStreamSynchronize(stream_) != cudaSuccess || !journal_.restore(kv.front(), positions))
-            return {model::Status::Error, "museglimmer: invalid hybrid KV snapshot"};
-        tail_pos_ = -1;
-        draft_reset(positions);
+        if (kv.size() != 1 || !journal_.restore(kv.front(), positions)) return {model::Status::Error, "museglimmer: invalid sealed cache"};
+        cells_valid_ = positions;
         return {};
     }
-    // Reject an incompatible last layer before touching even the first live cell.
-    const size_t run = (size_t) positions * cell_bytes();
-    const size_t global = (size_t) std::count(g_.swa.begin(), g_.swa.end(), false);
-    if (kv.size() != global || std::any_of(kv.begin(), kv.end(), [&](const auto& layer) {
-            return layer.format != cell_format() || layer.cells != positions || layer.heads != g_.n_kv ||
-                   layer.head_dim != g_.hd || layer.page_size != 1 || layer.k.size() != run || layer.v.size() != run;
-        })) return {model::Status::Error, "museglimmer: a parked conversation has other caches"};
-    if (model::Result b = kv_back(positions); !b.ok()) return b;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess || !split_sync())
-        return {model::Status::Error, "museglimmer: a card's stream failed"};
-    tail_pos_ = -1;
-    draft_reset(positions);
+    if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
+        const LayerShape s = g_.shape(l);
+        const size_t run = (size_t) positions * cell_bytes();
+        if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != s.n_kv ||
+            kv[i].head_dim != s.hd || kv[i].k.size() < run || kv[i].v.size() < run)
+            return {model::Status::Error, "museglimmer: a parked conversation has other caches"};
         const int64_t cs = caches_[(size_t) l].cs;
         const size_t row = cell_bytes();
         const auto up = [&](void* dev, const core::ConversationBuffer& from) {
@@ -179,117 +304,149 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return {model::Status::Error, "museglimmer: writing a cache back failed"};
         ++i;
     }
+    cells_valid_ = positions;
+    if (reuses_restored_cells()) {
+        restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
+        restored_tokens_ = positions;
+    }
+    // the summaries and the recent rows' tags are still the conversation's before this one
+    if (g_.hierarchical) m_.hierarchy().rebuild(positions, stream_);
     return {};
 }
 
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
-    positions = std::min(positions, m_.context());
-    auto* trace = core::window_trace::active;
-    const auto t = trace ? core::window_trace::Clock::now() : core::window_trace::Clock::time_point{};
-    auto& sm = m_.streamer();
+    const int64_t end = std::min(positions, m_.context());
+    auto& dma = m_.streamer();
     for (int c = 0; c < m_.cut().cards(); ++c) {
         const core::OnDevice on(m_.device_of(c));
-        auto& pool = pooled_[(size_t) c];
-        const uint64_t reserve = c == 0 ? m_.card_spare() : 0;
-        const auto measure = [reserve] { return core::PhaseBudget{core::gpu_placement_budget().spendable, reserve}; };
-        uint64_t late = 0;
+        auto& kv = pooled_[(size_t) c];
+        auto& shared = m_.kv_pool(c);
+        const uint64_t reserve = m_.pool_spare(c);
+        uint64_t retry = 0;
         for (;;) {
-            const uint64_t growth = pool.growth(positions);
-            const bool tier = journal_.tiers().host() && !journal_.tiers().archived() && pool.backed();
-            // A competing WDDM allocation can arrive in the middle of an already
-            // backed prompt, or between two decode windows in the same granule.
-            if (growth || (reserve && platform::gpu_memory_pages() && (tier || sm.loan_bytes()))) {
-                const uint64_t budget = sm.loan_bytes() ? m_.projection_room(growth) : 0;
+            if (c == 0 && dma.loan_bytes() && end > kv.backed()) {
+                const uint64_t charge = kv.growth(end), quota = shared.pool.free();
+                const uint64_t fresh = kv.fresh_growth(end, shared);
+                const auto measure = [&] {
+                    size_t free = 0, total = 0;
+                    if (!fresh) return core::PhaseBudget{0, 0};
+                    if (core::gpu_mem_info_for_reserve(reserve, &free, &total) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        return core::PhaseBudget{0, reserve};
+                    }
+                    return core::PhaseBudget{free, reserve};
+                };
                 uint64_t missing = 0;
-                const auto rc = sm.reclaim_for_growth(budget, growth, measure, missing, late);
-                if (rc != cudaSuccess) return {model::Status::Error, "museglimmer: cannot return projection memory to KV"};
-                if (tier && (missing || late)) {
-                    if (auto r = release_body(); !r.ok()) return r;
-                    late = 0;
-                    continue;  // remeasure physical room and the smaller growth, not a predicted refund
-                }
-                if (missing)
-                    return {model::Status::Refused, "museglimmer: insufficient VRAM for KV growth (" +
-                            std::to_string(1 + ((missing - 1) >> 20)) + " MiB short beside the " +
-                            std::to_string(reserve >> 20) + " MiB reserve)"};
+                const auto before = dma.loan_bytes();
+                if (dma.reclaim_for_growth(quota - std::min(charge, quota), fresh, measure, missing, retry) != cudaSuccess ||
+                    (retry && dma.loan_bytes() >= before))
+                    return {model::Status::Error, "museglimmer: cannot release cached projections"};
             }
             bool refused = false;
             std::string err;
-            if (pool.back(positions, m_.kv_pool(c), m_.clear_stream(c), refused, err, reserve, &late, true)) break;
-            if (!late || (!sm.loan_bytes() && !tier))
+            if (kv.back(end, shared, m_.clear_stream(c), refused, err, reserve)) break;
+            retry = kv.map_shortfall();
+            if (c || !retry || !dma.loan_bytes() || !kv.usable())
                 return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
         }
     }
-    if (trace && sm.active()) trace->w.dense.kv_us += core::window_trace::us(t, core::window_trace::Clock::now());
     return {};
-}
-
-model::Result Session::release_body() {
-    uint64_t released = 0;
-    if (!journal_.reclaim_if_needed(pooled_.front(), m_.kv_pool(), stream_, released))
-        return {model::Status::Error, "museglimmer: cannot safely move sealed KV to the host archive"};
-    if (released) basalt::log::info("basalt dense", "KV reclaim: released_B=%llu; sealed pages in pinned RAM",
-                                     (unsigned long long) released);
-    return {};
-}
-
-void Session::report_lsa() {
-    core::LsaCounters counts{};
-    if (!journal_.tiers().host() || !pooled_[0].backed()) return;
-    if (!journal_.tiers().stats(counts)) {
-        kv_metrics_valid_ = false;
-        basalt::log::warn("basalt dense", "cannot read KV transfer counters");
-        return;
-    }
-    kv_fills_ += counts.transfers;
-    if (counts.probes)
-        basalt::log::info("basalt dense", "LSA: %llu/%llu page visits; %llu queries, %llu entropy and %llu mass fallbacks; %llu cache hits, %llu fills, %llu mapped, %llu stride reuses",
-                          counts.selected, counts.considered, counts.probes, counts.diffuse, counts.expanded,
-                          counts.hits, counts.transfers, counts.mapped, counts.reused);
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
-void Session::kv_trim(int64_t positions) {
-    // A single-slot request releases its predecessor's room before prefill.
-    // Sample cumulative totals here, not in the timed decode or graph capture.
-    if (core::diagnostics().profile && pooled_.size() == 1 && pooled_[0].backed()) {
-        core::LsaCounters stats{};
-        if (!journal_.tiers().host() || journal_.tiers().stats(stats)) {
-            basalt::log::info("basalt profile", "dense_totals replays=%llu probes=%llu entropy=%llu mass=%llu",
-                              (unsigned long long) replays_, stats.probes, stats.diffuse, stats.expanded);
-        } else basalt::log::warn("basalt profile", "cannot read dense totals");
+void Session::clear_graphs() {
+    graphs_.clear();
+    direct_.clear();
+    nocapture_.clear();
+    split_graphs_.clear();
+    drop_draft_graphs();
+    heads_.reset();
+    mirrored_ = 0;
+    tried_heads_ = false;
+}
+
+void Session::evict_graphs(uint64_t keep_bucket) {
+    for (auto it = graphs_.begin(); it != graphs_.end();) {
+        if (((it->first >> 40) & 0x3fffffull) != keep_bucket) it = graphs_.erase(it);
+        else ++it;
     }
-    if (journal_.active() && positions < pooled_[0].backed()) journal_.truncate(positions);
-    if (positions <= tail_pos_) tail_pos_ = -1;
+    for (auto it = direct_.begin(); it != direct_.end();) {
+        if (((*it >> 40) & 0x3fffffull) != keep_bucket) it = direct_.erase(it);
+        else ++it;
+    }
+}
+
+void Session::kv_trim(int64_t positions) {
+    if (journal_.active()) journal_.truncate(positions);
+    keep_before(positions);
+    mirrored_ = std::clamp<int64_t>(positions, 0, mirrored_);
+    cells_valid_ = std::min(cells_valid_, std::max<int64_t>(positions, 0));
+    nocapture_.clear();   // each request may find the memory for a graph that an earlier one did not
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
-        report_lsa();
-        split_sync();
-        graphs_.clear();
-        direct_.clear();
-        split_graphs_.clear();
+        if (alone()) split_sync();
+        clear_graphs();
+        if (journal_.active()) journal_.parked();
         draft_reset(0);   // the drafter's rings go with the fixed region
+    } else if (ds_ && positions < ds_->end) {
+        ds_->rewind(positions);
     }
     for (int c = 0; c < m_.cut().cards(); ++c) {
         const core::OnDevice on(m_.device_of(c));
         pooled_[(size_t) c].trim(positions, m_.kv_pool(c));
     }
-    if (positions <= 0) journal_.parked();
 }
 
 std::string Session::kv_pool_line() const {
     if (pooled_.empty() || pooled_[0].empty()) return {};
-    uint64_t free = 0, budget = 0, backing = 0;
+    uint64_t free = 0, budget = 0, dev_backing = 0, all_backing = 0;
     for (int c = 0; c < m_.cut().cards(); ++c) {
         free += m_.kv_pool(c).pool.free();
         budget += m_.kv_pool(c).pool.budget();
-        backing += pooled_[(size_t) c].backing();
+        dev_backing += pooled_[(size_t) c].device_backing();
+        all_backing += pooled_[(size_t) c].backing();
     }
-    char line[200];
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)", (double) free / 1048576.0,
-                  (double) budget / 1048576.0, (long long) pooled_[0].backed(), (double) backing / 1048576.0);
+    const uint64_t host_backing = all_backing > dev_backing ? all_backing - dev_backing : 0;
+    char line[240];
+    if (host_backing > 0)
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB VRAM, %.0f MiB host VMM)",
+                      (double) free / 1048576.0, (double) budget / 1048576.0, (long long) pooled_[0].backed(),
+                      (double) dev_backing / 1048576.0, (double) host_backing / 1048576.0);
+    else
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
+                      (double) free / 1048576.0, (double) budget / 1048576.0, (long long) pooled_[0].backed(),
+                      (double) dev_backing / 1048576.0);
     return line;
+}
+
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (pooled_.empty() || pooled_[0].empty()) return -1;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    const int64_t want = std::min<int64_t>(positions, m_.context());
+    std::vector<core::KvCardNeed> cards;
+    cards.reserve((size_t) m_.cut().cards());
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const core::PooledKv& pk = pooled_[(size_t) c];
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        cards.push_back({want > pk.backed() ? pk.growth(want) : 0, shared.pool.free(), other->pooled_[(size_t) c].pool_held()});
+    }
+    return core::kv_pool_fits_after(cards.data(), cards.size());
+}
+
+std::vector<Session::CardKv> Session::kv_by_card() const {
+    std::vector<CardKv> v;
+    for (int c = 0; c < m_.cut().cards(); ++c) v.push_back({m_.device_of(c), pooled_[(size_t) c].device_backing()});
+    return v;
+}
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    std::vector<CardKv> v;
+    for (int c = 0; c < m_.cut().cards(); ++c)
+        if (const uint64_t held = m_.kv_pool(c).reservoir.free_bytes()) v.push_back({m_.device_of(c), held});
+    return v;
 }
 
 }  // namespace basalt::models::museglimmer

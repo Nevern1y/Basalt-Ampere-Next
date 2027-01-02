@@ -48,6 +48,7 @@ public:
     ~Dflash2Weights();
     model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, float target_eps, void* stream);
     uint64_t bytes() const { return bytes_; }
+    uint64_t fold_reclaim_bytes() const;
 
     Dflash2Geometry geo;
     int n_vocab = 0;
@@ -130,11 +131,12 @@ public:
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream);
 
     static constexpr size_t kRunHeadBytes = 2 * sizeof(int64_t);
-    size_t running_bytes(int64_t pos) const;
+    size_t running_bytes() const;
     void running_state(int64_t pos, bool save, core::RunningState& st) const;
     bool running_restored(int64_t pos, const uint8_t* head);
     bool save_cells(int64_t positions, void* stream) const;
     bool restore_cells(size_t kv_size, size_t at, int64_t positions, void* stream);
+    bool cells_plan(const Dflash2Hook& from, int64_t positions, core::CellCopyPlan& plan, int device) const;
     /// The positions the rings back: all of them once the rings are whole, else the cells backed (from cell 0).
     int64_t backed_cells() const { return cells_ >= ring_ ? context_ + kDf2Block : cells_; }
     /// The rings back the cells of `positions` positions and a block past them from the KV pool, a granule at a time;
@@ -143,6 +145,7 @@ public:
     bool ensure(int64_t positions, std::string& err);
     void trim(int64_t positions);
     uint64_t backing_bytes() const;
+    uint64_t pool_held_bytes() const;
     bool out_of_memory() const;
     bool usable() const;
 
@@ -177,6 +180,7 @@ private:
 
     int64_t lo_ = 0, hi_ = 0;
     int pending_ = 0;
+    void* draft_stream_ = nullptr;
     Dflash2Batch* batch_owner_ = nullptr;
     int batch_slot_ = -1;
 };
@@ -191,6 +195,7 @@ public:
     model::Result draft(Dflash2Hook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
                         void* stream);
     model::Result take(int slot, int pending, int32_t* ids, float* conf, int max_n, int& n);
+    void* pending_stream() const { return sync_stream_; }
 
 private:
     void* dev(size_t bytes, bool& ok);

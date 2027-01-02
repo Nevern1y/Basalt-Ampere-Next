@@ -4,6 +4,7 @@
 #include "staging.hpp"
 #include "peer.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -11,7 +12,9 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/cpu_rows.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include <algorithm>
 #include <atomic>
 #include <vector>
@@ -20,6 +23,13 @@
 
 namespace basalt::prefill {
 using namespace detail;
+
+/// TP=2: the amax exchange of the full-row activation scales, a sum all-reduce over the pair (`user`) of the n floats
+/// each rank filled its half of (the buffer has room past n for the round up to 4)
+inline void tp_amax_exchange(void* user, float* buf, int64_t n, void* stream) {
+    basalt::kernels::tp_allreduce_f32(buf, buf, (int) ((n + 3) & ~3LL), *static_cast<const basalt::kernels::TpSync*>(user),
+                                      stream);
+}
 
 struct Prefill::Impl {
     const core::WeightTable* wt = nullptr;
@@ -33,22 +43,59 @@ struct Prefill::Impl {
     uint32_t* hist = nullptr;                // routed-entry counts per (layer, expert); see route_hist_reset
     int64_t hist_n = 0, hist_tokens = 0;
     bool hist_on = false;
-    cudaStream_t cs = nullptr, copy = nullptr, kv_s = nullptr;
-    cudaEvent_t kv_done_ev = nullptr, kv_staged_ev = nullptr;
+    cudaStream_t cs = nullptr, copy = nullptr, history_copy = nullptr;
+    cudaEvent_t stage_available = nullptr, stage_append_done = nullptr, history_done = nullptr;
+    bool history_busy = false;
+    double link_gbps = 0.0;                           // host-to-device rate (GB/s) from startup plan or device_rates
+    double card_bw_gbps = 0.0;                        // device memory bandwidth (GB/s) from device_rates
+    bool sync_history_copy(std::string& err) {
+        if (history_copy == nullptr) return true;
+        const cudaError_t st = cudaStreamSynchronize(history_copy);
+        history_busy = false;
+        if (st != cudaSuccess) {
+            err = std::string("prefill: history copy stream: ") + cudaGetErrorString(st);
+            return false;
+        }
+        return true;
+    }
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
-    float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
+    float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *inj = nullptr;
     float* grs = nullptr;                    // the hyper-connection read's row scales (T x 4)
-    uint16_t *xn16 = nullptr, *lo16 = nullptr;
+    // R's rows in BF16 inside a chunk (the first half of R's FP32 allocation; FP32 between chunks: r_widen/r_narrow)
+    uint16_t* Rb = nullptr;
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
-    float* bo = nullptr;
+    // mixed holds the FFN half's rows: the int8 hc path writes only their 16-bit images there (the FP4 experts quantize
+    // mixed_h), and a reader of the FP32 rows widens mixed_h first (mixed32())
+    bool mixed32_ok = true;
+    // the MoE half's combine, left to the next hc read (hc_read's cb) instead of written to bo; comb.Dm null: none
+    HcCombine comb;
+    float* mixed32(int64_t T, void* stream);
+    // the BF16 hyper-connection matrices' rows (a pack without int8 or FP8 ones): the normed rows' BF16 image, the
+    // bottleneck's, the gated rows
+    uint16_t *xn16 = nullptr, *lo16 = nullptr;
+    float* gated = nullptr;
+    float* nat = nullptr;   // a native GGUF projection's FP32 products (Gemm::native_bf16)
+    uint16_t* yn = nullptr;   // the GDN norm's FP16 rows for a native out projection, or an adapter's step beside one
+    float* ad_z = nullptr;    // the adapter kernels' scratch; null without adapters
+    uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
+    // Looped-Qwen4 scratch (allocated only when loop_adapter().loaded())
+    float *loop_anchor = nullptr, *loop_m0 = nullptr, *loop_mprev = nullptr;
+    float *loop_mid = nullptr, *loop_delta = nullptr, *loop_rms = nullptr;
+    uint16_t *loop_cat16 = nullptr, *loop_mid16 = nullptr;
     // GDN
-    float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
-    uint16_t* y_h = nullptr;
+    uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm
+    float *ab = nullptr, *gate = nullptr, *beta = nullptr;
+    void* gdn_work = nullptr;   // the recurrence's packets (gdn_work_bytes)
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
+    /// The QSA layer's BF16 rows (the default int8/FP16 KV without rotation, qsa_bf16): K, V, q_full and q, in place of
+    /// the FP32 ones above, which stay null then.  `attn` is then only the union and selection scratch (attn_bytes).
+    uint16_t *Kb = nullptr, *Vb = nullptr, *Qfb = nullptr, *qb = nullptr;
+    bool qsa_bf16 = false;
+    uint64_t attn_bytes = 0;
     uint16_t* attn_h = nullptr;
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;
@@ -60,30 +107,30 @@ struct Prefill::Impl {
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
     // MoE
-    float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
-          *shared = nullptr, *sg = nullptr;
+    float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr,
+          *sg = nullptr;
+    uint16_t *shared = nullptr, *sgate = nullptr, *sup = nullptr;   // BF16 rows
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
-    uint16_t *Xs = nullptr, *Hh = nullptr, *sh_h = nullptr;
+    uint16_t *Xs = nullptr, *Hh = nullptr;
     // MMQ: the activations quantized per layer, H in FP32 and its group's quantized rows, the identity
     // row map, the group bounds, the group buffers of gathered experts
     void *Xq = nullptr, *Hq = nullptr;
+    size_t hidden_bytes = 0;   // contiguous scratch from GU through Hq
+    void* act_i8 = nullptr;                  // the int8 image of a product's activations
     float* H = nullptr;
     int32_t *ids_identity = nullptr, *bounds_dev = nullptr;
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
     std::vector<int32_t> bounds_host;
     std::unique_ptr<mmq::Context> mmq_ctx;
     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
-    // The CPU share of a small chunk's experts: the layer's normalized activations and the pool's output rows (pinned),
-    // the pool's per-token activations and jobs, the stream and events that bring the activations to the host, and the
-    // running per-expert costs the share is balanced from.
-    float *cpu_x = nullptr, *cpu_rows = nullptr;
-    size_t cpu_x_n = 0, cpu_rows_n = 0;
+    // The pinned inputs are free for CPU results once every selected row has been quantized.
+    float* cpu_rows = nullptr;
+    size_t cpu_rows_n = 0;
+    CpuInputRows cpu_inputs;
     std::vector<uint8_t> cpu_nact;
     std::vector<kernels::cpu::ActQ> cpu_actq;
     std::vector<kernels::cpu::ExpertJobMulti> cpu_jobs;
-    std::vector<char> cpu_need;
     cudaStream_t cpu_s = nullptr;
-    cudaEvent_t cpu_ev_x = nullptr;
     // The share of the streamed experts the CPU computes. Fixed, not timing-driven: the CPU and the GPU round
     // differently, so a share that moved with timing would change the output from run to run.
     double cpu_share_now = 0.6;
@@ -124,6 +171,7 @@ struct Prefill::Impl {
     float* ple_emb = nullptr;
     std::vector<float> ple_pageable[2];      // the fallback when no more RAM can be pinned
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
+    cudaEvent_t ple_go = nullptr;            // the compute stream's point the side upload of the rows starts after
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
     float* ple_norm = nullptr;
@@ -133,10 +181,12 @@ struct Prefill::Impl {
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     basalt::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
-    // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
+    // layer split: the device, and the hand-off to the next stage (two chunk buffers, pinned when possible)
     int device = -1;
     float* hand[2] = {};
+    bool hand_pinned[2] = {};
     int64_t hand_rows = 0;                   // the rows each hand-off buffer holds
+    size_t hand_row_bytes = 0;               // ... and a row's bytes: BF16 from `init`, FP32 from `reserve_hand_off`
     // the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;
@@ -148,6 +198,20 @@ struct Prefill::Impl {
     const core::ExpertCache* remote_cache = nullptr;
     int remote_dev = -1;
     PeerStage peer_stage;                    // the asynchronous host-staged copy of those experts
+    // 2-GPU Tensor Parallelism (FP32 all-reduce).  Each rank's half of a half-layer's output
+    // in FP32 (tp_bo32; shared_expert stages its FP32 rows there and tp_moe_combine32 folds routed experts in place),
+    // summed across the ranks and rounded to BF16 once into bo; the
+    // int8 and FP4 activation scales of a product whose input rows are split come from the full row's amax, exchanged
+    // through tp_amax (3 T K + 4 floats); tp_comb: the MoE half's combine, left to the all-reduce's per-slice producer
+    const kernels::TpSync* tp_sync = nullptr;
+    float* tp_bo32 = nullptr;
+    float* tp_amax = nullptr;
+    struct TpComb {
+        const float* Dm = nullptr;        ///< FP32 slot rows, or
+        const uint16_t* Dm16 = nullptr;   ///< BF16 slot rows (the fused FP4 path)
+        int k = 0;                        ///< 0: none pending
+    } tp_comb;
+    TpPleShare* tp_ple = nullptr;
     // row-cache warm-up of the prompt's later parts (set_ple_warm)
     struct PleWarm {
         std::vector<int64_t> tok;            // tokens[from - 2, to)

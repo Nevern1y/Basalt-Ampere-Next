@@ -11,7 +11,7 @@
 </head>
 <body>
 <header class="top">
-  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt Ampere Next</span></div>
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt Ampere Next 1.0.0</span></div>
   <span class="grow"></span><a href="native" id="native" hidden>Performance</a><span class="state" id="state" aria-live="polite">Connecting</span>
 </header>
 <main class="library">
@@ -32,11 +32,9 @@
           <div class="grid"><label>Running slots<input name="max_running" type="number" min="1" max="64" placeholder="Auto"></label><label>Draft window<input name="spec" type="number" min="0" max="2147483647" placeholder="Auto · 0 to disable"></label></div>
           <div class="grid"><label>Scenario<select name="scenario"></select></label><label>Vision<select name="vision"><option>auto</option><option>on</option><option>off</option></select></label></div>
           <div class="grid">
-            <label class="wide">Dense KV<select name="kv"><option value="">Model default</option><option>fp16</option><option>int8</option><option>fp8</option><option>nvfp4</option><option value="hybrid-kvarn7v6">Balanced compression · K7/V6 · INT8 tail</option><option value="hybrid-kvarn4">Compact · K4/V4 · experimental</option><option value="hybrid-kvarn4-lsa">Compact · K4/V4 + adaptive LSA · experimental</option><option value="hybrid-kvarn3-qjl">Compact · K3+QJL/V3 · experimental</option><option value="rotated">rotated · approximate</option><option value="rotated-lsa">rotated-lsa · approximate</option><option value="fp16-lsa">fp16-lsa · approximate</option></select></label>
-            <label>Resident KV positions<input name="kv_resident" type="number" min="0" max="2147483647" placeholder="Auto · tiered KV"></label>
-            <label>Muse draft source<select name="dense_draft"><option value="">Model default</option><option value="auto">Auto · check fit</option><option value="lookup">History only</option><option value="dflash2">DFlash 2</option></select></label>
-            <label>ATX activations<select name="atx_activations"><option value="">Model default</option><option>fp16</option><option value="int8">int8 · lossy</option></select></label>
-            <label>ATX prompt gate/up<select name="dense_prefill"><option value="">Model default</option><option>fp16</option><option value="int8">int8 · lossy, A16 TG</option></select></label>
+            <label class="wide">KV profile<select name="kv"><option value="">Model default</option><option>f32</option><option>fp16</option><option>int8</option><option>fp8</option><option>nvfp4</option><option>k8v4</option><option>k8v5</option><option>zha</option><option value="compressed">Compressed · K7/V6 · INT8 tail</option><option value="hybrid-kvarn4">K4/V4 · experimental</option><option value="hybrid-kvarn4-lsa">K4/V4 + adaptive LSA · experimental</option></select></label>
+            <label>KV placement<input name="kv_resident" placeholder="Cells, host or auto"></label>
+            <label>VRAM reserve (MiB)<input name="vram_reserve_mib" type="number" min="0" placeholder="Model default"></label>
           </div>
           <div class="actions"><button class="primary" id="plan">Check model</button><button type="button" id="switch" disabled>Register</button></div>
         </form>

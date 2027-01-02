@@ -1,6 +1,7 @@
 // src/core/pinned.cu - the pinned host arena.
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -11,9 +12,6 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <mutex>
-#include <thread>
 #include "basalt/log.hpp"
 
 namespace basalt::core {
@@ -102,10 +100,6 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
     StreamStats st;
     st.bytes = bytes * (uint64_t) iters;
     st.chunk = chunk;
-    if (chunk == 0 || bytes < chunk || iters <= 0) {
-        st.seconds = -1.0;
-        return st;
-    }
     uint8_t* dst = nullptr;
     cudaStream_t s{};
     if (cudaMalloc(&dst, (size_t) chunk) != cudaSuccess) {
@@ -113,31 +107,22 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
         st.seconds = -1.0;
         return st;
     }
-    if (cudaStreamCreate(&s) != cudaSuccess) {
-        (void) cudaGetLastError();
-        cudaFree(dst);
-        st.seconds = -1.0;
-        return st;
-    }
+    cudaStreamCreate(&s);
 
     // one untimed pass so the first transfer's page-fault and setup cost is not in the measurement
-    cudaError_t err = cudaSuccess;
-    for (uint64_t off = 0; off + chunk <= bytes && err == cudaSuccess; off += chunk) {
-        err = cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
+    for (uint64_t off = 0; off + chunk <= bytes; off += chunk) {
+        cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
     }
-    if (err == cudaSuccess) err = cudaStreamSynchronize(s);
+    cudaStreamSynchronize(s);
 
     const auto t0 = std::chrono::steady_clock::now();
-    for (int it = 0; it < iters && err == cudaSuccess; ++it) {
-        for (uint64_t off = 0; off + chunk <= bytes && err == cudaSuccess; off += chunk) {
-            err = cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
+    for (int it = 0; it < iters; ++it) {
+        for (uint64_t off = 0; off + chunk <= bytes; off += chunk) {
+            cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
         }
     }
-    if (err == cudaSuccess) err = cudaStreamSynchronize(s);
-    st.seconds = err == cudaSuccess
-        ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
-        : -1.0;
-    if (err != cudaSuccess) (void) cudaGetLastError();
+    cudaStreamSynchronize(s);
+    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     cudaStreamDestroy(s);
     cudaFree(dst);

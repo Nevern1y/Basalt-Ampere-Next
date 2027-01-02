@@ -1,15 +1,13 @@
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <tuple>
 // src/models/museglimmer/pack.cpp - reads the Muse Glimmer pack's meta section.
 #include "models/museglimmer/pack.hpp"
 
 #include "models/museglimmer/model.hpp"
 
 #include "basalt/model/pack_json.hpp"
-
-#include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <limits>
-#include <tuple>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -43,8 +41,8 @@ bool companion(const Pack& p, std::string& err) {
     const auto* gg = file.find("gguf");
     const auto* df = file.find("dflash");
     err = file.path() + ": invalid Muse companion reference";
-    if (!ref || !gg || gg->part != 2 || !df || df->part != 1 || file.part_paths().size() != 2 ||
-        !file.find("parts") || !file.find("meta") || file.find("meta")->part != 1 || !natural(ref->get("size")) ||
+    if (!ref || !gg || gg->part != 1 || !df || df->part != 0 || file.part_paths().size() != 2 ||
+        !file.find("parts") || !file.find("meta") || file.find("meta")->part != 0 || !natural(ref->get("size")) ||
         !sha256_text(ref->get("header_sha256")) || !sha256_text(ref->get("fingerprint_sha256_first_last_64mib_and_size")))
         return false;
     std::vector<uint8_t> raw;
@@ -77,7 +75,7 @@ bool companion(const Pack& p, std::string& err) {
     for (const auto& s : base.sections()) {
         if (!s.name.starts_with("tokenizer/")) continue;
         const auto* local = file.find(s.name);
-        if (!local || local->part != 1 || local->bytes != s.bytes || std::memcmp(local->sha256, s.sha256, 32) ||
+        if (!local || local->part != 0 || local->bytes != s.bytes || std::memcmp(local->sha256, s.sha256, 32) ||
             !file.verify_section(s.name, err)) return false;
     }
     for (const auto& s : file.sections())
@@ -95,7 +93,7 @@ bool atx_drafter(const Pack& p, const Json& kv, size_t n_draft, std::string& err
     const auto* pattern = kv.get("museglimmer.dflash.attention.sliding_window_pattern");
     const auto* taps = kv.get("museglimmer.dflash.target_layers");
     err = p.file.path() + ": invalid ATX DFlash geometry or source binding";
-    if (!g.atx || !g.channel_norm || !section || section->part != 1 || d.layers != kTaps || d.block != kRows ||
+    if (!g.atx || !g.channel_norm || !section || section->part != 0 || d.layers != kTaps || d.block != kRows ||
         d.top_k != 16 || d.mask_id != 201818 || d.rope_base != g.rope_base || d.eps != g.rms_eps ||
         !causal || causal->type != Json::Type::Bool || causal->b || !pattern || pattern->count != (uint64_t) d.layers ||
         !sources || sources->count != (kv.get("museglimmer.vision.block_count") ? 3u : 2u) || !taps) return false;
@@ -170,12 +168,138 @@ bool atx_drafter(const Pack& p, const Json& kv, size_t n_draft, std::string& err
     return true;
 }
 
+/// The key=value tokens of an stq.layout header: line 0 "# stq dense pair1 v1" (its suffix may carry tokens) and the
+/// '#' comment lines that follow it; the first non-# non-empty line ends the header, so a data row cannot spoof one.
+/// False with `err` when line 0 is not the header or `codebook=` appears twice.
+bool stq_layout_header(const std::string& text, std::string& codebook, bool& codebook_seen, std::string& tile_order,
+                       std::string& digest, std::string& hadamard, std::string& err) {
+    std::vector<std::string> lines;
+    size_t b = 0;
+    for (;;) {
+        const size_t nl = text.find('\n', b);
+        std::string ln = nl == std::string::npos ? text.substr(b) : text.substr(b, nl - b);
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        lines.push_back(std::move(ln));
+        if (nl == std::string::npos) break;
+        b = nl + 1;
+    }
+    const std::string kHeader = "# stq dense pair1 v1";
+    if (lines[0] != kHeader && !lines[0].starts_with(kHeader + " ")) {
+        err = "stq.layout line 0 is not \"" + kHeader + "\"";
+        return false;
+    }
+    std::string tokens;
+    if (lines[0].size() > kHeader.size()) tokens = lines[0].substr(kHeader.size() + 1);
+    bool dup = false;
+    const auto scan = [&](const std::string& s) {
+        size_t i = 0;
+        while (i < s.size()) {
+            while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+            const size_t j = i;
+            while (i < s.size() && s[i] != ' ' && s[i] != '\t') ++i;
+            if (i == j) continue;
+            const std::string tok = s.substr(j, i - j);
+            const size_t eq = tok.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string key = tok.substr(0, eq), val = tok.substr(eq + 1);
+            if (key == "codebook") {
+                if (codebook_seen)
+                    dup = true;
+                else {
+                    codebook_seen = true;
+                    codebook = val;
+                }
+            } else if (key == "tile_order")
+                tile_order = val;
+            else if (key == "digest")
+                digest = val;
+            else if (key == "hadamard")
+                hadamard = val;
+        }
+    };
+    scan(tokens);
+    for (size_t li = 1; li < lines.size(); ++li) {
+        if (lines[li].empty()) continue;
+        if (lines[li].front() != '#') break;
+        scan(lines[li].substr(1));
+    }
+    if (dup) {
+        err = "stq.layout header carries codebook= twice";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool text_table(Pack& p, std::string& err) {
     const Geometry& g = p.geo;
     const TensorRef* embd = p.find("token_embd.weight");
     p.mx8 = embd && embd->type == kTypeMxfp8;
+    if (g.exl3) {
+        if (!embd || embd->type != 30 || embd->shape.size() != 2 || embd->shape[0] != (uint64_t) g.n_embd ||
+            embd->shape[1] != (uint64_t) g.n_vocab || embd->bytes != 2ull * g.n_embd * g.n_vocab) {
+            err = "EXL3 needs a BF16 token table";
+            return false;
+        }
+        const auto projection = [&](const std::string& name, int k, int rows) {
+            const auto* t = p.find(name);
+            if (t && exl3_type(t->type) && t->shape.size() == 2 && t->shape[0] == (uint64_t) k &&
+                t->shape[1] == (uint64_t) rows && t->bytes == exl3_bytes(t->type, k, rows)) return true;
+            err = "invalid EXL3 matrix: " + name;
+            return false;
+        };
+        const int e = g.n_embd, f = g.n_ff, q = g.n_head * g.hd, k = g.n_kv * g.hd;
+        const auto standard = [&](const std::string& name, int type, std::initializer_list<uint64_t> dims) {
+            const auto* t = p.find(name);
+            uint64_t bytes = type == 30 ? 2 : 4;
+            for (auto dim : dims) bytes *= dim;
+            if (t && t->type == type && t->bytes == bytes &&
+                std::equal(t->shape.begin(), t->shape.end(), dims.begin(), dims.end())) return true;
+            err = "invalid tensor in Dense EXL3 pack: " + name;
+            return false;
+        };
+        const auto block = [&](const std::string& b, int qd, int kd, int ff, bool target) {
+            return projection(b + "attn_q.weight", e, qd) && (!target || projection(b + "attn_gate.weight", e, qd)) &&
+                   projection(b + "attn_k.weight", e, kd) && projection(b + "attn_v.weight", e, kd) &&
+                   projection(b + "attn_output.weight", qd, e) && projection(b + "ffn_gate.weight", e, ff) &&
+                   projection(b + "ffn_up.weight", e, ff) && projection(b + "ffn_down.weight", ff, e);
+        };
+        const uint64_t width = e;
+        if (!projection("output.weight", e, g.n_vocab) || !standard("output_norm.weight", 0, {width})) return false;
+        for (int l = 0; l < g.n_layers; ++l) {
+            const auto b = "blk." + std::to_string(l) + ".";
+            if (!block(b, q, k, f, true)) return false;
+            for (const char* norm : {"attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"})
+                if (!standard(b + norm + ".weight", 0, {width})) return false;
+        }
+        const auto& d = g.draft;
+        if (!d.layers) return true;
+        // The same tensors drive CPU admission and device placement. Do not let
+        // --spec 0 hide an invalid assistant or price a missing selector as free.
+        const uint64_t rank = d.rank, vocab = g.n_vocab, dim = d.hd;
+        for (int j = 0; j < kTaps; ++j)
+            if (!projection("dflash.fc." + std::to_string(j) + ".weight", e, e)) return false;
+        if (!standard("dflash.hidden_norm.weight", 30, {width}) || !standard("dflash.norm.weight", 30, {width}) ||
+            !standard("dflash.selector.hidden.weight", 30, {width, rank}) ||
+            !standard("dflash.selector.pred", 30, {rank, vocab}) || !standard("dflash.selector.succ", 30, {rank, vocab})) return false;
+        const int dyn = 4 * e / d.conv_group;
+        for (int l = 0; l < d.layers; ++l) {
+            const auto b = "dflash.blk." + std::to_string(l) + ".";
+            if (!block(b, d.n_head * d.hd, d.n_kv * d.hd, d.n_ff, false) ||
+                !standard(b + "attn_norm.weight", 30, {width}) || !standard(b + "post_attention_norm.weight", 30, {width}) ||
+                !standard(b + "attn_q_norm.weight", 30, {dim}) || !standard(b + "attn_k_norm.weight", 30, {dim})) return false;
+            for (const char* kind : {"attn_conv", "ffn_conv"}) {
+                if (!standard(b + kind + ".base", 30, {width, 2, 2})) return false;
+                const auto name = b + kind + ".weight";
+                const auto* t = p.find(name);
+                if (t && t->type == 30) {
+                    if (!standard(name, 30, {width, uint64_t(dyn)})) return false;
+                } else if (!projection(name, e, dyn)) return false;
+            }
+        }
+        return true;
+    }
     if (!p.mx8) return true;
     const int64_t E = g.n_embd, F = g.n_ff, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
     const auto want = [&](const std::string& name, int64_t rows, int64_t K) {
@@ -207,8 +331,7 @@ bool text_table(Pack& p, std::string& err) {
 }
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
-    p = Pack{};
-    if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
+    if (!p.file.open(path, err, true) || !p.file.load_meta(err)) return false;
     const Json& meta = p.file.meta();
     const Json* arch = meta.get("arch");
     if (!arch || !arch->is_string() || arch->s != "museglimmer") {
@@ -229,14 +352,15 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     };
     auto num = [&](const std::string& s) {
         const Json* j = k(s);
-        if (!j || !j->is_number() || !std::isfinite(j->num())) {
-            if (missing.empty()) missing = "museglimmer." + s;
-            return 0.0;
-        }
-        return j->num();
+        return j && j->is_number() ? j->num() : 0.0;
     };
     Geometry& g = p.geo;
     if (const Json* native = kv->get("museglimmer.native_gguf")) g.native = native->b;
+    if (const Json* exl3 = kv->get("museglimmer.native_exl3")) g.exl3 = exl3->b;
+    if (g.exl3 && !g.native) {
+        err = path + ": EXL3 requires separate projections";
+        return false;
+    }
     if (const Json* channels = kv->get("museglimmer.attention.channel_norm")) g.channel_norm = channels->b;
     g.n_layers = (int) num("block_count");
     g.n_embd = (int) num("embedding_length");
@@ -306,15 +430,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         if (g.native && (d.layers != 5 || d.n_head != 32 || d.n_kv != 8 || d.n_ff != g.n_ff || d.rank != 256 ||
-                         d.conv_group != 16 || d.window != 2048)) {
+                         d.conv_group != 16 || d.window != 2048 || (g.exl3 && d.top_k != 16))) {
             err = path + ": expected Glimmer 1.5 DFlash GGUF geometry";
             return false;
         }
-        if (const Json* causal = kv->get("museglimmer.dflash.attention.causal"); causal && causal->b) {
-            err = path + ": DFlash drafter attention must be non-causal";
-            return false;
-        }
     }
+    bool has_stq_w16 = false, has_stq_w18 = false;
     size_t n_draft = 0, n_atx = 0;
     const bool split_draft = p.file.find("dflash") != nullptr;
     std::vector<std::tuple<uint32_t, uint64_t, uint64_t>> spans;
@@ -332,6 +453,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         r.type = (int) ty->u64();
+        if ((exl3_type(r.type) && !g.exl3) || (g.exl3 && !exl3_type(r.type) && r.type != 30 && r.type != 0)) {
+            err = path + ": incompatible Dense EXL3 type for " + name;
+            return false;
+        }
         r.bytes = bytes->u64();
         for (const Json& dd : sh->items) {
             if (!natural(&dd) || !dd.u64()) {
@@ -348,7 +473,6 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
-        r.part = sec->part;
         const Json* off = t.get("offset");
         if (!off || off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
             err = path + ": tensor " + name + " extends past section " + section;
@@ -362,7 +486,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                 return false;
             }
             const uint64_t start = sec->offset + off->u64();
-            spans.emplace_back(r.part, start, start + r.bytes);
+            spans.emplace_back(sec->part, start, start + r.bytes);
         }
         if (atx::supported(r.type) || atx::is_s4g64(r.type)) {
             const bool conv = atx::is_s4g64(r.type);
@@ -406,12 +530,39 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             if (off->u64() % 256 != 0) {
                 err = path + ": STQ_PAIR1 tensor " + name + " offset is not 256-byte aligned";
                 return false;
+            } else if (off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+                err = path + ": STQ_PAIR1 tensor " + name + " extends past section stq";
+                return false;
             }
             r.rate_n = n;
             p.has_stq = true;
+            if (name.starts_with("dflash."))
+                p.has_stq_drafter = true;
+            else
+                p.has_stq_trunk = true;
+            if (r.type >= 217)
+                has_stq_w18 = true;
+            else
+                has_stq_w16 = true;
         }
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
+    }
+    p.drafter_blas = !g.exl3;
+    if (p.has_stq_drafter && p.geo.draft.layers > 0) {
+        bool all_ctx_stq = true;
+        int n_tmp = 0;
+        for (int j = 0; all_ctx_stq && j < kTaps; ++j) {
+            const TensorRef* t = p.find("dflash.fc." + std::to_string(j) + ".weight");
+            all_ctx_stq = t && stq_pair_type(t->type, n_tmp);
+        }
+        for (int l = 0; all_ctx_stq && l < p.geo.draft.layers; ++l) {
+            const std::string b = "dflash.blk." + std::to_string(l) + ".";
+            const TensorRef* tk = p.find(b + "attn_k.weight");
+            const TensorRef* tv = p.find(b + "attn_v.weight");
+            all_ctx_stq = tk && stq_pair_type(tk->type, n_tmp) && tv && stq_pair_type(tv->type, n_tmp);
+        }
+        p.drafter_blas = !all_ctx_stq;
     }
     if (g.native) {
         std::sort(spans.begin(), spans.end());
@@ -426,7 +577,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         if ((p.file.find("parts") || meta.get("sections_from")) && !companion(p, err)) return false;
-        if (split_draft && p.file.version() == core::kModelVersion && !p.file.verify_section("meta", err)) return false;
+        if (split_draft && !p.file.verify_section("meta", err)) return false;
     }
     if (g.channel_norm) {
         for (int l = 0; l < g.n_layers; ++l) {
@@ -482,9 +633,24 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             const Json* j = sm->get(k);
             return j && j->is_string() && j->s == want;
         };
-        if (!eq("format", "stq dense pair1 v1") || !eq("codebook", "pair1-w16-v1") ||
-            !eq("codebook_digest", "c089b4eb") || !eq("tile_order", "pair_major")) {
-            err = path + ": meta.stq does not name dense pair1-w16-v1 / pair_major / c089b4eb";
+        if (!eq("format", "stq dense pair1 v1") || !eq("codebook_digest", "c089b4eb") ||
+            !eq("tile_order", "pair_major")) {
+            err = path + ": meta.stq does not name dense pair1 / pair_major / c089b4eb";
+            return false;
+        }
+        // The codebook name stamps the pack's window mix, and must name exactly the windows its STQ tensors hold:
+        // W16 only, W18 only, or both (a W18 tensor's type id says which).
+        const Json* cb = sm->get("codebook");
+        if (!cb || !cb->is_string() || (cb->s != "pair1-w16-v1" && cb->s != "pair1-w18-v1" &&
+                                        cb->s != "pair1-w16+w18-v1")) {
+            err = path + ": meta.stq codebook is not pair1-w16-v1 / pair1-w18-v1 / pair1-w16+w18-v1";
+            return false;
+        }
+        const char* want_cb =
+            has_stq_w16 && has_stq_w18 ? "pair1-w16+w18-v1" : has_stq_w16 ? "pair1-w16-v1" : "pair1-w18-v1";
+        if (cb->s != want_cb) {
+            err = path + ": meta.stq codebook " + cb->s + " does not match the pack's STQ tensor windows, expected " +
+                  want_cb;
             return false;
         }
         if (const Json* h = sm->get("hadamard"); !h || !h->is_number() || (int) h->num() != 128) {
@@ -498,9 +664,30 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::vector<uint8_t> layout;
         if (!p.file.read("stq.layout", layout, err)) return false;
         const std::string text((const char*) layout.data(), layout.size());
-        if (text.rfind("# stq dense pair1 v1", 0) != 0 || text.find("codebook=pair1-w16-v1") == std::string::npos ||
-            text.find("tile_order=pair_major") == std::string::npos || text.find("digest=c089b4eb") == std::string::npos) {
-            err = path + ": stq.layout does not carry the dense pair1-w16-v1 header";
+        std::string l_codebook, l_tile_order, l_digest, l_hadamard;
+        bool l_codebook_seen = false;
+        if (!stq_layout_header(text, l_codebook, l_codebook_seen, l_tile_order, l_digest, l_hadamard, err)) {
+            err = path + ": " + err;
+            return false;
+        }
+        if (!l_codebook_seen) {
+            err = path + ": stq.layout header has no codebook=";
+            return false;
+        }
+        if (l_codebook != cb->s) {
+            err = path + ": stq.layout codebook " + l_codebook + " does not match meta.stq codebook " + cb->s;
+            return false;
+        }
+        if (l_tile_order != "pair_major") {
+            err = path + ": stq.layout header tile_order is not pair_major";
+            return false;
+        }
+        if (l_digest != "c089b4eb") {
+            err = path + ": stq.layout header digest is not c089b4eb";
+            return false;
+        }
+        if (!l_hadamard.empty() && l_hadamard != "128") {
+            err = path + ": stq.layout header hadamard is not 128";
             return false;
         }
     }

@@ -2,6 +2,7 @@
 #include "basalt/core/weights.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -9,7 +10,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -314,7 +314,8 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
         }
         if (r.code_bits != 0 && r.dst_bytes == 0) {
             // a row that carries a shape only - the GGUF form must serve it
-            err = r.name + ": the model file holds the tensor only in its GGUF form";
+            err = r.name + ": the pack is incomplete: it indexes this tensor but holds no copy the engine reads (only its GGUF "
+                           "form's shape). Rebuild the pack with tools/convert/convert.py, or use one that loads";
             return false;
         }
         if (r.file != cur_file) {
@@ -325,7 +326,7 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
             }
             cur_base = pack.files[r.file].offset;
             cur_size = pack.files[r.file].bytes;
-            cur_plan_file = plan.file(pack.files[r.file].path);
+            cur_plan_file = plan.file(pack.files[r.file]);
         }
 
         // ---- the segment list: what this tensor's bytes are, plane by plane, in both forms
@@ -376,14 +377,6 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
                               r.name.c_str(), (unsigned long long) row_elems, (unsigned long long) r.src_bytes,
                               (unsigned long long) r.dst_bytes, (unsigned long long) want_src,
                               (unsigned long long) want_dst);
-                err = buf;
-                bad = true;
-            }
-            if (c == Conv::Copy && r.src_bytes != r.dst_bytes) {
-                char buf[320];
-                std::snprintf(buf, sizeof buf,
-                              "%s: a copied tensor has mismatched source/destination byte counts (%llu/%llu)",
-                              r.name.c_str(), (unsigned long long) r.src_bytes, (unsigned long long) r.dst_bytes);
                 err = buf;
                 bad = true;
             }
@@ -486,6 +479,63 @@ bool WeightTable::rebind(const std::string& name, const void* data) {
     if (it == table_.end() || data == nullptr) return false;
     it->second.data = data;
     it->second.resident = true;
+    return true;
+}
+
+bool WeightTable::add_fp8(const std::string& name, int64_t ne0, int64_t ne1, const void* codes, const void* scales) {
+    if (table_.count(name) != 0 || (codes == nullptr) != (scales == nullptr)) return false;
+    WeightRef& r = table_[name];
+    r.data = codes;
+    r.resident = codes != nullptr;
+    r.bytes = (uint64_t) ne0 * (uint64_t) ne1;
+    r.ne0 = ne0;
+    r.ne1 = ne1;
+    r.elements = ne0 * ne1;
+    r.fp8_scales = scales;
+    return true;
+}
+
+bool WeightTable::add_bf16(const std::string& name, int64_t ne0, int64_t ne1, const void* data) {
+    if (table_.count(name) != 0) return false;
+    WeightRef& r = table_[name];
+    r.data = data;
+    r.resident = data != nullptr;
+    r.bytes = (uint64_t) ne0 * ne1 * 2;
+    r.ne0 = ne0;
+    r.ne1 = ne1;
+    r.elements = ne0 * ne1;
+    r.kind = WeightKind::Bf16InF32;
+    return true;
+}
+
+bool WeightTable::set_i8(const std::string& name, const void* codes, const void* scales) {
+    const auto it = table_.find(name);
+    if (it == table_.end() || codes == nullptr || scales == nullptr) return false;
+    it->second.i8 = codes;
+    it->second.i8_scales = scales;
+    return true;
+}
+
+bool WeightTable::set_native(const std::string& name, const void* data, int type, void* q8_1_scratch) {
+    const auto it = table_.find(name);
+    if (it == table_.end() || data == nullptr || it->second.native_data != nullptr) return false;
+    it->second.native_data = data;
+    it->second.native_type = type;
+    it->second.native_q8_1 = q8_1_scratch;
+    return true;
+}
+
+bool WeightTable::set_shape(const std::string& name, int64_t ne0, int64_t ne1, const void* data, uint64_t bytes) {
+    const auto it = table_.find(name);
+    if (it == table_.end()) return false;
+    it->second.ne0 = ne0;
+    it->second.ne1 = ne1;
+    it->second.elements = ne0 * (ne1 > 0 ? ne1 : 1);
+    if (data != nullptr) {
+        it->second.data = data;
+        it->second.resident = true;
+    }
+    if (bytes > 0) it->second.bytes = bytes;
     return true;
 }
 

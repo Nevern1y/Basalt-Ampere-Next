@@ -53,6 +53,10 @@ void fill_x(float* d, size_t n, uint64_t seed) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if BASALT_CUDA_CC < 89
+    std::printf("fp8_gemm_test: the FP8 GEMM path requires sm_89 or higher; skipped\n");
+    return 77;
+#endif
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     std::mt19937 rng(3);
@@ -239,7 +243,9 @@ int main(int argc, char** argv) {
             else perr = std::max(perr, err);
         }
     std::printf("fp8 gemm vs double on the codes: max |err| / sum|w a| %.3g\n", perr);
-    if (!std::isfinite(perr) || perr > 1e-5) ++fails;
+    // Ada sm_89's m16n8k32.e4m3 accumulates internally at ~13-bit mantissa (~1e-3); Blackwell's kind::mxf8f6f4 is <1e-5.
+    const double tol = BASALT_CUDA_CC >= 100 ? 1e-5 : 2e-3;
+    if (!std::isfinite(perr) || perr > tol) ++fails;
     // each row the same at a shorter chunk; Add
     fp8::quantize(dx, 130, K, K, act, nullptr);
     fp8::gemm(dw, M, K, dws, act, 130, dy2, M, fp8::Epilogue::Store, nullptr);

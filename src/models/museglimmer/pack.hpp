@@ -2,7 +2,6 @@
 // and the tensor table (tools/convert/checkpoint_museglimmer.py writes it).
 #pragma once
 
-#include "basalt/core/dense_weight_streamer.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -16,25 +15,27 @@ namespace basalt::models::museglimmer {
 /// The DFlash 2 drafter's shape (meta.gguf_kv museglimmer.dflash.*, checkpoint_museglimmer_drafter.py); layers 0: the pack
 /// has none.
 struct DraftGeometry {
+    bool atx = false;
     int layers = 0, block = 0, mask_id = 0, n_head = 0, n_kv = 0, hd = 0, n_ff = 0, window = 0;
     int conv_kernel = 0, conv_group = 0, rank = 0, top_k = 0;
     float eps = 1e-5f, rope_base = 0.f;
     std::vector<int> targets;   ///< the target layers whose outputs it reads, in its fc's order
-    bool atx = false;           ///< AIT2 matrices, S4G64 convolutions and packed Q4_0 selector tables
 };
 
 struct Geometry {
+    bool exl3 = false;
+    bool atx = false, atx_only = false, channel_norm = false;
     bool native = false;   // native GGUF blocks with folded norms and separate attention projections
-    bool channel_norm = false;   // per-layer Q/K gain vectors rather than scalar Q and unit K
-    bool atx = false;            // prompt scratch for H256 activations
-    bool atx_only = false;       // every projection of every target block uses H256
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv = 0, hd = 0, window = 0;
     float rms_eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.f, rope_base = 5e5f, out_mult = 1.f, softcap = 0.f;
     int image_token = -1;
     int64_t context_length = 0;
+    int journal_resident = 0;   // sealed K4/V4 cells kept on the card by Adaptive LSA
+    bool hierarchical = false;   // opt-in --kv zha on global layers
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
+    int adapter_rank = 0;                         ///< the highest rank of a start's adapters (at least 1); 0: it has none
 
     /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
     LayerShape shape(int l) const {
@@ -55,10 +56,9 @@ struct TensorRef {
     std::string name;
     int type = 0;
     std::vector<uint64_t> shape;     ///< GGUF order, innermost first
-    uint64_t offset = 0;             ///< absolute file offset in `part`
+    uint64_t offset = 0;             ///< absolute file offset
     uint64_t bytes = 0;
     std::string section = "gguf";    ///< the pack section holding the tensor
-    uint32_t part = 1;               ///< 1-based backing file part index in ModelFile::part_paths()
     int rate_n = 0;                  ///< STQ_PAIR1 rate n (24..64 even), 0 for other types
 };
 
@@ -66,11 +66,10 @@ struct TensorRef {
 /// trellis pair-major [rows/32][K/16][2][rate_n] uint16 followed by suh[K] and svh[rows] fp16.
 struct StqMat {
     const uint8_t* blob = nullptr;
-    uint32_t stream_id = core::kNoStreamId;
     int64_t rows = 0, K = 0;
     int rate_n = 0;
+    int window = 16;   ///< codeword width: 16 (any rate) or 18 (W18, rates 44..64)
     uint64_t bytes = 0;
-    bool present() const noexcept { return blob != nullptr || stream_id != core::kNoStreamId; }
     const uint8_t* trellis() const { return blob; }
     const uint16_t* suh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
     const uint16_t* svh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128 + 2 * (uint64_t) K); }
@@ -81,7 +80,14 @@ struct Pack {
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
     bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
+    bool has_stq_trunk = false;      ///< at least one STQ_PAIR1 tensor outside `dflash.*`
+    bool has_stq_drafter = false;    ///< at least one STQ_PAIR1 tensor under `dflash.*`
+    bool drafter_blas = true;        ///< whether any drafter prompt context projection (fc, k, v) needs NVFP4/cuBLAS
     bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
+
+    /// Whether the text trunk holds STQ_PAIR1 tensors (also true when a synthetic pack sets `has_stq` directly).
+    bool stq_trunk() const { return has_stq_trunk || (has_stq && !has_stq_drafter); }
+    bool stq_drafter() const { return has_stq_drafter; }
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);
@@ -89,19 +95,26 @@ struct Pack {
     }
 };
 
-/// Whether `type_id` is an STQ-PAIR1 dense type (192..212), and its rate n (0 otherwise).
+/// Whether `type_id` is an STQ-PAIR1 dense type — 192..212 (W16, n 24..64) or 217..227 (W18, n 44..64) — and its
+/// rate n (0 otherwise). The dense kernels' rates start at 24, so the W16 n16..22 ids (213..216) are not dense types.
 inline bool stq_pair_type(int type_id, int& n) {
-    n = 0;
-    if (type_id < 192 || type_id > 212) return false;
-    n = 24 + 2 * (type_id - 192);
-    return true;
+    if (type_id >= 192 && type_id <= 212) {
+        n = 24 + 2 * (type_id - 192);
+        return true;
+    }
+    if (type_id >= 217 && type_id <= 227) {
+        n = 44 + 2 * (type_id - 217);
+        return true;
+    }
+    return false;
 }
 /// Bytes of an STQ-PAIR1 blob: pair-major trellis plus suh[K] and svh[rows] fp16.
 inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {
     return (uint64_t) rows * (uint64_t) K * (uint64_t) n / 128 + 2 * ((uint64_t) K + (uint64_t) rows);
 }
 
-constexpr int kTypeMxfp8 = 46;
+/// The numbers of the tensor types a pack stores.
+constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4Planes = 45, kTypeMxfp8 = 46;
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
@@ -110,6 +123,7 @@ inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (u
 /// stacked as ffn_gate_up) and none of an NVFP4 pack's tensor scales, input scales, separate gate or up, or STQ
 /// tensors: false with the first offender in `err`. Any other pack is left to the loader.
 bool text_table(Pack& p, std::string& err);
+
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this
 /// engine does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);

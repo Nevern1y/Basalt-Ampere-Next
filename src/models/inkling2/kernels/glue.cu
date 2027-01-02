@@ -12,24 +12,21 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/throw.hpp"
 #include "prep.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::inkling2 {
 namespace {
 
 namespace bk = basalt::kernels;
-
-__device__ __forceinline__ int64_t i64_min(int64_t a, int64_t b) { return a < b ? a : b; }
-__device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
 static_assert(kDecodeRows + kConv - 1 <= kConvRing, "a window's rows and the positions they read fit the ring");
 
@@ -46,7 +43,7 @@ static_assert(sizeof(Q81) == 36, "a q8_1 block is 36 bytes");
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("inkling2 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -235,15 +232,18 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         if (pj >= 0) {
             const int w = which == 2 ? kWidth : kKvHeads * kHeadDim;
             const float* ring = which == 0 ? a.ring_k : which == 1 ? a.ring_v : a.ring_a;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900   // no bulk prefetch below 9.0: a line at a time
-            for (int q = 0; q < w * 4; q += 128) asm volatile("prefetch.global.L2 [%0];" ::"l"((const char*) (ring + (size_t) (pj % kConvRing) * w) + q));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(ring + (size_t) (pj % kConvRing) * w), "r"((unsigned) (w * 4))
+                         : "memory");
+#else
+            (void) ring;
 #endif
         }
     }
     const int lo = a.kv_window > 0 ? max(0, p0 - a.kv_window + 1) : 0;
     const int n = p0 - lo;
     if (n <= 0 || n > kKvAheadCells) return;
-    const int64_t c0 = lo % a.kv_cap, run1 = i64_min((int64_t) n, a.kv_cap - c0), run2 = n - run1;
+    const int64_t c0 = lo % a.kv_cap, run1 = min((int64_t) n, a.kv_cap - c0), run2 = n - run1;
     const uint64_t b1 = (uint64_t) run1 * a.kv_cell, b2 = (uint64_t) run2 * a.kv_cell;
     constexpr uint64_t kPiece = 32768;
     const uint64_t n1 = (b1 + kPiece - 1) / kPiece, n2 = (b2 + kPiece - 1) / kPiece;
@@ -252,9 +252,11 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         const uint64_t i = j % (n1 + n2);
         const uint64_t start = i < n1 ? (uint64_t) c0 * a.kv_cell + i * kPiece : (i - n1) * kPiece;
         const uint64_t end = i < n1 ? (uint64_t) c0 * a.kv_cell + b1 : b2;
-        const uint64_t take = u64_min(kPiece, end - start);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900   // no bulk prefetch below 9.0: a line at a time
-        for (uint64_t q = 0; q < take; q += 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(base + start + q));
+        const uint64_t take = min(kPiece, end - start);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + start), "r"((unsigned) take) : "memory");
+#else
+        (void) base; (void) start; (void) take;
 #endif
     }
 }
@@ -835,56 +837,8 @@ __global__ void __launch_bounds__(kThreads) post_attn_kernel(PostAttn a) {
     norm_out(mixed, nw, a.eps, nullptr, a.xh, a.xh_bf16, a.norm_out, r, red);
 }
 
-// Block (row, 256 channels), a thread a channel: the experts' weighted sums of this row and the rows before it in the
-// window that its convolution reads, the ring for the positions before the window, plus the residual; the ring takes
-// this row's sum. A layer whose experts are not the tile formats (a Q8_0 one in an NVFP4 pack) finishes here, its rows
-// written by native_expert_grouped.
-__global__ void __launch_bounds__(256) moe_finish_kernel(MoeFinish a) {
-    const int r = blockIdx.x;
-    const int c = blockIdx.y * 256 + threadIdx.x;
-    // a batch window's row: its conversation's ring, and its rows of the window from its segment's first
-    const bk::WindowSegs& at = seg_table(a.seg);
-    const int sk = bk::seg_of(at, r), first = at.n > 0 ? at.row0[sk] : 0;
-    float* const ring = at.n > 0 ? a.seg.c[sk].m_ring : a.ring;
-    float taps[kConv];   // read while the kernel before finishes
-#pragma unroll
-    for (int j = 0; j < kConv; ++j) taps[j] = a.taps[c * kConv + (kConv - 1 - j)];
-    if (threadIdx.x < kConv - 1) {   // the block's ring entries of the three positions before this row into L2
-        const int pj = a.pos[r] - 1 - (int) threadIdx.x;
-        if (pj >= 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900   // no bulk prefetch below 9.0: a line at a time
-            for (int q = 0; q < 256 * 4; q += 128)
-                asm volatile("prefetch.global.L2 [%0];" ::"l"((const char*) (ring + (size_t) (pj % kConvRing) * kWidth + blockIdx.y * 256) + q));
-#endif
-        }
-    }
-    bk::pdl_wait();
-    bk::pdl_launch_dependents();
-    {
-        float acc = 0.f, x0 = 0.f;
-#pragma unroll
-        for (int j = 0; j < kConv; ++j) {
-            float x;
-            if (r - j >= first) {
-                x = 0.f;
-                for (int s = 0; s < a.k; ++s) x = fmaf(a.w[(r - j) * a.k + s], a.rows[((size_t) (r - j) * a.k + s) * kWidth + c], x);
-            } else {
-                const int p = a.pos[r] - j;
-                x = p < 0 ? 0.f : ring[(size_t) (p % kConvRing) * kWidth + c];
-            }
-            if (j == 0) x0 = x;
-            acc = fmaf(taps[j], x, acc);
-        }
-        const size_t i = (size_t) r * kWidth + c;
-        const float y = __fmul_rn(acc + x0, rsqrtf((float) kConv + 1.f)) + a.resid[i];
-        a.out[i] = y;
-        if (a.tap) a.tap[i] = y;
-        ring[(size_t) (a.pos[r] % kConvRing) * kWidth + c] = x0;
-    }
-}
-
 void check_rows(int rows, const char* what) {
-    if (rows > kBatchRows) throw std::runtime_error(std::string("inkling2 ") + what + ": more rows than a batch window");
+    if (rows > kBatchRows) basalt::throw_runtime("inkling2 %s: more rows than a batch window", what);
 }
 
 }  // namespace
@@ -893,7 +847,7 @@ void mix_norm(const MixNorm& a, int n_out, int rows, void* stream) {
     if (rows <= 0) return;
     check_rows(rows, "mix_norm");
     if (a.st.n < 1 || a.st.n > kMaxMix || n_out < 1 || (!a.mix_out && n_out > 3))
-        throw std::runtime_error("inkling2 mix_norm: states or outputs");
+        basalt::throw_runtime("inkling2 mix_norm: states or outputs");
     bk::launch_pdl(mix_norm_kernel, dim3((unsigned) (rows + (a.kv_k ? 1 : 0)), (unsigned) n_out), dim3(kThreads), 0, (cudaStream_t) stream,
                    a);
     check("mix_norm");
@@ -906,7 +860,7 @@ size_t ctrl_scratch_floats(int rank) {
 void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
     if (rows <= 0) return;
     check_rows(rows, "controllers");
-    if (streams < 1 || streams > kMaxStreams || a.rank <= 0 || a.rank % 16) throw std::runtime_error("inkling2 controllers: streams or rank");
+    if (streams < 1 || streams > kMaxStreams || a.rank <= 0 || a.rank % 16) basalt::throw_runtime("inkling2 controllers: streams or rank");
     cudaStream_t s = (cudaStream_t) stream;
     const unsigned z = (unsigned) ((rows + kDecodeRows - 1) / kDecodeRows);
     const int up_rows = std::min(rows, kDecodeRows);
@@ -923,7 +877,7 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
             cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
             set_dev = dev;
         }
-        if (a.rank % O) throw std::runtime_error("inkling2 controllers: rank");
+        if (a.rank % O) basalt::throw_runtime("inkling2 controllers: rank");
         bk::launch_pdl(k, dim3((unsigned) (a.rank / O), (unsigned) streams, (unsigned) ((rows + RM - 1) / RM)), dim3(kDownWarps * 32), sm, s, a, rows);
     } else if (rows >= 9) bk::launch_pdl(ctrl_down_kernel<2, kDecodeRows>, dim3((unsigned) a.rank / 2, (unsigned) streams, z), dim3(kDownWarps * 32), 0, s, a, rows);
     else if (rows >= 5) bk::launch_pdl(ctrl_down_kernel<2, 8>, dim3((unsigned) a.rank / 2, (unsigned) streams, 1u), dim3(kDownWarps * 32), 0, s, a, rows);
@@ -947,16 +901,9 @@ void decode_prepare(const AttnPrep& a, int rows, void* stream) {
 void post_attn(const PostAttn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_rows(rows, "post_attn");
-    if (a.n_blocks + (a.boundary ? 1 : 0) + 1 > kMaxMix) throw std::runtime_error("inkling2 post_attn: blocks");
+    if (a.n_blocks + (a.boundary ? 1 : 0) + 1 > kMaxMix) basalt::throw_runtime("inkling2 post_attn: blocks");
     bk::launch_pdl(post_attn_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
     check("post_attn");
-}
-
-void moe_finish(const MoeFinish& a, int rows, void* stream) {
-    if (rows <= 0) return;
-    check_rows(rows, "moe_finish");
-    bk::launch_pdl(moe_finish_kernel, dim3((unsigned) rows, kWidth / 256), dim3(256), 0, (cudaStream_t) stream, a);
-    check("moe_finish");
 }
 
 }  // namespace basalt::models::inkling2

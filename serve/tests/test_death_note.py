@@ -13,12 +13,6 @@ from serve.engine.process import ProcessEngine
 from serve.server import engine_echo
 from serve.service import Service
 
-# The engine's return code is negative when a signal ended it. Windows has no SIGKILL (its Signals table has no 9), so
-# the case is exercised with the signal that does exist there and the expected name is read from the same table the
-# server names it from - the contract is "a negative code names the signal", on every platform.
-KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
-KILL_NAME = signal.Signals(KILL_SIGNAL).name
-
 
 def note(log: str, rc, last_err: str = "") -> str:
     with tempfile.TemporaryDirectory() as d:
@@ -30,10 +24,13 @@ def note(log: str, rc, last_err: str = "") -> str:
         return ProcessEngine.death_note(fake)
 
 
+KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
+
+
 class DeathNote(unittest.TestCase):
     def test_signal_and_last_error_line(self):
         got = note("basalt load: ready\nbasalt serve: error: GPU watchdog fired\nbasalt serve: bye\n", -int(KILL_SIGNAL))
-        self.assertIn(f"killed by {KILL_NAME}", got)
+        self.assertIn(f"killed by {KILL_SIGNAL.name}", got)
         self.assertIn("basalt serve: error: GPU watchdog fired", got)
 
     def test_exit_code_and_last_error_line(self):
@@ -61,7 +58,7 @@ class DeathNote(unittest.TestCase):
 
     def test_no_error_line_says_so_and_does_not_guess(self):
         got = note("basalt serve: ready\n", -int(KILL_SIGNAL))
-        self.assertIn(f"killed by {KILL_NAME}", got)
+        self.assertIn(f"killed by {KILL_SIGNAL.name}", got)
         self.assertIn("last log line: basalt serve: ready", got)
         self.assertNotIn("RAM", got)
 
@@ -135,7 +132,6 @@ class DeathNote(unittest.TestCase):
         svc.stopping = SimpleNamespace(is_set=lambda: False)
         svc.before_load = None
         svc.min_free_vram_mib = 0
-        svc.min_free_ram_mib = 0
         svc.booting = False
         svc.start_tries = 1
         svc.vram_reserve = None

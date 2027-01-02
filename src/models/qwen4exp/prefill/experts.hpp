@@ -15,6 +15,7 @@
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <vector>
+#include <string>
 #include <future>
 
 namespace basalt::prefill {
@@ -26,10 +27,14 @@ struct Prefill::Run::Chunk::Experts {
     bool execute();
     bool fused();
     bool fp4_fused();
+#if BASALT_CUDA_CC >= 80 && BASALT_CUDA_CC < 100
+    bool resident_fp4();
+#endif
+    bool mx8_flat();
     bool finish();
-    void wait_issued(size_t k) { chunk.wait_issued(k); }
+    bool wait_issued(size_t k) { return chunk.wait_issued(k); }
     void give_back(size_t upto) { chunk.give_back(upto); }
-    void copy_ahead(int64_t L) { chunk.copy_ahead(L); }
+    bool copy_ahead(int64_t L) { return chunk.copy_ahead(L); }
     const uint8_t* remote_blob(int64_t l, int32_t e) { return chunk.remote_blob(l,e); }
     Chunk& chunk;
     decltype(Chunk::run)& run = chunk.run;
@@ -71,6 +76,8 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::seq)& seq = chunk.seq;
     decltype(Chunk::seq_start)& seq_start = chunk.seq_start;
     decltype(Chunk::consumed)& consumed = chunk.consumed;
+    decltype(Chunk::a_consumed)& a_consumed = chunk.a_consumed;
+    decltype(Chunk::a_stop)& a_stop = chunk.a_stop;
     decltype(Chunk::iss_ms)& iss_ms = chunk.iss_ms;
     decltype(Chunk::iss_streamed)& iss_streamed = chunk.iss_streamed;
     decltype(Chunk::iss_dma)& iss_dma = chunk.iss_dma;
@@ -80,6 +87,7 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::ahead_n)& ahead_n = chunk.ahead_n;
     decltype(Chunk::guess_for)& guess_for = chunk.guess_for;
     decltype(Chunk::normed)& normed = chunk.normed;
+    decltype(Chunk::cur_step)& cur_step = chunk.cur_step;
     int64_t l;
     // The Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
@@ -89,23 +97,36 @@ struct Prefill::Run::Chunk::Experts {
     // keep MMQ.  A native pack's layer takes the native kernels
     // (moe_fused_iq.hpp) where they cover its two formats, else MMQ (or the FP16 path: IQ1_M).
     const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
-    const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l] != 0;
-    const bool fitq_l = mmq_plan().any && mmq_plan().layer[(size_t) l] == 2;
+    const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
     const int mmq_ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;   // the up rows' type
-    // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
-    // Ada fork: no card of this build has the FP4 block-scaled tensor cores (12.0+), so the FP4 prompt
-    // read never qualifies; the MMQ and grouped paths below serve every NVFP4 pack.
-    const bool fp4_l = false;
-    const bool fused_nat = !fitq_l && use_mmq && stream_all && lay.native && fused::native_supported(mmq_gt, mmq_dt, mmq_ut);
-    const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
+    mmq::SwigluForm scale_form() const {
+        mmq::SwigluForm form;
+        form.scale_gu = mmq_gt == GGML_TYPE_NVFP4;
+        form.scale_down = mmq_dt == GGML_TYPE_NVFP4;
+        return form;
+    }
+    // NVFP4 experts: read in place from the blobs, on the FP4 block-scaled tensor cores or, on sm_89, as FP16 products a
+    // group at a time and FP8 ones for the streamed walk's flat batches
+    const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
+                       lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
+    // (the fused int8 kernels keep no FP32 input of the down product: a run whose adapter needs it takes MMQ)
+    const bool fused_nat = use_mmq && stream_all && !chunk.expert_steps && lay.native &&
+                           fused::native_supported(mmq_gt, mmq_dt, mmq_ut, lay.fmt[(size_t) l].n_embd,
+                                                   lay.fmt[(size_t) l].n_ff);
+    const bool fused_l = (use_mmq && stream_all && !lay.native && !chunk.expert_steps && fused::enabled()) || fused_nat;
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
     const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
                              fp4_fused_layout((size_t) m.T, m.src != nullptr);
+    // MXFP8 experts: the FP8 block-scaled tensor cores at every chunk size, read in place from the blobs
+    // (expert_mx8.cpp); the streamed walk's layers grouped on the GPU with no host sync, like the flat NVFP4 path
+    const bool mx8_l = mmq_plan().mx8_any && mmq_plan().mx8[(size_t) l];
+    const bool mx8_flat_l = mx8_l && stream_all && !ppc && fused::built();
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
-    // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
-    // reads on_cpu, so the future (which waits for the thread) is declared after it
+    const float* peer_acc = nullptr;      // non-null when PeerShare::Reduce wrote [T, N] sum into Dm
+    int32_t peer_lo = 0, peer_hi = 0;     // [peer_lo, peer_hi): slot range covered by peer_acc
+    // CPU results form the last rows_cpu rows of Dm.
     std::vector<char> on_cpu;
     std::future<bool> cpu_fut;
     int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0;
@@ -115,27 +136,24 @@ struct Prefill::Run::Chunk::Experts::Group {
     Group(Experts& experts) : experts(experts) {}
     bool execute();
     bool group();
-    bool cpu_download(int64_t rows);
     void cpu_select();
     bool cpu_start();
-    void prepare_products();
+    bool prepare_products();
     bool peer_experts();
     bool start_staging();
     const uint8_t* other_card(int32_t e);
     bool stage_one(size_t j);
-    void fp4_flush();
-    void fitq_flush();
-    void wait_copies();
-    void release_copies();
-    void flush();
+    bool fp4_flush();
+    bool mx8_flush();
+    bool flush();
     bool compute(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp4(size_t j, const uint8_t* blob_dev, int slot);
-    bool compute_fitq_mmq(size_t j, const uint8_t* blob_dev, int slot);
+    bool compute_mx8(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mmq(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
     const uint8_t* resident_blob(size_t j);
     bool walk();
-    void wait_issued(size_t k) { experts.wait_issued(k); }
+    bool wait_issued(size_t k) { return experts.wait_issued(k); }
     void give_back(size_t upto) { experts.give_back(upto); }
     const uint8_t* remote_blob(int64_t l, int32_t e) { return experts.remote_blob(l,e); }
     Experts& experts;
@@ -178,6 +196,8 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::seq)& seq = experts.seq;
     decltype(Experts::seq_start)& seq_start = experts.seq_start;
     decltype(Experts::consumed)& consumed = experts.consumed;
+    decltype(Experts::a_consumed)& a_consumed = experts.a_consumed;
+    decltype(Experts::a_stop)& a_stop = experts.a_stop;
     decltype(Experts::iss_ms)& iss_ms = experts.iss_ms;
     decltype(Experts::iss_streamed)& iss_streamed = experts.iss_streamed;
     decltype(Experts::iss_dma)& iss_dma = experts.iss_dma;
@@ -187,18 +207,22 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::ahead_n)& ahead_n = experts.ahead_n;
     decltype(Experts::guess_for)& guess_for = experts.guess_for;
     decltype(Experts::normed)& normed = experts.normed;
+    decltype(Experts::cur_step)& cur_step = experts.cur_step;
     decltype(Experts::chunk)& chunk = experts.chunk;
     decltype(Experts::l)& l = experts.l;
     decltype(Experts::lay)& lay = experts.lay;
     decltype(Experts::use_mmq)& use_mmq = experts.use_mmq;
-    decltype(Experts::fitq_l)& fitq_l = experts.fitq_l;
     decltype(Experts::mmq_gt)& mmq_gt = experts.mmq_gt;
     decltype(Experts::mmq_dt)& mmq_dt = experts.mmq_dt;
     decltype(Experts::mmq_ut)& mmq_ut = experts.mmq_ut;
     decltype(Experts::fp4_l)& fp4_l = experts.fp4_l;
+    decltype(Experts::mx8_l)& mx8_l = experts.mx8_l;
     decltype(Experts::fused_nat)& fused_nat = experts.fused_nat;
     decltype(Experts::fused_l)& fused_l = experts.fused_l;
     decltype(Experts::peer_now)& peer_now = experts.peer_now;
+    decltype(Experts::peer_acc)& peer_acc = experts.peer_acc;
+    decltype(Experts::peer_lo)& peer_lo = experts.peer_lo;
+    decltype(Experts::peer_hi)& peer_hi = experts.peer_hi;
     decltype(Experts::on_cpu)& on_cpu = experts.on_cpu;
     decltype(Experts::cpu_fut)& cpu_fut = experts.cpu_fut;
     decltype(Experts::rows_cpu)& rows_cpu = experts.rows_cpu;
@@ -209,38 +233,40 @@ struct Prefill::Run::Chunk::Experts::Group {
     int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
     int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
     int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
-    const bool cpu_maybe = owner.cpu_pool_ != nullptr && m.cpu_share_now > 0 && !stream_all && m.src != nullptr && lay.native &&
+    const bool cpu_maybe = owner.cpu_pool_ != nullptr && !chunk.expert_steps && !stream_all && m.tp_sync == nullptr && m.src != nullptr && lay.native &&
                            owner.next_ == nullptr && owner.stage_lb_ == 0;
-    const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l] != 0;
+    const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     std::vector<char> on_peer;
     int64_t rows_local = T * K, rows_peer = 0;
+    bool peer_reduce = false;
     std::vector<int32_t> order, order_peer;
     // a gate/up slot (gate rows, then up rows) and the gate's bytes in it; mmq_gub - mmq_gb or less are the up's
-    const size_t mmq_gub = (use_mmq && !fitq_l) ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, FF, N) : 0;
-    const size_t mmq_gb = (use_mmq && !fitq_l) ? mmq::matrix_bytes(mmq_gt, FF, N) : 0,
-                 mmq_ub = (use_mmq && !fitq_l) ? mmq::matrix_bytes(mmq_ut, FF, N) : 0;
-    const size_t mmq_db = (use_mmq && !fitq_l) ? mmq::matrix_bytes(mmq_dt, N, FF) : 0;
+    const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, FF, N) : 0;
+    const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, FF, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, FF, N) : 0;
+    const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, FF) : 0;
     int stage_next = 0;
     std::vector<int> stage_of, job_of;
     Chunk::StagerDone stager_done{nullptr};
-    // A routed walk holds at most one group plus its lookahead in STAGE. The streamed
-    // walk may flush a partial group to give a hole back to the asynchronous issuer.
-    const bool group_gather = use_mmq && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
-    // Direct products keep their ring slots until down, so use them only in the bounded
-    // routed walk. No weights from a mixed-format gate/up or a padded last tile.
-    const bool direct = group_gather && !stream_all && !fitq_l && !fp4_l && mmq_gt == mmq_ut &&
-                        !lay.fmt[(size_t) l].tail && lay.fmt[(size_t) l].up_off == mmq_gb &&
-                        mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_dt, FF) == 0;
+    // In the streamed walk an MMQ group is gathered in ONE launch, after ONE wait on its last
+    // streamed copy (the copy stream is in order), and its ring slots are released by ONE event.  A
+    // wait and a record per expert would put a GPU bubble each on the compute stream.  The same bytes into the same group slots.  A ring
+    // entry the routing skipped inside an open group first gathers what the group holds so far
+    // (`flush`), so no more than a group's entries are ever held back from the issuer.
+    const bool group_gather = stream_all && use_mmq && lay.native &&
+                              MMQ_GROUP <= mmq::kGatherGroupMax;
+    // The staged and resident walk's MMQ groups read their experts in place, through a table of matrix pointers
+    // (mmq::point_group), where no product reads a byte past a matrix's last row; a slot of the staging ring is given
+    // back after the group's down product.
+    const bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+                          mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
+                          mmq::read_past_bytes(mmq_dt, FF) == 0;
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
     int gg_nslots = 0;   // ring slots gathered by the next flush
-    // the FP4 / FITQ-MMQ path's open group: its experts' blobs (read in place)
+    // the FP4 (and MXFP8) path's open group: its experts' blobs (read in place until the down product is done)
     const uint8_t* fp4_blob[MMQ_GROUP];
     size_t fp4_j0 = 0;
     int fp4_n = 0;
-    const uint8_t* fitq_blob[MMQ_GROUP];
-    size_t fitq_j0 = 0;
-    int fitq_n = 0;
 };
 
 }  // namespace basalt::prefill

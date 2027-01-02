@@ -22,6 +22,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from serve.local import Problem
 from serve.local.catalog import RUNNERS
+from tools.model_file import HEADER_BYTES, ModelFile, ModelHeader
 
 EXAMPLES = [
     dict(repo='EleutherAI/pythia-14m', revision='cf967c0a9a04383db6f7b1108d86b2962634b4ac',
@@ -196,10 +197,43 @@ def _choice(name):
     return not match or (match[3].lower() == 'gguf' and int(match[1]) == 1)
 
 
+def _basalt_files(info, entries, prefix):
+    first = _file(entries, info['artifact'])
+    if first['size'] < HEADER_BYTES:
+        raise _invalid('Truncated Basalt header')
+
+    def read(start, count):
+        end = start + count - 1
+        with _open(_url(info, first), start, end) as response:
+            if response.status != 206 or response.headers.get('Content-Range') != f"bytes {start}-{end}/{first['size']}":
+                raise Problem('integrity_error', 'Unexpected Basalt metadata range')
+            data = _read(response, count + 1)
+        if len(data) != count:
+            raise Problem('integrity_error', 'Unexpected Basalt metadata size')
+        return data
+
+    # The preview never fetches tensor data. Bind it to the hash-checked first file before fetching siblings.
+    head = read(0, HEADER_BYTES)
+    try:
+        header = ModelHeader(first['name'].rsplit('/', 1)[-1], head, first['size'], read)
+        header.check_layout()
+    except Problem:
+        raise
+    except (ValueError, RecursionError):
+        raise _invalid('Invalid Basalt header or companion manifest; select the first part') from None
+    info['header_sha256'] = hashlib.sha256(head).hexdigest()
+    files = [first] + [_file(entries, prefix + name) for name in header.parts[1:]]
+    if any(file['size'] != size for file, size in zip(files, header.part_bytes)):
+        raise Problem('integrity_error', 'Basalt part size differs from pinned Hub metadata')
+    return files
+
+
 def _files(info, entries):
     artifact = info['artifact']
     prefix = artifact.rpartition('/')[0]
     prefix = prefix + '/' if prefix else ''
+    if info['format'] == 'basalt':
+        return _basalt_files(info, entries, prefix)
     names = [artifact]
     if match := _SPLIT.search(artifact):
         count = int(match[2])
@@ -224,7 +258,7 @@ def _files(info, entries):
 
 
 def describe(repo: str, revision: str, artifact: str | None = None) -> dict:
-    """Resolve a mutable ref once. Selection may read a bounded index but never weight data."""
+    """Resolve a mutable ref once. Selection may read bounded indexes and headers but never weight data."""
     if not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}', repo):
         raise _invalid('Expected owner/repository, not a URL')
     if not isinstance(revision, str) or not re.fullmatch(r'[A-Za-z0-9_+./-]{1,200}', revision) or not _safe(revision):
@@ -296,12 +330,28 @@ def _check(cancel):
         raise Problem('cancelled', 'Download cancelled; repeat with the same commit to resume')
 
 
-def _regular(path):
+def _snapshot_stat(path):
     try:
         st = path.lstat()
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or path.is_junction():
+    if stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise _invalid('Unsafe snapshot link or reparse point')
+    return st
+
+
+def _directory(path):
+    st = _snapshot_stat(path)
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise _invalid('Unsafe snapshot directory')
+    return st is not None
+
+
+def _regular(path):
+    st = _snapshot_stat(path)
+    if st is None:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         raise _invalid('Unsafe snapshot file')
     return st.st_size
 
@@ -455,18 +505,23 @@ def download(info: dict, root: Path, progress: Callable[[int, int], None], cance
     artifact = info.get('artifact')
     if not _safe(artifact) or not info.get('files') or not all(_safe(f['name']) for f in info['files']):
         raise _invalid('Choose an explicit Hub artifact first')
+    files = {f['name'].rsplit('/', 1)[-1]: f for f in info['files']}
+    if (info['files'][0]['name'] != artifact or len({n.casefold() for n in files}) != len(info['files'])
+            or any(f['name'].rpartition('/')[0] != artifact.rpartition('/')[0] for f in files.values())):
+        raise _invalid('Expected distinct sibling files')
     _check(cancel)
     key = hashlib.sha256(json.dumps([info['repo'], info['sha'], artifact]).encode()).hexdigest()[:32]
     final = root / key
     try:
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for parent in reversed(root.parents):
+            _directory(parent)
+        if not _directory(root):
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with _lock(root / f'.{key}.lock'):
-            published = final.exists()
+            published = _directory(final)
             folder = final if published else root / f'.{key}.partial'
-            if folder.is_symlink() or folder.is_junction() or final.is_symlink():
-                raise _invalid('Unsafe snapshot directory')
-            folder.mkdir(mode=0o700, exist_ok=True)
-            files = {f['name'].rsplit('/', 1)[-1]: f for f in info['files']}
+            if not published and not _directory(folder):
+                folder.mkdir(mode=0o700)
             if any(p.name not in files for p in folder.iterdir()):
                 raise _invalid('Unexpected file in snapshot; choose a clean destination')
             offsets = {}
@@ -482,8 +537,29 @@ def download(info: dict, root: Path, progress: Callable[[int, int], None], cance
             done = 0
             for name, file in files.items():
                 progress(done + offsets[name], info['size'])
-                _transfer(info, file, folder / name, offsets[name], done, progress, cancel, published)
+                path = folder / name
+                _directory(folder)
+                if (_regular(path) or 0) != offsets[name]:
+                    raise Problem('integrity_error', 'Snapshot changed during download')
+                _transfer(info, file, path, offsets[name], done, progress, cancel, published)
+                if info['format'] == 'basalt' and not done:
+                    with path.open('rb') as stream:
+                        if hashlib.sha256(stream.read(HEADER_BYTES)).hexdigest() != info['header_sha256']:
+                            raise Problem('integrity_error', 'Basalt header differs from pinned preview')
                 done += file['size']
+            _check(cancel)
+            _directory(folder)
+            if ({p.name for p in folder.iterdir()} != files.keys()
+                    or any(_regular(folder / n) != file['size'] for n, file in files.items())):
+                raise Problem('integrity_error', 'Snapshot changed during download')
+            if info['format'] == 'basalt':
+                try:
+                    ModelFile(str(folder / artifact.rsplit('/', 1)[-1]),
+                              snapshot={n: f['size'] for n, f in files.items()}, check=lambda: _check(cancel))
+                except Problem:
+                    raise
+                except (ValueError, RecursionError):
+                    raise Problem('integrity_error', 'Basalt snapshot has invalid parts or section hashes') from None
             _check(cancel)
             if not published:
                 folder.rename(final)

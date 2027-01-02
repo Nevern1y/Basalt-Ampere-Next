@@ -7,6 +7,8 @@
 // the 64-slot figures and a fixed margin is what left an 8 GB card a few dozen MiB short of a context it used to load.
 #pragma once
 
+#include "basalt/model/batch_rows.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -17,10 +19,11 @@ constexpr uint64_t kPlanMiB = 1ull << 20;
 /// A batched window's rows at 64 slots (kBatchRows), and a lone slot's window (kDecodeRows, kWindowRows).
 constexpr int kPlanBatchRows = 320;
 constexpr int kPlanSlotRows = 16;
-/// What every run shares: the prompt path's carve, MMQ's books and the kernels' modules (the reserve 0.5.7 kept).
-constexpr uint64_t kSharedFixedMiB = 768;
-/// The batch-width scratch above it at kPlanBatchRows rows (the zero-spill slab and the window buffers, #703).
-constexpr uint64_t kSharedBatchSlabMiB = 128;
+/// What every run shares beside prompt_bytes: MMQ's books, kernel modules, fixed scratch and allocator rounding.
+constexpr uint64_t kSharedFixedMiB = 160;
+/// The row-proportional Shared::alloc_scratch and batch-width slab at kPlanBatchRows rows (summing with
+/// kSharedFixedMiB to 896 MiB at full batch width).
+constexpr uint64_t kSharedBatchSlabMiB = 736;
 /// The VMM margin: the tables and maps for what VMM backs, plus the driver's rounding. 2% of the mapped bytes over the
 /// base, never above the maximum.
 constexpr uint64_t kVmmMarginBaseMiB = 16;
@@ -52,10 +55,9 @@ inline uint64_t image_lend_keep(uint64_t held, uint64_t room0, uint64_t clamp) {
 /// The clamp: the fixed image keep beside --vram-reserve-mib, the elastic keep `keep` without it.
 inline uint64_t image_lend_clamp(bool reserve_given, uint64_t keep) { return reserve_given ? kImageLendKeepMiB * kPlanMiB : keep; }
 
-/// The widest window a run's slots share: a lone slot runs its own window, several pack up to the batch width.
-inline int plan_batch_rows(int sessions) {
-    return sessions > 1 ? std::min(kPlanBatchRows, sessions * kPlanSlotRows) : kPlanSlotRows;
-}
+/// The widest window a run's slots share (model::batch_window_rows): a lone slot runs its own window, several pack up to
+/// the batch width.
+constexpr int plan_batch_rows(int sessions) { return model::batch_window_rows(sessions, kPlanSlotRows, kPlanBatchRows); }
 
 /// The batch-width part of the shared charge: it scales with the rows a window can hold.
 inline uint64_t shared_batch_slab(int sessions) {
@@ -66,6 +68,11 @@ inline uint64_t shared_batch_slab(int sessions) {
 inline uint64_t vmm_margin(uint64_t mapped) {
     const uint64_t scaled = kVmmMarginBaseMiB * kPlanMiB + mapped / kVmmMarginDivisor;
     return std::min(kVmmMarginMaxMiB * kPlanMiB, scaled);
+}
+
+/// A rejected placement gives back its measured shortfall plus the existing mapping margin, net of shared staging.
+inline uint64_t retry_spill_need(uint64_t full, uint64_t device, uint64_t shortfall, uint64_t pool) {
+    return full - device + shortfall + vmm_margin(pool);
 }
 
 /// The largest context at most `want` on `step`'s grid whose pool and VMM margin fit in `room` (0: none does). `pool_at`

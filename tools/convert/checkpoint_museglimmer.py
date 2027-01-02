@@ -111,7 +111,7 @@ class Checkpoint(C.Checkpoint):
 class Geometry:
     """The text model's shape from config.json, checked against what the engine runs."""
 
-    def __init__(self, ck: Checkpoint):
+    def __init__(self, ck: Checkpoint, exl3=False):
         c, tc = ck.config, ck.text
         if c.get("model_type") != "muse_glimmer" or tc.get("model_type") != "muse_glimmer_text":
             raise S.ConvertError(f"config.json: model_type {c.get('model_type')} / {tc.get('model_type')}, expected "
@@ -152,7 +152,8 @@ class Geometry:
         self.context = int(tc["max_position_embeddings"])
         q = c.get("quantization_config") or {}
         self.mx8 = not q                 # BF16 weights: the text matrices are rounded to MXFP8 here
-        if self.mx8:
+        self.exl3 = exl3
+        if self.mx8 or exl3:
             return
         if q.get("quant_method") != "modelopt" or q.get("quant_algo") != "MIXED_PRECISION":
             raise S.ConvertError("config.json: not Model Optimizer's MIXED_PRECISION export (the NVFP4 release)")
@@ -334,6 +335,8 @@ def tower(ck: Checkpoint, g: Geometry, vck: Checkpoint | None) -> Checkpoint | N
     """The checkpoint the pack's vision tower is taken from: the NVFP4 release's own; for a BF16 checkpoint the release
     given with --vision-from (checked to be the same tower for the same text width), else none: a BF16 tower is not
     rounded here."""
+    if g.exl3:
+        return None
     if not g.mx8:
         if vck is not None:
             raise S.ConvertError("--vision-from goes with a BF16 checkpoint; the NVFP4 release carries its own tower")
@@ -392,7 +395,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None, vck: Checkpoint | 
         A + "final_logit_softcapping": C.f32(g.softcap),
         A + "image_token_id": int(c["image_token_id"]),
         A + "video_token_id": int(c["video_token_id"]),
-        "general.file_type": TYPE_ID["MXFP8" if g.mx8 else "NVFP4_PLANES"],
+        **({} if g.exl3 else {"general.file_type": TYPE_ID["MXFP8" if g.mx8 else "NVFP4_PLANES"]}),
         "general.quantization_version": 2,
     })
     if dg is not None:
@@ -418,12 +421,77 @@ def build(a, Job, fingerprint, die) -> None:
         kv = model_kv(ck, g, name, plan.dg, vck)
     except S.ConvertError as e:
         die(str(e))
+    items = [(it[0], it[1], TYPE_ID[it[1]], it[2], Plan.type_bytes(it[1], it[2]),
+              lambda it=it: plan.tensor_bytes(it), it[4]) for it in plan.items]
+    write_pack(a, Job, die, kv, items,
+               lambda tens: meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck))
+
+
+def write_pack(a, Job, die, kv, items, metadata, *, dry_writer=None) -> None:
+    """Write a pack of `items` (name, type name, type id, shape, bytes, a function giving the data, how it was made);
+    `metadata` makes the pack's meta from the tensor table.  museglimmer_gguf.py writes through this too."""
+    import tokenizer
+    out = pathlib.Path(a.out)
+    partial, w = (None, dry_writer) if dry_writer is not None else S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tokenizer.extract_metadata(kv, pathlib.Path(tmp))
+            print("writing sections:", flush=True)
+            for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
+                job.file(f"tokenizer/{p.name}", p)
+            t = time.time()
+            offs = w.add_parts("gguf", [fn() for _, _, _, _, _, fn, _ in items], TENSOR_ALIGN)
+            job._report("gguf", w.entries[-1][2], time.time() - t)
+            tens = {}
+            for (name_, type_name, tid, ne, size, _, how), off in zip(items, offs):
+                tens[name_] = {"type": type_name, "type_id": tid, "shape": [int(x) for x in ne],
+                               "bytes": size, "offset": off, "how": how}
+            meta = metadata(tens)
+            job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    except S.ConvertError as e:
+        die(str(e))
+    finally:
+        if not ok and partial is not None:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
+    if dry_writer is not None:
+        print(f"dry run: {'section':<28} {'offset':>16} {'bytes':>16}")
+        for name, off, size, _ in w.entries:
+            print(f"         {name:<28} {off:>16} {size:>16}")
+        print(f"dry run: {len(w.entries)} sections, {w.pos} bytes -> {out}")
+        return
+    S.publish_pack(partial, out, a.force)
+    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
+def build(a, Job, fingerprint, die) -> None:
+    out = pathlib.Path(a.out)
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    try:
+        ck = Checkpoint(a.checkpoint)
+        g = Geometry(ck)
+        dck = Checkpoint(a.drafter, single=True) if D.present(a) else None
+        vck = Checkpoint(a.vision_from) if getattr(a, "vision_from", None) else None
+        plan = Plan(ck, g, dck, vck)
+        name = a.name or ("Muse Glimmer 1.5 30B MXFP8" if g.mx8 else "Muse Glimmer 1.5 30B NVFP4")
+        kv = model_kv(ck, g, name, plan.dg, vck)
+    except S.ConvertError as e:
+        die(str(e))
     items = []
-    for it in plan.items:
-        key, ty, shape, _, how, _ = it
-        items.append((key, ty, TYPE_ID[ty], list(map(int, shape)), Plan.type_bytes(ty, shape),
-                      lambda it=it: plan.tensor_bytes(it), how))
-    write_pack(a, Job, die, kv, items, lambda tens: meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck))
+    for item in plan.items:
+        name_, type_name, ne, _, how, _ = item
+        items.append((name_, type_name, TYPE_ID[type_name], ne, Plan.type_bytes(type_name, ne),
+                      lambda it=item: plan.tensor_bytes(it), how))
+    write_pack(a, Job, die, kv, items,
+               lambda tens: meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck))
 
 
 def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, dck=None, mx8=False, vck=None) -> dict:
@@ -472,43 +540,3 @@ def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, d
             meta["checkpoint"]["vision"] = vision
             meta["vision"] = V.record(vck, fingerprint)
     return meta
-
-
-def write_pack(a, Job, die, kv, items, meta_fn) -> None:
-    """Publish a checkpoint or GGUF plan, consuming one tensor (bytes or Stream) at a time."""
-    import tokenizer
-    out = pathlib.Path(a.out)
-    if out.exists() and not a.force:
-        die(f"{out} exists (use --force to overwrite)")
-    partial, w = S.stage_pack(out)
-    ok = False
-    try:
-        job = Job(w)
-        with tempfile.TemporaryDirectory() as tmp:
-            tokenizer.extract_metadata(kv, pathlib.Path(tmp))
-            print("writing sections:", flush=True)
-            for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
-                job.file(f"tokenizer/{p.name}", p)
-            t = time.time()
-            offs = w.add_parts("gguf", (read() for _, _, _, _, _, read, _ in items), TENSOR_ALIGN)
-            job._report("gguf", w.entries[-1][2], time.time() - t)
-            tens = {}
-            for (name_, type_name, type_id, shape_, size_, _read, how), off in zip(items, offs):
-                tens[name_] = {"type": type_name, "type_id": type_id,
-                               "shape": [int(x) for x in shape_], "bytes": size_,
-                               "offset": off, "how": how}
-            meta = meta_fn(tens)
-            job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        w.close()
-        ok = True
-    except S.ConvertError as e:
-        die(str(e))
-    finally:
-        if not ok:
-            try:
-                w.f.close()
-            except OSError:
-                pass
-            partial.unlink(missing_ok=True)
-    S.publish_pack(partial, out, a.force)
-    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")

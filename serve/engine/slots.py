@@ -1,13 +1,16 @@
-"""First-come admission to the batch slots (vLLM's FCFS: no request passes an older one)."""
+"""First-come admission to the batch slots among eligible requests."""
 from __future__ import annotations
 
 import itertools
+from collections.abc import Callable, Set
 
 class Waiter:
-    __slots__ = ("ticket",)
+    __slots__ = ("ticket", "pinned_session", "blocked")
 
-    def __init__(self, ticket: int):
+    def __init__(self, ticket: int, pinned_session: str | None, blocked: Callable[[], bool] | None = None):
         self.ticket = ticket
+        self.pinned_session = pinned_session
+        self.blocked = blocked
 
 
 class RoomWaiter:
@@ -19,15 +22,14 @@ class RoomWaiter:
 
 
 class AdmissionQueue:
-    """Requests waiting for a free slot, oldest first: the oldest takes the next free slot. All calls are made under the
-    caller's lock."""
+    """The oldest eligible request takes the next free slot. All calls are made under the caller's lock."""
 
     def __init__(self):
         self.waiters, self._tickets = [], itertools.count()
         self.room, self._arrivals = [], itertools.count()
 
-    def join(self) -> Waiter:
-        w = Waiter(next(self._tickets))
+    def join(self, pinned_session: str | None = None, blocked: Callable[[], bool] | None = None) -> Waiter:
+        w = Waiter(next(self._tickets), pinned_session, blocked)
         self.waiters.append(w)
         return w
 
@@ -35,9 +37,14 @@ class AdmissionQueue:
         if w in self.waiters:
             self.waiters.remove(w)
 
-    def may_go(self, w: Waiter) -> bool:
-        """Whether `w` may take a free slot now: it is the oldest waiter."""
-        return not self.waiters or self.waiters[0] is w
+    def may_go(self, w: Waiter, busy_sessions: Set[str] = frozenset()) -> bool:
+        """Waiters pinned to a busy session keep their place without blocking free slots, and so do those whose prompt
+        waits for a read that gave way. Recheck eligibility as cached prefix lengths change."""
+        if not self.waiters:
+            return True
+        first = next((waiter for waiter in self.waiters if waiter.pinned_session not in busy_sessions and
+                      not (waiter.blocked and waiter.blocked())), None)
+        return first is w
 
     def arrive(self) -> RoomWaiter:
         """A request's place for KV room, fixed for its life: older requests are served first."""

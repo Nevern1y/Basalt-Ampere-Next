@@ -55,7 +55,7 @@ GLOBAL_BF16 = {
 class DrafterGeometry:
     """The drafter's shape from its config.json, checked against the model's and against what the engine runs."""
 
-    def __init__(self, dck, ck):
+    def __init__(self, dck, ck, exl3=False):
         c = dck.config
         if c.get("architectures") != ["DFlash2DraftModel"]:
             raise S.ConvertError(f"{dck.dir}: not a DFlash2DraftModel")
@@ -86,12 +86,21 @@ class DrafterGeometry:
             raise S.ConvertError(f"{dck.dir}: only the non-causal sliding-window drafter is converted")
         if c.get("hidden_act", "silu") != "silu" or c.get("attention_bias", False):
             raise S.ConvertError(f"{dck.dir}: the engine runs SiLU and no attention bias")
-        if self.conv_kernel != 2 or self.h % self.conv_group:
+        if self.conv_kernel != 2 or self.conv_group < 1 or self.h % self.conv_group:
             raise S.ConvertError(f"{dck.dir}: the engine runs two-tap convolutions over whole groups")
         if not 0 <= self.mask < self.vocab or not 2 <= self.block <= 16:
             raise S.ConvertError(f"{dck.dir}: mask token {self.mask} or block {self.block} out of range")
         if not 1 <= self.top_k <= 64 or self.rank % 32 or not 0 < self.rank <= 1024:
             raise S.ConvertError(f"{dck.dir}: selector rank {self.rank} / top-k {self.top_k}")
+        if exl3:
+            if self.top_k != 16:
+                raise S.ConvertError(f"{dck.dir}: EXL3 DFlash requires selector_top_k=16")
+            if int(tc["num_hidden_layers"]) == 52 and (
+                    self.targets != [1, 13, 25, 37, 49] or self.layers != 5 or self.hd != 128 or
+                    (self.n_head, self.n_kv) != (32, 8) or self.ff != int(tc["intermediate_size"]) or
+                    self.rank != 256 or self.conv_group != 16 or self.window != 2048):
+                raise S.ConvertError(f"{dck.dir}: incompatible Glimmer 1.5 DFlash geometry or target layers")
+            return
         q = c.get("quantization_config") or {}
         if q.get("quant_method") != "modelopt" or q.get("quant_algo") != "W4A16_NVFP4" or int(q.get("group_size", 0)) != 16:
             raise S.ConvertError(f"{dck.dir}: not Model Optimizer's W4A16_NVFP4 export")

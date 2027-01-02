@@ -10,7 +10,7 @@
 // The projector is read in place from the model file's `vision/mmproj` section; nothing is copied out.
 //
 // Resident: prints "VIDEO on|off ..." (whether it reads video, video.hpp) and "READY <n_embd>", then per stdin line
-//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms> fit=WxH"  or  "ERR <message>"
 //   ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]
 //                                    ->  "OK <groups> <nx> <ny> <ms> <time,time,...>"  or  "ERR <message>"
 //   QUIT
@@ -19,7 +19,6 @@
 // its reply gives each group's time in seconds.
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +26,7 @@
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -34,6 +34,7 @@
 #include "basalt/vision/encoder_cuda.hpp"
 #endif
 #include "basalt/core/model_file.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "basalt/vision/mmproj.hpp"
@@ -44,16 +45,49 @@ namespace {
 
 using namespace basalt::vision;
 
-// "ENC <image> <out>": paths may contain spaces, so the image path ends at the last " " before the output path;
-// the server always writes paths without spaces, but a user calling the tool by hand might not
+// One ENC path: quoted with the server's \\ and \" escapes, or an unquoted run up to the next space.
+bool take_enc_path(std::string_view& rest, std::string& path) {
+    path.clear();
+    if (!rest.empty() && rest.front() == '"') {
+        rest.remove_prefix(1);
+        while (!rest.empty()) {
+            const char c = rest.front();
+            rest.remove_prefix(1);
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (rest.empty()) return false;
+                path.push_back(rest.front());
+                rest.remove_prefix(1);
+            } else {
+                path.push_back(c);
+            }
+        }
+        return false;
+    }
+    const size_t sp = rest.find(' ');
+    path.assign(rest.substr(0, sp));
+    rest.remove_prefix(sp == std::string_view::npos ? rest.size() : sp);
+    return !path.empty();
+}
+
+// "ENC <image> <out>": each path may be quoted (the server quotes one that contains a space, with \\ and \" escapes);
+// an unquoted image path ends at the last space before the output path, for a hand-written line.
 bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     if (line.rfind("ENC ", 0) != 0) return false;
-    const std::string rest = line.substr(4);
-    const size_t sp = rest.rfind(' ');
-    if (sp == std::string::npos || sp == 0) return false;
-    img = rest.substr(0, sp);
-    out = rest.substr(sp + 1);
-    return !img.empty() && !out.empty();
+    std::string_view rest(line);
+    rest.remove_prefix(4);
+    if (rest.find('"') == std::string_view::npos) {
+        const size_t sp = rest.rfind(' ');
+        if (sp == std::string_view::npos || sp == 0) return false;
+        img.assign(rest.substr(0, sp));
+        out.assign(rest.substr(sp + 1));
+        return !img.empty() && !out.empty();
+    }
+    if (!take_enc_path(rest, img)) return false;
+    while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+    if (!take_enc_path(rest, out)) return false;
+    while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+    return rest.empty() && !img.empty() && !out.empty();
 }
 
 const char* const kUsage =
@@ -103,7 +137,7 @@ int main(int argc, char** argv) {
     std::string err;
     Mmproj mp;
     basalt::core::ModelFile file;
-    if (!file.open(model, err) || file.range("vision/mmproj").empty()) {
+    if (!file.open(model, err, true) || file.range("vision/mmproj").empty()) {
         if (err.empty()) err = model + " has no vision/mmproj section";
         std::printf("ERR cannot load the vision encoder: %s\n", err.c_str());
         std::fflush(stdout);
@@ -180,6 +214,7 @@ int main(int argc, char** argv) {
             }
             std::vector<float> patches, out;
             patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
+            std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
             const int nx = v.canvas.w / 32, ny = v.canvas.h / 32, n = nx * ny;
             const size_t per = (size_t) n * 4 * 1536;
             FILE* o = std::fopen(out_path.c_str(), "wb");
@@ -205,11 +240,13 @@ int main(int argc, char** argv) {
         const bool read_ok = static_cast<bool>(f);
         f.close();   // the caller removes the input once it has the reply
         Image img;
-        if (!read_ok || bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err)) {
+        std::vector<uint8_t> alpha;
+        if (!read_ok || bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err, kMaxImagePixels, &alpha)) {
             std::printf("ERR cannot read the image %s\n", img_path.c_str());
             std::fflush(stdout);
             continue;
         }
+        over_white(img, alpha);
         const Size sz = fit_size(img.w, img.h, geo);
         std::vector<float> planar, patches, out;
         normalize_planar(to_canvas(img, sz), planar);
@@ -224,7 +261,7 @@ int main(int argc, char** argv) {
         std::fclose(o);
         if (!ok) { std::printf("ERR short write to %s\n", out_path.c_str()); std::fflush(stdout); continue; }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);
+        std::printf("OK %d %d %d %.0f fit=%dx%d\n", n, nx, ny, ms, sz.w, sz.h);
         std::fflush(stdout);
     }
     return 0;

@@ -2,20 +2,24 @@
 // wrapped the window layers' rings, at --kv int8, fp16 and nvfp4: the drafter still offers its block on the wrapped cache, the
 // saved state is running_bytes() long, restored it saves to the same bytes and decodes the same greedy tokens; filled to
 // within 12 positions of the context end, fewer than a drafter block, the drafter offers nothing and the last positions
-// still decode. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either; the
-// drafter's checks need a pack that carries it. The cases follow PierpaoloPernici's community port (its kv_state_test).
+// still decode. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either;
+// pass --split after the pack for the two-card hand-off, stop/resume and fp8 checks. The drafter checks need a pack
+// that carries it. --split-lookup additionally requires a two-card NVFP4 start with room for wide lookup.
+// The cases follow PierpaoloPernici's community port (its kv_state_test).
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/drafter.hpp"
+#include "models/museglimmer/model.hpp"
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
-#include "basalt/core/phase_budget.hpp"
-#include "basalt/spec/draft_policy.hpp"
-#include "models/museglimmer/model.hpp"
-#include "models/museglimmer/prompt.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/model/session_check.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -76,161 +80,203 @@ bool restore(model::ModelSession& s, const std::vector<uint8_t>& bytes, int64_t 
 
 int32_t token_at(int64_t i) { return 1000 + (int32_t) ((i * 7919) % 100000); }
 
-void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = false) {
+// After the rings have wrapped, compare the same prefix in blocks of 16 and as one split lookup, including replay.
+void split_lookup(model::ModelSession& s, int64_t at, const std::vector<uint8_t>& state, int vocab) {
+    constexpr int stride = kernels::kLogprobStride;
+    int32_t tokens[64], picks[64], ref[64];
+    for (int i = 0; i < 64; ++i) tokens[i] = token_at(at + i);
+    std::vector<float> logits((size_t) vocab * 64), row(vocab), lp(64 * stride), probs(64 * stride);
+    const auto read = [&](int start, int n, int32_t* out, float* scores) {
+        model::DecodeRequest r;
+        r.tokens = tokens + start, r.n_tokens = n, r.pos = at + start, r.row_tokens = out;
+        need(s.decode_window(r), "verify split rows");
+        need(s.row_logprobs(0, n, out, 1, scores), "read split logprobs");
+    };
+    const auto draft = [&](int32_t anchor) {
+        int32_t ids[16];
+        float conf[16];
+        int n = 0;
+        need(s.draft_begin(anchor, at + 64, 15), "draft after verification");
+        need(s.draft_end(ids, conf, 15, n, {}), "read draft after verification");
+        check(n == 15, "a full block after verification");
+        return std::vector<int32_t>(ids, ids + n);
+    };
+    check(restore(s, state, at), "restore before reference blocks");
+    for (int i = 0; i < 64; i += 16) {
+        read(i, 16, ref + i, lp.data() + i * stride);
+        for (int j = 0; j < 16; ++j) need(s.copy_logits(j, logits.data() + (size_t) (i + j) * vocab), "copy block logits");
+    }
+    const auto drafts = draft(ref[63]);
+    const auto next = greedy(s, ref[63], at + 64, 2);
+    for (int n : {17, 31, 32, 33, 48, 63, 64, 64}) {
+        check(restore(s, state, at), "restore before split lookup");
+        read(0, n, picks, probs.data());
+        int32_t last = -1;
+        need(s.resample_row(n - 1, nullptr, nullptr, last), "redraw last lookup row");
+        bool exact = last == ref[n - 1] && std::equal(picks, picks + n, ref);
+        for (int i = 0; i < n; ++i) {
+            need(s.copy_logits(i, row.data()), "copy split logits");
+            exact &= std::memcmp(row.data(), logits.data() + (size_t) i * vocab, row.size() * sizeof(float)) == 0;
+            exact &= std::memcmp(probs.data() + i * stride, lp.data() + i * stride, 4 * sizeof(float)) == 0;
+        }
+        if (n == 64) exact &= draft(picks[63]) == drafts && greedy(s, picks[63], at + n, 2) == next;
+        check(exact, "split lookup matches the regular blocks at width " + std::to_string(n));
+    }
+    check(restore(s, state, at), "restore after split lookup");
+}
+
+// Compare one pipelined read to the same grid one piece at a time. Stopping between chunks drains the hand-off.
+void split_read(model::ModelSession& s, const model::PrefillRequest& p, const models::museglimmer::MuseGlimmerModel& m) {
+    using models::museglimmer::kChunk;
+    const bool drafter = m.has_drafter();
+    // the first chunk's taps have to wait on the second card only where a draft can reach its rows
+    const bool taps = drafter && kChunk + models::museglimmer::draft_ring_cells(m.drafter().g) > p.n_tokens;
+    const bool ahead = models::museglimmer::split_ahead(m.pack(), m.cut(), taps);
+    const auto rings = save(s, p.n_tokens);
+    std::vector<core::ConversationKv> cells;
+    need(s.save_cells(cells, p.n_tokens), "save split cells");
+    const auto draft = [&] {
+        std::vector<int32_t> ids(15);
+        if (drafter) {
+            float conf[15]{};
+            int n = 0;
+            need(s.draft_begin(1000, p.n_tokens, 15), "split draft_begin");
+            need(s.draft_end(ids.data(), conf, 15, n, {}), "split draft_end");
+            check(n == 15, "full split draft block");
+        }
+        return ids;
+    };
+    const auto expected = draft();
+    const auto compare = [&] {
+        check(save(s, p.n_tokens) == rings, "identical split window rings");
+        std::vector<core::ConversationKv> got;
+        need(s.save_cells(got, p.n_tokens), "read split cells");
+        check(cells.size() == got.size() && std::equal(cells.begin(), cells.end(), got.begin(), [](const auto& a, const auto& b) {
+            return a.k == b.k && a.v == b.v;
+        }), "identical split global cells");
+        if (drafter) check(draft() == expected, "identical split drafts");
+    };
+    model::PrefillRequest q = p;
+    for (int i = 0; i < p.n_tokens; i += q.n_tokens) {
+        q.pos = i, q.tokens = p.tokens + i, q.n_tokens = std::min(kChunk, p.n_tokens - i);
+        need(s.prefill_chunk(q), "one chunk at a time");
+    }
+    compare();
+    // A session can resume inside a grid chunk. The first and last pieces are then both short.
+    q = p;
+    q.n_tokens = 219;
+    need(s.prefill_chunk(q), "partial first chunk");
+    q.pos = q.n_tokens, q.tokens += q.n_tokens, q.n_tokens = p.n_tokens - q.n_tokens;
+    need(s.prefill_chunk(q), "resume inside the grid");
+    compare();
+    q = p;
+    int reached = 0;
+    q.progress = [&](int n) { reached = n; };
+    q.stop = [&] { return reached > 0; };
+    need(s.prefill_chunk(q), "stop a split read");
+    check(reached == (ahead ? 2 : 1) * kChunk, "only the in-flight chunk drains after a stop");
+    q = p;
+    q.pos = reached, q.tokens += reached, q.n_tokens -= reached;
+    need(s.prefill_chunk(q), "resume a split read");
+    compare();
+}
+
+// Re-saving a restored image can move its global cells. Compare every byte to a fresh capture,
+// including the prefix retained across a rewind and the new cells written after it.
+void repark(model::ModelSession& s, std::vector<core::ConversationKv> cells, int64_t at) {
+    core::ConversationKvReuse reuse{std::move(cells), at, at, {}};
+    auto compare = [&](int64_t n, int64_t keep) {
+        std::vector<core::ConversationKv> full, saved;
+        need(s.save_cells(full, n), "full park");
+        const size_t peak = s.cells_capture_bytes(n, &reuse);
+        check((peak != SIZE_MAX) == (keep > 0), "only valid cells get a reuse budget");
+        size_t retained = SIZE_MAX;
+        auto* old = reuse.kv.data();
+        need(s.save_reusing_cells(saved, n, reuse, &retained), "incremental park");
+        check(retained == s.cells_bytes(keep) && (!keep || saved.data() == old), "expected prefix moved");
+        bool same = saved.size() == full.size();
+        for (size_t i = 0; same && i < saved.size(); ++i)
+            same = saved[i].k == full[i].k && saved[i].v == full[i].v && saved[i].cells == full[i].cells;
+        check(same, "complete keys and values match a fresh capture");
+        reuse = {std::move(saved), n, n, {}};
+        if (keep) check(peak >= reuse.bytes(), "the retained allocation fits its estimate");
+    };
+    compare(at + 24, at);
+    need(s.restore_cells(reuse.kv, at + 24), "restore before caller limit");
+    reuse.unchanged_tokens = at - 5;
+    compare(at + 24, at - 5);
+    need(s.restore_cells(reuse.kv, at + 24), "restore before replacing a suffix");
+    greedy(s, token_at(at), at + 17, 7);
+    compare(at + 24, at + 17);
+    need(s.restore_cells(reuse.kv, at + 24), "restore before shortening");
+    compare(at - 5, at - 5);
+    need(s.restore_cells(reuse.kv, at - 5), "restore before growing");
+    compare(at + 24, at - 5);
+    need(s.restore_cells(reuse.kv, at + 24), "restore before malformed metadata");
+    reuse.kv[0].page_size = 2;
+    compare(at + 24, 0);
+    need(s.restore_cells(reuse.kv, at + 24), "restore before changing ownership");
+    std::vector<core::ConversationKv> other;
+    need(s.save_cells(other, at + 24), "independent save");
+    other.swap(reuse.kv);
+    compare(at + 24, 0);
+}
+
+void run(const std::string& pack, const char* kv, bool drafter, bool split, bool kv_host_vmm = false, bool wide = false,
+         bool kv_auto = false) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
-    const bool hybrid = std::string(kv).starts_with("hybrid-");
-    const bool tiered = std::string(kv) == "hybrid-kvarn4-lsa";
-    const int kContext = tiered ? 16384 : 8192, kPrompt = tiered ? 12410 : 6600;
+    constexpr int kContext = 12288, kPrompt = 10700;   // past a window layer's ring of 6240 cells and two whole chunks
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = kContext;
     req.sessions = 1;
     req.kv = kv;
-    req.kv_resident = tiered ? 4096 : 0;
-    req.atx_int8 = atx_int8;
+    req.kv_host_vmm = kv_host_vmm;
+    req.kv_host_vmm_auto = kv_auto;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
+    req.prompt_cache_every = 2 * models::museglimmer::kChunk;
+    if (split) {
+        req.gpus.mode = program::GpuMode::Split;
+        req.gpus.given = {0.5, 0.5};
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) std::exit(1);
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        if (cudaSetDevice(0) != cudaSuccess) std::exit(1);
+    }
     model::Started started;
     need(a->start(req, started), "start");
     model::ModelSession& s = *started.sessions.front();
     need(s.prepare(), "prepare");
-    const auto& loaded = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
-    const auto& tier = loaded.kv_pool().pool;
-    check(loaded.card_spare() == (uint64_t(platform::gpu_memory_pages() ? 384 : 256) << 20),
-          "default Dense reserve survives placement on every KV format");
-    if (loaded.streamer().active()) {
-        const auto before = greedy(s, 954, 0, 1);
-        const auto free = loaded.kv_pool().pool.free();
-        // Replay the observed desktop growth against real cached projections, without
-        // allocating a competing CUDA context or dipping into the desktop reserve.
-        auto& dma = loaded.streamer();
-        const auto initial = dma.loan_bytes();
-        if (loaded.geo().atx_only && !loaded.graph_bytes()) {
-            const auto scratch = models::museglimmer::PromptPath::bytes(loaded.geo(), drafter, loaded.pack().has_stq,
-                models::museglimmer::prompt_stage_cells(loaded.geo(), loaded.kv_type(), kContext), loaded.pack().mx8);
-            check(!dma.all_cached() && dma.host_bytes() > free + scratch,
-                  "a streamed slot without a graph charge cannot fit all DMA weights");
+    if (wide) {
+        check(s.max_lookup_window() == 64 && s.max_window() == 16 && s.full_series_only(),
+              "the split widens lookup alone and needs a full series to bypass the policy");
+        for (int pos = 0; pos < 1024; pos += 16) {
+            const int limit = s.window_limit(pos);
+            need(s.kv_back(pos + 16), "back one block on both cards");
+            check(s.window_limit(pos) == limit, "backing the neural block preserves the lookup limit");
         }
-        if (hybrid && initial) {
-            const uint64_t change = std::min<uint64_t>(initial, 715ull << 20);
-            const auto room = [&] { return core::PhaseBudget{initial - dma.loan_bytes(), change}; };
-            uint64_t missing = 0;
-            const auto epoch = dma.generation();
-            check(dma.reclaim_for_growth(free, 0, room, missing) == cudaSuccess && !missing &&
-                  dma.loan_bytes() <= initial - change && dma.generation() != epoch, "reclaim on a short conversation");
-            std::printf("desktop charge %llu MiB, loan %llu -> %llu MiB\n", (unsigned long long) (change >> 20),
-                        (unsigned long long) (initial >> 20), (unsigned long long) (dma.loan_bytes() >> 20));
-        }
-        need(s.kv_back(kContext), "grow through the borrowed pages");
-        check(loaded.streamer().loan_bytes() <= loaded.kv_pool().pool.free(), "mandatory KV has priority over the loan");
-        check(greedy(s, 954, 0, 1) == before, "KV growth does not change the previous pick");
-        int64_t slots = 0;
-        need(s.set_low_memory(true, slots), "release spare copies");
-        check(!loaded.streamer().loan_bytes(), "low memory returns revocable weight copies");
-        need(s.set_low_memory(false, slots), "wake");
-        s.kv_trim(0);
-        check(loaded.kv_pool().pool.free() >= free, "park returns the KV quota from before growth");
     }
     need(s.kv_back(kContext), "kv_back");
-    const std::string at_kv = std::string(" (--kv ") + kv + ")";
+    const std::string at_kv = std::string(" (--kv ") + kv +
+                              (kv_auto ? " --kv-resident auto)" : kv_host_vmm ? " --kv-resident host)" : ")");
+    check(s.prompt_checkpoint_rows() == (split ? 0 : req.prompt_cache_every),
+          "periodic prompt checkpoints follow the requested interval only on a single card" + at_kv);
     std::vector<int32_t> prompt(kPrompt);
     for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
     model::PrefillRequest p;
     p.tokens = prompt.data();
     p.n_tokens = kPrompt - 1;
     p.total_tokens = kPrompt - 1;
-    std::vector<std::pair<int64_t, std::vector<uint8_t>>> cuts;
-    if (loaded.geo().atx_only) {
-        p.spare_checkpoints = 2;
-        p.checkpoint = [&](int64_t pos) {
-            cuts.emplace_back(pos, save(s, pos));
-            return true;
-        };
-    }
     need(s.prefill_chunk(p), "prefill");
+    if (split) split_read(s, p, static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model));
     const std::vector<int32_t> lead = greedy(s, prompt.back(), kPrompt - 1, 8);
-    if (loaded.geo().atx_only) {
-        const auto end = kPrompt - 1 + (int64_t) lead.size();
-        check(!s.rewind_reply(end + 1) && !s.rewind_reply(end - models::museglimmer::prompt_chunk(loaded.geo()) - 1),
-              "a live retry never exposes an unread or overwritten cell");
-        check(s.rewind_reply(kPrompt - 1) && greedy(s, prompt.back(), kPrompt - 1, 8) == lead,
-              "a live retry after a wrapped ring and no host snapshot is exact");
-        p.checkpoint = {};
-        const int grid = models::museglimmer::prompt_chunk(loaded.geo());
-        check(cuts.size() == 2 && cuts[0].first <= kPrompt / 2 && cuts[1].first < p.n_tokens &&
-              cuts[1].first > cuts[0].first && cuts[0].first % grid == 0 && cuts[1].first % grid == 0,
-              "two spare snapshots bracket the document and never capture the tail" + at_kv);
-        for (const auto& [pos, state] : cuts) {
-            check(restore(s, state, pos), "restore inside the prompt" + at_kv);
-            auto rest = p;
-            rest.pos = pos;
-            rest.tokens += pos;
-            rest.n_tokens = rest.total_tokens = p.n_tokens - (int) pos;
-            need(s.prefill_chunk(rest), "continue at the saved absolute grid");
-            check(greedy(s, prompt.back(), kPrompt - 1, 8) == lead, "branch replay after ring wrap" + at_kv);
-        }
-    }
-    if (loaded.geo().atx_only && loaded.streamer().active()) {
-        // Re-enter the last grid just before SWA wraps. Use the ordinary prefix
-        // and tail as oracle, including the checkpoint held before the anchor.
-        auto& mixed = dynamic_cast<model::PromptTailSession&>(s);
-        std::vector<float> reference((size_t) started.model->desc().n_vocab), actual(reference.size());
-        const int grid = models::museglimmer::prompt_chunk(loaded.geo());
-        const int start = (int) models::museglimmer::ring_cells(loaded.geo()) - grid;
-        model::PrefillRequest pre;
-        pre.tokens = prompt.data(); pre.n_tokens = pre.total_tokens = start;
-        need(s.prefill_chunk(pre), "back the first ATX ring");
-        pre.pos = start;
-        pre.tokens += start;
-        for (int n : {grid - 1, grid}) {
-            pre.n_tokens = pre.total_tokens = n;
-            need(s.prefill_chunk(pre), "read separate ATX prefix");
-            const auto before = save(s, start + n);
-            model::DecodeRequest row;
-            row.tokens = pre.tokens + n; row.pos = start + n; row.n_tokens = 1; row.logits = reference.data();
-            need(s.decode_window(row), "decode separate ATX tail");
-            bool ready = false;
-            const bool needs_dma = !loaded.streamer().all_cached();
-            need(mixed.prefill_tail(pre, *row.tokens, ready), "read ATX prefix at wrap");
-            check(ready == needs_dma && save(s, start + n) == before, "the wrapped checkpoint excludes the anchor" + at_kv);
-            row.logits = actual.data();
-            need(ready ? mixed.decode_tail(row) : s.decode_window(row), "decode ATX row at wrap");
-            check(!std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(float)), "all logits at ATX wrap" + at_kv);
-        }
-        need(s.prefill_chunk(p), "refill ATX after wrap");
-        check(greedy(s, prompt.back(), kPrompt - 1, 8) == lead, "ATX fork preserved the original replay" + at_kv);
-    }
-    if (loaded.mixed_prompt()) {
-        auto& mixed = dynamic_cast<model::PromptTailSession&>(s);
-        // Read one grid once, branch across both sides of the boundary and compare every logit,
-        // not just the argmax. At exactly a full grid the decode row is the next grid's first.
-        std::vector<float> reference((size_t) started.model->desc().n_vocab), actual(reference.size());
-        for (int end : {2047, 2048, 2049, 4095, 4096, 4097}) {
-            const int pos = end - 1;
-            const int first = (pos - 1) / models::museglimmer::kChunk * models::museglimmer::kChunk;
-            model::PrefillRequest pre;
-            pre.tokens = prompt.data() + first; pre.n_tokens = pre.total_tokens = pos - first; pre.pos = first;
-            if (first) {
-                model::PrefillRequest head;
-                head.tokens = prompt.data(); head.n_tokens = head.total_tokens = first;
-                need(s.prefill_chunk(head), "back first grid");
-            }
-            need(s.prefill_chunk(pre), "reference grid");
-            int32_t id = -1, got = -2;
-            model::DecodeRequest row;
-            row.tokens = prompt.data() + pos; row.pos = pos; row.n_tokens = 1; row.logits = reference.data(); row.next_token = &id;
-            need(s.decode_window(row), "reference tail");
-            bool ready = false;
-            need(mixed.prefill_tail(pre, *row.tokens, ready), "mixed grid");
-            check(ready, "a final prompt chunk using prompt arithmetic can share the weights");
-            row.logits = actual.data(); row.next_token = &got;
-            need(mixed.decode_tail(row), "mixed tail");
-            check(id == got && std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)) == 0,
-                  "whole logits at grid/SWA boundary " + std::to_string(end));
-        }
-        need(s.prefill_chunk(p), "refill original prompt");
-        check(greedy(s, prompt.back(), kPrompt - 1, 8) == lead, "grid forks do not poison a subsequent prompt");
-    }
     const int64_t at = kPrompt - 1 + 8;
     int32_t ids[32] = {};
     float conf[32] = {};
@@ -240,72 +286,53 @@ void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = 
         need(s.draft_end(ids, conf, 15, nd, {}), "draft_end");
         check(nd == 15, "the drafter offers 15 drafts past the ring wrap" + at_kv);
     }
-    if (loaded.geo().atx_only) {
-        const int lag = models::museglimmer::prompt_chunk(loaded.geo());
-        core::RunningState delayed;
-        need(s.running_state(at - lag, true, delayed), "checkpoint at oldest undamaged position");
-        check(!s.running_state(at - lag - 1, true, delayed).ok(), "a snapshot one row beyond the retained window is refused");
-    }
     const std::vector<uint8_t> state = save(s, at);
-    check(state.size() == s.running_bytes_at(at) && state.size() <= s.running_bytes(), "the snapshot fits the preflight bound" + at_kv);
+    check(state.size() == s.running_bytes(), "the saved state of the wrapped rings is running_bytes() long" + at_kv);
+    // the same number of bytes in another order over another cut: the disk tier tells the files apart by these words
+    std::string layout;
+    check(s.disk_identity_extra(layout) && layout.starts_with("rings cut") && (layout == "rings cut") == !split,
+          "the disk tier's words name how the cards hold the rings: \"" + layout + "\"" + at_kv);
+    auto check_plain = [&](int32_t anchor, int64_t pos, const char* label) {
+        int32_t tokens[16] = {anchor}, picks[16] = {};
+        std::copy_n(ids, nd, tokens + 1);
+        int accepted = -1;
+        model::DecodeRequest r;
+        r.tokens = tokens, r.n_tokens = nd + 1, r.pos = pos;
+        r.tree_accepted = &accepted, r.row_tokens = picks;
+        need(s.decode_window(r), "decode the previous offer");
+        check(accepted == -1, std::string(label) + at_kv);
+    };
+    if (drafter) {
+        check(restore(s, state, at), "restore with an outstanding offer" + at_kv);
+        check_plain(lead.back(), at, "restoring a prompt invalidates the previously offered tree");
+        check(restore(s, state, at), "restore after testing the previous offer" + at_kv);
+    }
+    if (wide && s.max_lookup_window() == 64) split_lookup(s, at, state, started.model->desc().n_vocab);
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
     check(save(s, at) == state, "saved again it has the same bytes" + at_kv);
-    if (drafter) {
-        int32_t replay[32] = {};
-        float prob[32] = {};
-        int n = 0;
-        need(s.draft_begin(lead.back(), at, 15), "draft after short rewind");
-        need(s.draft_end(replay, prob, 15, n, {}), "read drafts after short rewind");
-        check(n == nd && !std::memcmp(ids, replay, nd * sizeof(*ids)) && !std::memcmp(conf, prob, nd * sizeof(*conf)),
-              "a rewind inside the ring margin reproduces the draft tree" + at_kv);
-    }
     check(greedy(s, lead.back(), at, 24) == first, "the same greedy tokens after restoring the wrapped rings" + at_kv);
     // the 13 global layers' cells parked and put back: their bytes are the format's cells, and the tokens do not change
     std::vector<core::ConversationKv> cells;
     need(s.save_cells(cells, at), "save_cells");
-    if (tiered) {
-        const auto before = tier.taken();
-        int64_t slots = 0;
-        need(s.set_low_memory(true, slots), "release sealed body while live");
-        need(s.set_low_memory(false, slots), "resume with mapped body");
-        std::vector<core::ConversationKv> recovered;
-        need(s.save_cells(recovered, at), "save host-backed cells");
-        check(recovered[0].k == cells[0].k && recovered[0].v == cells[0].v && tier.taken() <= before,
-              "pressure evacuation preserves all heads, pages and checksums");
-    }
     const std::string name = kv;
-    const size_t cell = name == "nvfp4" ? 144 : name == "int8" ? 272 : name.starts_with("rotated") ? 256 : 512;
-    if (hybrid) {
-        check(cells.size() == 1 && cells.front().k.size() + cells.front().v.size() == s.cells_bytes(at), "parked hybrid budget");
-        const auto flip = [&] { return cells.front().k.visit(17, 1, [](uint8_t* b, size_t, size_t) { *b ^= 1; return true; }); };
-        check(flip() && !s.restore_cells(cells, at).ok() && flip(), "payload damage rejected before modifying the live session");
-    } else check(cells.size() == 13 && cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
-                 "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
-    const int format = cells.back().format;
-    // G32 and G64 both use 272 bytes. Reject an incompatible snapshot even though the length matches.
-    cells.back().format = atx_int8 ? 4 : format + 1;
-    check(!s.restore_cells(cells, at).ok(), "reject the last layer in a different cache format before copying");
-    cells.back().format = format;
-    if (drafter && s.streamed_verification()) {
-        need(s.draft_begin(lead.back(), at, 15), "launch a tree before preemption");
-        need(s.draft_end(ids, conf, 15, nd, {}), "read pending tree before preemption");
-        auto* proposal = dynamic_cast<model::TreeDraftSession&>(s).draft_proposal();
-        check(nd > 0 && proposal && proposal->tree() == !loaded.geo().draft.atx && proposal->n_nodes == nd + 1,
-              "preemption starts with a complete proposal of the selected kind" + at_kv);
-        const auto generation = proposal->generation;
-        s.kv_trim(0);
-        check(!proposal->tree() && !proposal->n_nodes && proposal->generation != generation,
-              "parking invalidates the outstanding proposal before its cells are restored" + at_kv);
-    }
+    const size_t cell = name == "nvfp4" ? 144 : name == "int8" ? 272 : name == "fp8" ? 256 : 512;
+    check(cells.size() == 13 && cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
+          "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
     need(s.restore_cells(cells, at), "restore_cells");
-    check(restore(s, state, at), "restore the parked running state" + at_kv);
-    if (drafter) {
-        need(s.draft_begin(lead.back(), at, 15), "draft after replacing the positional prefix");
-        need(s.draft_end(ids, conf, 15, nd, {}), "read drafts after replacing the prefix");
-        check(nd == 0, "a parked branch cannot use another conversation's draft cells" + at_kv);
+    check(restore(s, state, at) && greedy(s, lead.back(), at, 24) == first,
+          "the same greedy tokens after parking and restoring the global cells" + at_kv);
+    const bool reusable = !split && kv_host_vmm && !kv_auto && name == "int8";
+    check(s.reuses_restored_cells() == reusable, "only explicit single-card host INT8 returns the restored buffers" + at_kv);
+    if (kv_auto) {
+        core::ConversationKvReuse reuse{std::move(cells), at, at, {}};
+        check(s.cells_capture_bytes(at + 24, &reuse) == SIZE_MAX, "auto keeps full captures" + at_kv);
     }
-    check(greedy(s, lead.back(), at, 24) == first, "the same greedy tokens after parking and restoring the global cells" + at_kv);
+    if (reusable) {
+        repark(s, std::move(cells), at);
+        // The edit above rewrote the final rows. Continue from the original prompt again.
+        check(restore(s, state, at) && greedy(s, lead.back(), at, 24) == first, "restore after re-parking");
+    }
     // within 12 positions of the context end: fewer than a drafter block remain
     const int64_t next = at + 24, end = kContext - 12;
     std::vector<int32_t> more((size_t) (end - next));
@@ -324,6 +351,90 @@ void run(const std::string& pack, const char* kv, bool drafter, bool atx_int8 = 
     }
     const std::vector<int32_t> last = greedy(s, prompt[0], end, 4);
     check(last.size() == 4 && last[0] >= 0, "the last positions still decode" + at_kv);
+    if (drafter) {
+        // The picture also replaces global cells. Run it after all checkpoint comparisons.
+        const auto& g = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model).geo();
+        need(s.draft_begin(prompt[0], end - 16, 15), "draft before picture replacement");
+        need(s.draft_end(ids, conf, 15, nd, {}), "finish before picture replacement");
+        check(nd == 15, "text before picture replacement can draft" + at_kv);
+        std::vector<float> picture((size_t) g.n_embd, 0.125f);
+        need(s.prefill_embeddings(picture.data(), 1, end - 17, {}, {}), "rewind over text with a picture");
+        check_plain(prompt[0], end - 16, "a picture invalidates the previously offered tree");
+    }
+    // Capture a one-row window at the start of the context, then replay it after the ring wraps.
+    // Dropping the slot's backing clears its graphs, so the second read has a fresh window at the same position.
+    const auto tail = [&] {
+        need(s.prefill_chunk(p), "prefill for graph replay");
+        std::vector<float> logits((size_t) started.model->desc().n_vocab);
+        model::DecodeRequest r;
+        r.tokens = &prompt.back(), r.n_tokens = 1, r.pos = kPrompt - 1, r.logits = logits.data();
+        need(s.decode_window(r), "graph replay");
+        return logits;
+    };
+    s.kv_trim(0);
+    greedy(s, prompt[0], 0, 3);
+    const auto replay = tail();
+    s.kv_trim(0);
+    const auto fresh = tail();
+    check(std::memcmp(replay.data(), fresh.data(), fresh.size() * sizeof(float)) == 0,
+          "a short-context graph gives the same logits after the ring wraps as a fresh window" + at_kv);
+}
+
+void run_session_copy(const std::string& pack, const char* kv, bool drafter, bool split, bool kv_host_vmm = false,
+                      bool kv_auto = false) {
+    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    constexpr int kContext = 8192, kPrompt = 6400;   // past a window layer's 6144-cell ring
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = kContext;
+    req.sessions = 2;
+    req.kv = kv;
+    req.kv_host_vmm = kv_host_vmm;
+    req.kv_host_vmm_auto = kv_auto;
+    req.draft = drafter;
+    req.spec = drafter ? 16 : 0;
+    req.prompt_cache_every = models::museglimmer::kChunk;
+    if (split) {
+        req.gpus.mode = program::GpuMode::Split;
+        req.gpus.given = {0.5, 0.5};
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) std::exit(1);
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        if (cudaSetDevice(0) != cudaSuccess) std::exit(1);
+    }
+    model::Started started;
+    need(a->start(req, started), "start 2-session copy check");
+    const std::string tag = " (" + std::string(kv) + (kv_auto ? " host-vmm auto" : kv_host_vmm ? " host-vmm" : "") +
+                            (split ? " split" : "") + ")";
+    if (started.sessions.size() < 2) {
+        check(false, "copy check requires two sessions" + tag);
+        return;
+    }
+    std::vector<int32_t> prompt(kPrompt);
+    for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
+    std::vector<model::ModelSession*> ss = {started.sessions[0].get(), started.sessions[1].get()};
+    check(!ss[1]->can_copy_cells_from(*ss[0], 1), "unpopulated source cannot copy cells" + tag);
+    model::SessionCopyCheck out;
+    const model::Result r = model::check_session_copy(
+        ss.data(), (int) ss.size(), prompt, 8, started.model->desc().n_vocab,
+        {core::running_copy_out, core::running_copy_in}, out);
+    check(r.ok() && out.supported && out.copies == 2 && out.max_logprob_delta == 0.0,
+          "check_session_copy current+advanced identical" + tag + (r.ok() ? "" : ": " + r.message));
+    check(!ss[0]->can_copy_cells_from(*ss[0], 64), "self copy is rejected" + tag);
+    check(!ss[1]->can_copy_cells_from(*ss[0], kPrompt + 64), "copy past valid cells is rejected" + tag);
+    need(ss[0]->set_history(prompt.data(), 32), "shorten source history");
+    need(ss[0]->set_history(prompt.data(), 64), "extend history without computing more cells");
+    check(ss[1]->can_copy_cells_from(*ss[0], 32) && !ss[1]->can_copy_cells_from(*ss[0], 33),
+          "history alone cannot extend the copyable prefix" + tag);
+    ss[0]->kv_trim(0);
+    need(ss[0]->kv_back(64), "back trimmed cells again");
+    check(!ss[1]->can_copy_cells_from(*ss[0], 1), "backing trimmed cells does not repopulate them" + tag);
 }
 
 }  // namespace
@@ -338,22 +449,22 @@ int main(int argc, char** argv) {
     }
     program::CommonOptions o;
     o.model = pack;
-    o.spec_given = true;
-    o.spec = 16;
-    if (models::museglimmer::make_adapter()->finish_flags(o)) return 1;
-    const bool drafter = o.spec >= 2;
+    const bool drafter = models::museglimmer::make_adapter()->planned_spec(o) > 0;
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
-    bool selected = false;
-    for (const char* kv : {"int8", "fp16", "nvfp4", "rotated-lsa", "hybrid-kvarn4", "hybrid-kvarn4-lsa", "hybrid-kvarn3-qjl", "hybrid-kvarn7v6"}) {
-        if (argc > 2 && std::string_view(argv[2]) != kv) continue;
-        selected = true;
-        run(pack, kv, drafter);
+    const bool wide = argc > 2 && std::string(argv[2]) == "--split-lookup";
+    const bool split = wide || (argc > 2 && std::string(argv[2]) == "--split");
+    if (split && devices < 2) return 77;
+    for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, split, false, wide);
+    run_session_copy(pack, "int8", drafter, split);
+    if (split) run(pack, "fp8", drafter, true, false, wide);
+    if (split && drafter) run(pack, "int8", false, true);
+    if (wide && core::vmm::host_granularity() > 0) run(pack, "int8", drafter, true, true, true);
+    if (!split && core::vmm::host_granularity() > 0) {
+        for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, false, true);
+        run(pack, "int8", drafter, false, true, false, /*kv_auto=*/true);
+        run_session_copy(pack, "int8", drafter, false, true);
+        run_session_copy(pack, "int8", drafter, false, true, /*kv_auto=*/true);
     }
-    if (!selected) return 2;
-    models::museglimmer::Pack source;
-    std::string error;
-    if (!models::museglimmer::open_pack(pack, source, error)) return 1;
-    if (source.geo.atx && argc < 3) run(pack, "int8", drafter, true);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

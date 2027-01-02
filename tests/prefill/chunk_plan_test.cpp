@@ -14,29 +14,6 @@ static int g_fail = 0;
     } while (0)
 
 int main() {
-    // Overwrite the ring repeatedly, rewind at a saved boundary, then replace the last line with
-    // a SHORTER suffix. Only cells visible to the drafter must agree with committing every chunk.
-    for (int chunk : {256, 768, 2048, 5888, 8192}) {
-        constexpr int window = 2048, cap = window + 64;
-        const int checkpoint = 6 * chunk;
-        for (int suffix : {1, 127, 2047, 2048, 2049, 3 * chunk + 17}) {
-            const int end = checkpoint + suffix;
-            const DraftTapPlan plan{window, checkpoint, end};
-            std::vector<int> ring(cap, -1), saved;
-            for (int pos = 0; pos < end; pos += chunk) {
-                const int done = std::min(end, pos + chunk);
-                if (plan.needs(done))
-                    for (int i = std::max(pos, done - window); i < done; ++i) ring[i % cap] = i;
-                if (done == checkpoint) saved = ring;
-            }
-            for (int i = std::max(0, end - window); i < end; ++i) CHECK(ring[i % cap] == i);
-            for (int i = 0; i < 7; ++i) saved[(checkpoint + i) % cap] = -2;
-            for (int i = std::max(0, checkpoint + 7 - window); i < checkpoint; ++i) CHECK(saved[i % cap] == i);
-        }
-    }
-    const DraftTapPlan tail_only{2048, 0, 10240};
-    CHECK(!tail_only.needs(8192) && tail_only.needs(8193));
-    CHECK(DraftTapPlan{}.needs(1));
     // the draft layer's rows a split read holds back: two chunks in place, more past the chunk in both buffers
     {
         auto room = [](size_t n, int64_t chunk, int64_t hand) {

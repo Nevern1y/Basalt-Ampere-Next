@@ -1,12 +1,16 @@
 #include "startup.hpp"
 #include "arguments.hpp"
+#include "doctor.hpp"
 #include "help.hpp"
 #include "serve.hpp"
 
+#include "basalt_git.h"
+#include "basalt_version.h"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
-#include "basalt/models/builtin.hpp"
+#include "basalt/model/flag_table.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -14,47 +18,95 @@
 #include "basalt/program/model_registry.hpp"
 #include "basalt/program/options.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace basalt::program::cli {
 
 namespace {
 
-int refused(const models::PackCheck& pack, bool json) {
-    if (json) std::printf("%s\n", models::capabilities_json(&pack).c_str());
-    else basalt::log::error("basalt", "--model: %s: %s", pack.code.c_str(), pack.error.c_str());
-    return 2;
+// Resolves the registered adapter for the pack at `path`. When `quiet` is true, errors leave `adapter` null without
+// logging (used when `-h`/`--help` also appears in argv and may be a help request rather than a flag value).
+std::optional<int> resolve_adapter(const std::string& path, const model::ModelAdapter*& adapter,
+                                   program::PackIdentity& identity, core::ModelFile& file, bool quiet = false) {
+    std::string err;
+    if (!file.open(path, err, true) || !file.load_meta(err)) {
+        if (quiet) return std::nullopt;
+        basalt::log::error("basalt", "--model: %s", err.c_str());
+        return 2;
+    }
+    const basalt::core::Json* kv = file.meta().get("gguf_kv");
+    const basalt::core::Json* arch = kv ? kv->get("general.architecture") : nullptr;
+    const std::string name = arch && arch->is_string() ? arch->s : std::string();
+    adapter = model::find_adapter(name);
+    if (adapter == nullptr) {
+        if (quiet) return std::nullopt;
+        basalt::log::error("basalt", "--model: %s", model::unavailable_architecture(name).c_str());
+        return 2;
+    }
+    identity = program::identify_pack(file);
+    return std::nullopt;
 }
 
+// The architecture named in the file --model gives; empty without one. An exit code when it cannot be used.
+std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*& adapter,
+                              program::PackIdentity& identity, core::ModelFile& file) {
+    std::string path;
+    bool saw_help = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc) {
+            path = argv[++i];
+        } else if (a == "--help" || a == "-h") {
+            saw_help = true;
+        }
+    }
+    if (path.empty()) return std::nullopt;
+    return resolve_adapter(path, adapter, identity, file, saw_help);
+}
+
+// Some special token names have a pack-specific part denoted by one '*'.
+struct TokenPattern {
+    std::string_view name;
+    size_t star = name.find('*');
+
+    bool matches(std::string_view text) const {
+        if (star == std::string_view::npos) return text == name;
+        return text.size() >= name.size() - 1 && text.starts_with(name.substr(0, star)) && text.ends_with(name.substr(star + 1));
+    }
+};
+
 // What the flags left unset: each id is the pack's own token.
-void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
-    basalt::core::ModelFile file;
+void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o, const core::ModelFile& file) {
     std::string err;
     std::vector<uint8_t> text;
     basalt::core::Json vocab;
-    if (!file.open(o.model, err) || !file.load_meta(err) || !basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
-        !basalt::core::parse_json((const char*) text.data(), text.size(), vocab, err)) {
+    const model::TokenNames names = adapter.token_names();
+    // Only a few token names matter to startup. Keep wildcard candidates in map order
+    // so the first matching spelling and duplicate-key rules stay the same.
+    std::vector<TokenPattern> patterns;
+    for (const auto& name : names.eos) patterns.push_back({name});
+    for (const auto* name : {&names.turn, &names.image_pad, &names.video_pad, &names.reply_role, &names.system_role})
+        patterns.push_back({*name});
+    const auto wanted = [&](const std::string& key) {
+        for (const auto& pattern : patterns)
+            if (pattern.matches(key)) return true;
+        return false;
+    };
+    if (!basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
+        !basalt::core::parse_json((const char*) text.data(), text.size(), vocab, err, wanted)) {
         basalt::log::warn("basalt", "the pack's vocabulary cannot be read (%s): no end-of-turn or turn token", err.c_str());
         return;
     }
-    // a name with one `*` matches the first token whose text has that start and end (a model whose special tokens carry a suffix
-    // that differs between its files)
     auto id_of = [&](const std::string& name) -> int64_t {
-        const size_t star = name.find('*');
-        if (star == std::string::npos) {
-            const basalt::core::Json* v = vocab.get(name);
-            return v != nullptr ? (int64_t) v->u64() : -1;
-        }
-        const std::string head = name.substr(0, star), tail = name.substr(star + 1);
+        const TokenPattern pattern{name};
         for (const auto& [text, v] : vocab.members)
-            if (text.size() >= head.size() + tail.size() && text.compare(0, head.size(), head) == 0 &&
-                text.compare(text.size() - tail.size(), tail.size(), tail) == 0)
-                return (int64_t) v.u64();
+            if (pattern.matches(text)) return (int64_t) v.u64();
         return -1;
     };
-    const model::TokenNames names = adapter.token_names();
     if (o.eos_ids.empty())
         for (const std::string& name : names.eos)
             if (const int64_t id = id_of(name); id >= 0) o.eos_ids.push_back(id);
@@ -73,59 +125,40 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
-        // upstream's BASALT_VERSION is bare ("0.6.2") and takes the v; the fork's already reads "Basalt-RTX40-v<version>"
-        const bool named = std::strncmp(BASALT_VERSION, "Basalt-", 7) == 0;
-        std::printf(named ? "%s\n" : "v%s\n", BASALT_VERSION);
+        // the release and the commit it was built from (none outside a git checkout); the server reads both from here
+        if (std::strcmp(BASALT_BENCH_GIT, "unknown") == 0) std::printf("v%s\n", BASALT_VERSION);
+        else std::printf("v%s (%s%s)\n", BASALT_VERSION, BASALT_BENCH_GIT, BASALT_BENCH_DIRTY ? "-dirty" : "");
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--list-flags") == 0) {   // the server's flag check: before anything touches CUDA
-        static const char* const kFlags[] = {
-#include "engine_flags.inc"
-        };
-        for (const char* flag : kFlags) std::printf("%s\n", flag);
+        for (const char* flag : model::built_flag_names()) std::printf("%s\n", flag);
         return 0;
     }
-    if (argc >= 2 && std::strcmp(argv[1], "--capabilities") == 0) {
-        models::PackCheck pack;
-        if (argc == 4 && std::strcmp(argv[2], "--model") == 0) pack = models::check_pack(argv[3]);
-        else if (argc != 2) {
-            pack.code = "invalid_request";
-            pack.error = "usage: basalt --capabilities [--model FILE.basalt]";
-        }
-        std::printf("%s\n", models::capabilities_json(argc == 2 ? nullptr : &pack).c_str());
-        return pack.code.empty() ? 0 : 2;
-    }
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "doctor") == 0) return doctor_subcommand(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "config") == 0) return config_subcommand(argc, argv);
     basalt::platform::install_crash_handler();
     // if memory runs out the kernel ends this process first, not the rest of the machine
     basalt::platform::prefer_oom_victim();
     // the CPU expert pool keeps its speed while the window is in the background
     if (!basalt::platform::keep_full_speed())
         basalt::log::warn("basalt", "full-speed scheduling refused: decode slows while the window is in the background");
+    // a scheduled task starts its program at below-normal priority, and its pages are then the first to go to the page
+    // file when memory runs short
+    if (basalt::platform::leave_background_priority())
+        basalt::log::info("basalt", "started at background priority (a scheduled task's default): raised to normal");
+    // Windows' battery usage lists the engine under its own name instead of adding its energy to "System"
+    basalt::platform::show_in_battery_usage();
     // Kernels load on first use: loading every kernel of the engine and of cuBLAS at context creation holds a few
     // hundred MiB of device memory for code that never runs.  The expert cache's sizing keeps back room for what loads
     // later (`kLazyKernelsMib`).  CUDA_MODULE_LOADING=EAGER restores the up-front load; batched serving sets it (below).
     const bool module_loading_set = std::getenv("CUDA_MODULE_LOADING") != nullptr;
     if (!module_loading_set) basalt::platform::set_env("CUDA_MODULE_LOADING", "LAZY");
-    models::PackCheck pack;
-    std::string path;
-    bool help = false, plan = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--model" && i + 1 < argc) path = argv[++i];
-        else if (a == "--help" || a == "-h") help = true;
-        else if (a == "--gpu-plan") plan = true;
-    }
-    if (!path.empty()) {
-        pack = models::check_pack(path);
-        if (!pack.code.empty() && !help) return refused(pack, plan);
-        if (pack.code.empty()) adapter = pack.adapter;
-    }
+    program::PackIdentity identity;
+    core::ModelFile file;
+    if (const auto code = find_model(argc, argv, adapter, identity, file)) return *code;
     auto fill_adapter_meta = [&](CommonOptions& opts) {
         opts.arch = adapter->arch();
-        const auto& identity = pack.identity;
-        opts.model_quant = identity.quant;
-        opts.single_gpu_pack = pack.single_gpu;
         opts.model_name = identity.known ? identity.model : "";   // empty: the bench writes no community row
         opts.community_kv = identity.community_kv;
         opts.quality_flags = adapter->quality_flags();
@@ -135,40 +168,49 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     if (adapter != nullptr) fill_adapter_meta(*out);
     if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;
     // If another flag masked --model during the pre-scan, resolve now and re-parse into the adapter's options object.
-    if (!out->model.empty() && (adapter == nullptr || out->model != path)) {
-        pack = models::check_pack(out->model);
-        if (!pack.code.empty()) return refused(pack, out->gpu_plan);
-        adapter = pack.adapter;
+    if (adapter == nullptr && !out->model.empty()) {
+        if (const auto code = resolve_adapter(out->model, adapter, identity, file)) return *code;
         out = adapter->make_options();
         fill_adapter_meta(*out);
         if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;
     }
     CommonOptions& o = *out;
-    if (adapter != nullptr) {
-        o.plan_spec = adapter->planned_spec(o);
-        pack.error = models::check_pack_flags(pack, o);
-        if (!pack.error.empty()) {
-            pack.code = "unsupported_feature";
-            return refused(pack, o.gpu_plan);
+    // the dry run (--gpu-plan) generates nothing: no token ids and no grammar forms
+    if (adapter != nullptr && !o.gpu_plan) {
+        // The pre-scan can see a different path when a flag consumes a model-looking argument.
+        std::string ferr;
+        if (file.path() != o.model && (!file.open(o.model, ferr, true) || !file.load_meta(ferr))) {
+            basalt::log::error("basalt", "--model: %s", ferr.c_str());
+            return 2;
         }
-        if (o.gpu_plan) return std::nullopt;
-        pack_tokens(*adapter, o);
+        pack_tokens(*adapter, o, file);
         // nothing would end a reply
-        if (o.eos_ids.empty() && o.generates && !o.gpu_plan && (o.serve || (o.max_new > 0 && o.stop_eos))) {
+        if (o.eos_ids.empty() && o.generates && (o.serve || (o.max_new > 0 && o.stop_eos))) {
             basalt::log::error("basalt", "this pack names no end-of-text token: give --eos-ids");
             return 2;
         }
-        basalt::core::ModelFile file;
-        std::string ferr;
-        const bool file_ok = !o.model.empty() && file.open(o.model, ferr) && file.load_meta(ferr);
-        basalt::program::grammar::set_tool_form(file_ok ? adapter->tool_form(file) : adapter->tool_form());
-        basalt::program::grammar::set_reply_form(file_ok ? adapter->reply_form(file) : adapter->reply_form());
+        basalt::program::grammar::set_tool_form(adapter->tool_form(file));
+        basalt::program::grammar::set_reply_form(adapter->reply_form(file));
     }
     // Batched serving reads a prompt on its own thread while verify windows run.  A lazy kernel load on that thread
     // synchronizes the context and can wait on a window kernel that waits on the load, so batched serving of a model that
-    // reads beside windows loads every kernel up front.  An explicit CUDA_MODULE_LOADING wins.
-    if (o.serve && o.batch >= 2 && (adapter == nullptr || adapter->reads_beside(o)) && !module_loading_set)
+    // reads beside windows loads every kernel up front; the dry run reads none.  An explicit CUDA_MODULE_LOADING wins.
+    if (o.serve && !o.gpu_plan && o.batch >= 2 && (adapter == nullptr || adapter->reads_beside(o)) && !module_loading_set) {
         basalt::platform::set_env("CUDA_MODULE_LOADING", "EAGER");
+        // CUDA otherwise finalizes the engine and cuBLAS binaries on one CPU thread. Bound the work
+        // to the process's physical cores and stop at eight, where startup stopped improving.
+        if (!std::getenv("CUDA_BINARY_LOADER_THREAD_COUNT")) {
+            const size_t cores = basalt::platform::detect_cpu_topology(false).worker_cores.size();
+            if (cores > 1)
+                basalt::platform::set_env("CUDA_BINARY_LOADER_THREAD_COUNT", std::to_string(std::min<size_t>(cores, 8)));
+        }
+    }
+    // cuBLAS allocates a default workspace pool with each handle. A model whose handles all run on workspaces of their
+    // own never uses it, so it gets the smallest pool the cuBLAS guide names. Such a handle keeps that only while it sets
+    // its workspace after every cublasSetStream (which resets the handle to the default pool). An explicit
+    // CUBLAS_WORKSPACE_CONFIG wins.
+    if (adapter != nullptr && adapter->blas_own_workspaces() && std::getenv("CUBLAS_WORKSPACE_CONFIG") == nullptr)
+        basalt::platform::set_env("CUBLAS_WORKSPACE_CONFIG", ":16:8");
     return std::nullopt;
 }
 
@@ -179,7 +221,7 @@ std::optional<int> prepare_model_process(const CommonOptions& o) {
         return 2;
     }
     // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY
-    if (o.serve) basalt::platform::start_memory_watchdog(1ull << 30);
+    if (o.serve) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(basalt::platform::ram_reserve()));
     // the serve protocol's pipes carry bytes, so its newlines are the engine's own
     if (o.serve) basalt::platform::set_stdio_binary();
     return std::nullopt;

@@ -109,7 +109,7 @@ def parse_dense_layout(text: str) -> dict[str, Any]:
 
 
 def _read_slice(mf: ModelFile, section: str, offset: int, size: int) -> bytes:
-    path, sec_off, sec_size = mf.section_location(section)
+    path, sec_off, sec_size = mf.at(section)
     if offset < 0 or size < 0 or offset + size > sec_size:
         raise VerifyError(f"section {section}: slice {offset}+{size} outside {sec_size}")
     with open(path, "rb") as f:

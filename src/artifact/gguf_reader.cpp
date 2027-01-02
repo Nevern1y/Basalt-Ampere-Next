@@ -1,9 +1,11 @@
-// src/artifact/gguf_reader.cpp - the `basalt-gguf` CLI.  The reader itself is header-only in
-// include/basalt/artifact/gguf_reader.hpp; this file is just the entry point, so it cannot drift
-// from the library it exercises.
+// src/artifact/gguf_reader.cpp - the `basalt-gguf` CLI. The reader lives in gguf_file.cpp.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/builtin.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <exception>
 
 #ifndef GGUF_MAIN_DISABLED
 int main(int argc, char** argv) {
@@ -40,27 +42,14 @@ int main(int argc, char** argv) {
             const uint64_t align = g.alignment();
             for (size_t i = 0; i < ordered.size(); ++i) {
                 const auto* t = ordered[i];
-                int el = 0, by = 0;
-                if (!basalt::tensor_block_geometry(*t, el, by)) {
-                    ++unknown;
+                const uint64_t nb = basalt::tensor_payload_bytes(*t);
+                if (!nb) {
+                    // A known type can still have malformed rows, zero axes or an overflowing payload.
+                    int el = 0, by = 0;
+                    if (basalt::block_geometry(t->type, el, by)) ++bad;
+                    else ++unknown;
                     continue;
                 }
-                uint64_t elems = 1;
-                bool ovf = t->shape.empty();
-                for (uint64_t d : t->shape) {
-                    if (d != 0 && elems > (std::numeric_limits<uint64_t>::max)() / d) { ovf = true; break; }
-                    elems *= d;
-                }
-                if (ovf || elems % (uint64_t)el != 0) {
-                    ++bad;
-                    continue;
-                }
-                const uint64_t blocks = elems / (uint64_t)el;
-                if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t)by) {
-                    ++bad;
-                    continue;
-                }
-                const uint64_t nb = blocks * (uint64_t)by;
                 if (t->offset > payload || nb > payload - t->offset) {
                     ++bad;
                     continue;
@@ -75,7 +64,7 @@ int main(int argc, char** argv) {
             std::printf("  geometry bracket: %zu out of range, %zu types unknown\n", bad, unknown);
             const std::string err = basalt::model::check_architecture(g);
             std::printf("  architecture guard: %s\n", err.empty() ? "PASS" : ("FAIL - " + err).c_str());
-            if (bad || !err.empty()) return 1;
+            if (bad || unknown || !err.empty()) return 1;
         }
         return 0;
     } catch (const std::exception& e) {

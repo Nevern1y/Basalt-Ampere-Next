@@ -75,6 +75,13 @@ class Loopback(unittest.TestCase):
             self.assertEqual(r.status, status, value.get('error'))
             return value
 
+    def test_no_ui_still_exposes_model_listing_but_not_controls(self):
+        self.options.no_ui = True
+        for path in ('/', '/library', '/web/library.js', '/api/library/status', '/native', '/api/config'):
+            with self._open(path, None) as response:
+                self.assertEqual(response.status, 404)
+        self.assertEqual(self.send('/v1/models')['data'], [])
+
     def test_controls_are_loopback_only_and_confined(self):
         path = '/api/library/status'
         for headers in ({'Origin': 'http://example.org'}, {'Host': 'example.org'}, {'X-Forwarded-For': '127.0.0.1'},
@@ -85,7 +92,7 @@ class Loopback(unittest.TestCase):
         self.assertEqual(self.send('/api/library/describe', {'repo': 'owner/model'}, status=400)['error']['code'], 'unsupported_feature')
         entry = {'id': self.library.add(self.options.state)}
         for field, value in (('max_running', True), ('max_running', 65), ('spec', -1), ('spec', '0'), ('vision', 'yes'),
-                             ('kv', 'q8'), ('kv', True), ('atx_activations', 'nvfp4'), ('atx_activations', ['int8'])):
+                             ('kv', 'q8'), ('kv', True), ('kv_resident', 'nvfp4'), ('kv_resident', ['int8'])):
             reply = self.send('/api/library/plan', {**entry, field: value}, status=400)
             self.assertEqual(reply['error']['code'], 'invalid_request')
         self.assertEqual(self.send('/v1/models')['data'], [])
@@ -95,21 +102,20 @@ class Loopback(unittest.TestCase):
 
     def test_picker_can_clear_muse_precision_when_changing_backend(self):
         # A model-specific launcher override must not follow a picker change to a different backend.
-        self.options.kv = self.options.atx_activations = 'int8'
+        self.options.kv, self.options.kv_resident = 'int8', 'host'
         folder = self.options.state.resolve()
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / 'test.gguf'
         path.write_bytes(b'GGUF' + bytes(64))
         item = dict(id=self.library.add(path))
-        for field in ('kv', 'atx_activations'):
+        for field in ('kv', 'kv_resident'):
             data = {**item, field: None}
             error = self.send('/api/library/plan', data, status=400)['error']
             self.assertEqual(error['code'], 'unsupported_feature')
-            self.assertNotIn('--' + field.replace('_', '-'), error['message'])
-            other = 'kv' if field == 'atx_activations' else 'atx-activations'
-            self.assertIn('--' + other, error['message'])
+            other = 'kv' if field == 'kv_resident' else 'kv-resident'
+            self.assertEqual([word for word in error['message'].replace(',', '').split() if word.startswith('--')], ['--' + other])
         defaults = self.send('/api/library/status')['defaults']
-        self.assertEqual((defaults['kv'], defaults['atx_activations']), ('int8', 'int8'))
+        self.assertEqual((defaults['kv'], defaults['kv_resident']), ('int8', 'host'))
 
     def choose(self, path, backend):
         entry = {'id': self.library.add(path)}
@@ -199,26 +205,40 @@ class Loopback(unittest.TestCase):
 
 
 class NativeLoad(unittest.TestCase):
-    def test_worker_cannot_drop_a_planned_atx_mode_or_drafter(self):
+    def test_worker_cannot_silently_drop_context(self):
         from unittest.mock import Mock
-        expected = dict(context=4096, slots=1, vision=False, spec=8, drafter='dflash2', kv='nvfp4', atx_activations='int8')
-        for missing in ('atx_activations', 'kv', 'spec', 'drafter', 'dense_prefill', 'attention'):
-            if missing in ('dense_prefill', 'attention'):
-                expected = dict(expected, kv='rotated-lsa', dense_prefill='int8', atx_activations='fp16', attention='bounded-lsa')
-            with self.subTest(missing=missing):
-                item = Mock(backend='basalt', facts=dict(expected, devices=[]))
+        item = Mock(backend='basalt', facts=dict(context=4096, devices=[]))
+        item.refresh.return_value = item
+        worker = Mock()
+        worker.fetch.return_value = (200, dict(loaded=True, context={'native': 2048}))
+        manager = Manager()
+        self.addCleanup(manager.close)
+        manager.worker_type = Mock(return_value=worker)
+        with self.assertRaisesRegex(Problem, 'planned context'):
+            manager.register(item, load=True)
+        self.assertIsNone(manager.status()['actual_at_load'])
+        worker.close.assert_called_once()
+
+
+    def test_reported_slots_and_vision_are_checked_not_inferred(self):
+        from unittest.mock import Mock
+        for slots, vision, error in ((1, True, 'slots'), (2, False, 'vision'), (2, True, None)):
+            with self.subTest(slots=slots, vision=vision):
+                item = Mock(backend='basalt', facts=dict(context=4096, devices=[], slots=2, vision=True, kv='int8'))
                 item.refresh.return_value = item
                 worker = Mock()
-                actual = {k: v for k, v in expected.items() if k != missing}
-                worker.fetch.return_value = (200, dict(loaded=True, context={'native': 4096}, actual=actual))
+                worker.fetch.return_value = (200, dict(loaded=True, context={'native': 4096},
+                                                        concurrency={'serving': slots}, vision={'enabled': vision}))
                 manager = Manager()
                 self.addCleanup(manager.close)
                 manager.worker_type = Mock(return_value=worker)
-                with self.assertRaisesRegex(Problem, missing):
+                if error:
+                    with self.assertRaisesRegex(Problem, error):
+                        manager.register(item, load=True)
+                    worker.close.assert_called_once()
+                else:
                     manager.register(item, load=True)
-                self.assertEqual(manager.status()['state'], 'error')
-                self.assertIsNone(manager.status()['actual_at_load'])
-                worker.close.assert_called_once()
+                    self.assertEqual(manager.status()['actual_at_load'], dict(context=4096, slots=2, vision=True))
 
 
 class ManagerIdleLock(unittest.TestCase):

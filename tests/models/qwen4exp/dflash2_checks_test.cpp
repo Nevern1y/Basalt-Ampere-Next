@@ -1,7 +1,9 @@
 // tests/models/qwen4exp/dflash2_checks_test.cpp - what the DFlash 2 loader accepts from a pack: a tensor's span (wrapping,
 // negative, odd or outside the section is refused), the projection shapes it can round, the drafter shapes inside the
 // planner's limits and those its section can hold (host only, no pack file).
-#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_legacy.hpp"
+#include "basalt/spec/dflash2_checks.hpp"
 
 #include <cstdio>
 #include <string>
@@ -43,14 +45,30 @@ int main() {
     Json none = entry("{\"bytes\": 8192}");
     check(!dflash2_span(&none, 8192, sec, off) && !dflash2_span(nullptr, 8192, sec, off), "a missing offset or entry");
 
-    check(dflash2_roundable(6144, 2048, 256, true) && dflash2_roundable(2048, 6144, 256, true), "the Qwen4 widths, NVFP4");
-    check(dflash2_roundable(512, 2048, 128, false), "a Q8 convolution");
-    check(!dflash2_roundable(2048, 6272, 256, true), "NVFP4 K a multiple of 128 but not of the chunk 256");
-    check(dflash2_roundable(2048, 6272, 128, false), "the same K in Q8 (chunk 128)");
-    check(!dflash2_roundable(2000, 2048, 256, true), "NVFP4 rows not in whole tiles");
-    check(!dflash2_roundable(0, 2048, 256, true) && !dflash2_roundable(2048, 0, 128, false), "an empty shape");
-    // Qwen4's drafter: 5 layers, 16 x 128 heads, 2 kv heads, ff 6144, conv groups of 16, 5 taps: 534.8 MB of projections
-    const uint64_t qwen4 = 534773760;
+    // Qwen4's drafter: 5 layers, 16 x 128 heads, 2 kv heads, ff 6144, conv groups of 16, 5 taps: 150.4 MB of projections as NVFP4 planes
+    const uint64_t qwen4 = 150405120;
+    {   // #15: a local UD-IQ2_S target with a quantized assistant, not a BF16-only section.
+        constexpr uint64_t bytes = 421022208;
+        ModelGeometry geometry;
+        geometry.n_embd = 2048;
+        geometry.n_layers = 40;
+        const auto meta = entry(R"({"dflash2":{"layers":5,"block":16,"mask_token_id":100,"window":2048,"heads":16,"kv_heads":2,"head_dim":128,"ff":6144,"conv_group":16,"rank":256,"top_k":16,"rope_theta":1000000,"eps":0.00001,"causal":false,"target_layers":[1,10,19,28,37],"tensors":{"fc.weight":{"type":"Q8_0","offset":0,"bytes":22282240},"layers.0.self_attn.q_proj.weight":{"type":"NVFP4_PLANES","offset":22282240,"bytes":2359296}}}})");
+        Dflash2Config config;
+        std::string err;
+        check(dflash2_shapes_fit(2048, 5, 16, 2, 128, 6144, 16, 5, bytes) && qwen4 * 32 / 9 > bytes,
+              "quantized Qwen4-35B-A3B fits below its BF16 byte count");
+        check(Dflash2Config::from_meta(meta, geometry, bytes, config, err) && config.targets.size() == 5 && config.ff == 6144,
+              "DFlash 2 config accepts a 421022208-byte section");
+        const auto* records = meta.get("dflash2")->get("tensors");
+        for (auto name : {"fc.weight", "layers.0.self_attn.q_proj.weight"}) {
+            const Json* record = records->get(name);
+            const auto count = 2048ull * 2048 * (name[0] == 'f' ? 5 : 1);
+            check(dflash2_span(record, dflash2_stored_bytes(dflash2_stored_type(record), count), bytes, off),
+                  "mixed Q8_0 and NVFP4_PLANES spans");
+        }
+        check(!Dflash2Config::from_meta(meta, geometry, qwen4 - 1, config, err) && err.find("do not fit") != std::string::npos,
+              "a section shorter than the narrowest legal payload is rejected");
+    }
     check(dflash2_shapes_fit(2048, 5, 16, 2, 128, 6144, 16, 5, qwen4), "the Qwen4 drafter's shapes in a section that holds them");
     check(!dflash2_shapes_fit(2048, 5, 16, 2, 128, 6144, 16, 5, qwen4 - 2), "the same shapes in a section 2 bytes short");
     check(!dflash2_shapes_fit(2048, 5, 1 << 30, 1 << 30, 128, 6144, 16, 5, 1ull << 40),
@@ -70,6 +88,18 @@ int main() {
           "target layers at int's and uint64's edges are refused, not wrapped");
     check(!dflash2_target_ok(layer("0"), 1) && !dflash2_target_ok(layer("0"), 0), "a model without a next layer has no targets");
 
+    const std::vector<int> taps{5, 15, 25, 35, 45};
+    const Json noncausal = layer("false");
+    check(dflash2_legacy_flash_mean(2560, 48, noncausal, taps), "legacy Flash-Next taps use stream means");
+    check(!dflash2_legacy_flash_mean(2560, 48, layer("true"), taps) &&
+              !dflash2_legacy_flash_mean(2560, 48, layer("0"), taps),
+          "only an explicit non-causal setting selects legacy means");
+    check(!dflash2_legacy_flash_mean(2048, 48, noncausal, taps) && !dflash2_legacy_flash_mean(2560, 50, noncausal, taps),
+          "other target geometries keep block-input taps");
+    check(!dflash2_legacy_flash_mean(2560, 48, noncausal, {5, 15, 25, 35}) &&
+              !dflash2_legacy_flash_mean(2560, 48, noncausal, {5, 15, 25, 45, 35}),
+          "a partial or reordered set of projection inputs keeps block-input taps");
+
     // the limits hold whatever the section holds: shapes a huge section would hold, past the row limit
     check(dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, 256, 2048), "the Qwen4 drafter's shapes are inside the limits");
     check(dflash2_shapes_fit(2048, 1, 1 << 23, 1 << 23, 128, 6144, 16, 5, UINT64_MAX) &&
@@ -81,6 +111,26 @@ int main() {
           "ff or the selector's rank past the row limit");
     check(!dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, (1 << 13) + 1, 256, 2048), "taps whose fc K passes the K limit");
     check(!dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, 0, 2048), "a zero rank");
+
+    // the record's own values: whole settings in int's range, a tensor's stored type and the bytes its values take
+    bool ok1 = true, ok2 = true;
+    const Json set = entry("{\"a\": -7, \"b\": 2147483648, \"c\": 1.0, \"q\": {\"type\": \"Q8_0\"}, \"n\": {}}");
+    check(dflash2_int(set, "a", ok1) == -7 && ok1 && dflash2_int(set, "b", ok2) == 0 && !ok2, "a setting past int's range is refused");
+    ok1 = ok2 = true;
+    check(dflash2_int(set, "c", ok1) == 0 && !ok1 && dflash2_int(set, "none", ok2) == 0 && !ok2, "a fractional or missing setting is refused");
+    // an older pack's name for a setting stands in for a missing one only
+    const Json older = entry("{\"n_layers\": 5, \"window\": 1.0, \"sliding_window\": 2048, \"heads\": 16, \"n_head\": 8}");
+    ok1 = ok2 = true;
+    check(dflash2_int(older, "layers", ok1, "n_layers") == 5 && ok1 && dflash2_int(older, "layers", ok2) == 0 && !ok2,
+          "an older pack's key is read where the loader names it");
+    ok1 = ok2 = true;
+    check(dflash2_int(older, "heads", ok1, "n_head") == 16 && ok1 && dflash2_int(older, "window", ok2, "sliding_window") == 0 && !ok2,
+          "a setting under its own key wins over the older key, also when it is refused");
+    check(dflash2_stored_type(set.get("q")) == "Q8_0" && dflash2_stored_type(set.get("n")) == "BF16" && dflash2_stored_type(nullptr) == "BF16",
+          "a tensor's stored type, BF16 when its record names none");
+    check(dflash2_stored_bytes("BF16", 6400) == 12800 && dflash2_stored_bytes("Q8_0", 6400) == 6800 &&
+              dflash2_stored_bytes("NVFP4_PLANES", 6400) == 3600 && dflash2_stored_bytes("F32", 6400) == 0,
+          "the bytes of 6400 values in each stored type, none for another");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

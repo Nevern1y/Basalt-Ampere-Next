@@ -8,28 +8,18 @@
 
 #include "schema_internal.hpp"
 
+#include <unordered_set>
+
 namespace basalt::program::grammar {
 
 namespace {
 
 using Type = JsonValue::Type;
 
-std::vector<std::string> split(const std::string& str, const std::string& delimiter) {
-    std::vector<std::string> parts;
-    size_t start = 0;
-    size_t end = str.find(delimiter);
-    while (end != std::string::npos) {
-        parts.push_back(str.substr(start, end - start));
-        start = end + delimiter.length();
-        end = str.find(delimiter, start);
-    }
-    parts.push_back(str.substr(start));
-    return parts;
-}
-
 class Builder {
     const JsonValue& root_;
     SchemaDocument& doc_;
+    bool tool_params_;
     // the targets built here, moved into doc_ once the whole schema is built
     std::map<std::string, SchemaPtr> refs_;
     // ref nodes get their target once every $ref is built, a cycle would otherwise need it too early
@@ -148,7 +138,7 @@ class Builder {
     SchemaPtr build_ref(const JsonValue& value, const std::string& path) {
         if (value.type != Type::String) fail(path, "$ref must be a string");
         const std::string& ref = value.s;
-        if (ref.compare(0, 2, "#/") != 0) {
+        if (ref != "#" && ref.compare(0, 2, "#/") != 0) {
             fail(path, "unsupported $ref " + ref + ", only references into the same document are supported");
         }
         if (refs_.find(ref) == refs_.end()) {
@@ -220,6 +210,10 @@ class Builder {
             }
         } else if (!schema.contains("properties")) {
             // {"type": "object"} on its own accepts any object
+            node->additional_properties = std::make_unique<SchemaNode>();
+        } else if (!(tool_params_ && path == "#") && schema.get("properties")->type == Type::Object && schema.get("properties")->members.empty()) {
+            // "properties": {} on a value is how generators write "any object" (#3492); only a tool's own parameter
+            // list keeps it closed ("a tool that takes no parameter")
             node->additional_properties = std::make_unique<SchemaNode>();
         }
         return node;
@@ -313,6 +307,15 @@ class Builder {
     }
 
     SchemaPtr build_node(const JsonValue& schema, const std::string& path) {
+        static constexpr int kMaxBuildDepth = 200;
+        static constexpr size_t kMaxBuildNodes = 16384;
+        struct DepthGuard {
+            int& d;
+            explicit DepthGuard(int& depth) : d(depth) { ++d; }
+            ~DepthGuard() { --d; }
+        } guard{depth_};
+        if (depth_ > kMaxBuildDepth) fail(path, "schema nesting depth exceeds limit");
+        if (++nodes_ > kMaxBuildNodes) fail(path, "schema is too large");
         // a boolean schema: `true` is the empty schema, `false` has no valid value
         if (schema.type == Type::Bool) {
             if (!schema.b) fail(path, "the schema false has no valid value");
@@ -329,14 +332,24 @@ class Builder {
         if (type && type->type == Type::Array) {
             // {"type": ["a", "b"], ...} is {"anyOf": [{"type": "a", ...}, {"type": "b", ...}]}
             if (type->items.empty()) fail(path, "type must not be empty");
-            auto node = simple(SchemaNode::AnyOf);
+            std::unordered_set<std::string> seen_types;
+            std::vector<const JsonValue*> uniq_types;
             size_t i = 0;
             for (const auto& t : type->items) {
                 const std::string item_path = path + "/type/" + std::to_string(i++);
                 if (t.type != Type::String) fail(item_path, "type array elements must be strings");
+                if (seen_types.insert(t.s).second) uniq_types.push_back(&t);
+            }
+            if (uniq_types.size() == 1) {
+                JsonValue single = schema;
+                single.set("type", *uniq_types[0]);
+                return build_node(single, path);
+            }
+            auto node = simple(SchemaNode::AnyOf);
+            for (size_t k = 0; k < uniq_types.size(); ++k) {
                 JsonValue alt = schema;
-                alt.set("type", t);
-                node->children.push_back(build_node(alt, item_path));
+                alt.set("type", *uniq_types[k]);
+                node->children.push_back(build_node(alt, path + "/type/" + std::to_string(k)));
             }
             return node;
         }
@@ -393,8 +406,11 @@ class Builder {
         fail(path, "unrecognized type " + type_name);
     }
 
+    int depth_ = 0;
+    size_t nodes_ = 0;
+
 public:
-    Builder(const JsonValue& root, SchemaDocument& doc) : root_(root), doc_(doc) {}
+    Builder(const JsonValue& root, SchemaDocument& doc, bool tool_params) : root_(root), doc_(doc), tool_params_(tool_params) {}
 
     SchemaPtr build(const JsonValue& node) {
         auto out = build_node(node, "#");
@@ -406,9 +422,9 @@ public:
 
 }  // namespace
 
-SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root) {
+SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root, bool tool_params) {
     SchemaDocument doc;
-    doc.root = Builder(root ? *root : schema, doc).build(schema);
+    doc.root = Builder(root ? *root : schema, doc, tool_params).build(schema);
     return doc;
 }
 

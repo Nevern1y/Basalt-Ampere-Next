@@ -18,7 +18,7 @@
 #include "models/glm5next/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
-#include "basalt/core/model_file.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/glm_forms.hpp"
@@ -27,18 +27,16 @@
 #include "models/glm5next/meta.hpp"
 #include "models/glm5next/model.hpp"
 
-#include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 
 namespace basalt::models::glm5next {
 namespace {
 
 class Adapter final : public model::ModelAdapter {
 public:
-    explicit Adapter(const char* name) : name_(name) {}
-
-    const char* arch() const override { return name_; }
+    const char* arch() const override { return kArch; }
 
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
 
@@ -53,37 +51,13 @@ public:
 
     // The window's rows are the start's call: --spec 0 or 1 decodes one row at a time, --spec 2 asks the pack's next-n
     // block for a draft beside the token the model already picked (the block holds one, so more than 2 is that).
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
-        if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
-        else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
-        else if (a == "--diag-teacher") o.diag_teacher = true;
-        else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
-        else return false;
-        return true;
-    }
 
-    int planned_spec(const program::CommonOptions& o) const override {
-        return o.spec >= 2 ? std::min(o.spec, 2) : 0;
-    }
-
+    // The caches of the whole --max-context are allocated at start and held (they never grow or shrink), so any --kv-pool floor
+    // is met already.
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (o.spec_given) {
-            if (o.spec < 0) {
-                basalt::log::error("basalt glm5next", "--spec %d: must be >= 0", o.spec);
-                return 2;
-            }
-            if (o.spec >= 2) {
-                core::ModelFile file;
-                std::string err;
-                const bool has_mtp = !o.model.empty() && file.open(o.model, err) && file.find("mtp/experts") != nullptr;
-                if (!has_mtp && o.spec_oracle.empty()) {
-                    basalt::log::warn("basalt glm5next", "--spec %d off: the pack has no mtp/experts section", o.spec);
-                    o.spec = 0;
-                } else if (o.spec > 2) {
-                    o.spec = 2;
-                }
-            }
-        }
+        if (o.kv_floor != 0)
+            basalt::log::info("basalt glm5next", "--kv-pool %s: the KV of the whole --max-context is allocated at start and held, so the floor is held already",
+                              core::kv_floor_text(o.kv_floor).c_str());
         return std::nullopt;
     }
 
@@ -94,42 +68,40 @@ public:
     // sm_89 (-DPEER_ADA=ON). There is no prompt stage and no layer split to deal.
     program::GpuModes gpu_modes() const override { return {2, 0, 0, true}; }
 
-    PreTokenizer pretokenizer() const override { return {"glm4", program::tokenizer::pretok_glm4}; }
+    PreTokenizer pretokenizer() const override { return {"glm4", program::tokenizer::pretok_glm4, true}; }
+
+    std::vector<PreTokenizer> pretokenizers() const override {
+        return {pretokenizer(), {"glm5", program::tokenizer::pretok_glm4, true}};
+    }
 
     model::TokenNames token_names() const override {
         return {{"<|endoftext|>", "<|user|>", "<|observation|>"}, "<|assistant|>", "<|image|>", "<|video|>", "", ""};
     }
 
-    // The name follows `<tool_call>` with nothing between them, so it is delimited by the `<arg_key>` that opens the
-    // first parameter; a parameter's name ends at the `<arg_value>` that opens its value, and both string and
-    // non-string values are written the same way. GLM writes one `<tool_call> .. </tool_call>` block per call.
+    // Each parameter opens with `<arg_key>`. A call without parameters closes right after the function name.
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
         f.call_open = "<tool_call>";
         f.call_close = "</tool_call>";
         f.fn_open = "";
-        f.fn_mid = "<arg_key>";
+        f.fn_mid = "";
         f.fn_close = "";
-        f.param_open = "";
+        f.param_open = "<arg_key>";
         f.param_mid_text = f.param_mid_value = "</arg_key><arg_value>";
         f.param_close = "</arg_value>";
         f.text_end = "</arg_value>";
         f.trigger = "<tool_call>";
         return f;
     }
-
-private:
-    const char* name_;
 };
 
 }  // namespace
 
 std::unique_ptr<model::ModelAdapter> make_adapter() {
     // A pack converted from the release's GGUF keeps that file's `general.architecture` (glm5-next) in its gguf_kv,
-    // which is what the registry looks an adapter up by; the same adapter answers to it. Packs this converter writes
-    // carry kArch and need no alias.
-    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(kGgufArch));
-    return std::make_unique<Adapter>(kArch);
+    // which is what the registry looks an adapter up by; the same adapter is found by it and still reports kArch.
+    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(), kGgufArch);
+    return std::make_unique<Adapter>();
 }
 
 }  // namespace basalt::models::glm5next

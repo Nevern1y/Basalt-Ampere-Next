@@ -1,9 +1,8 @@
 #include "experts.hpp"
-#include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/on_device.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -12,53 +11,13 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <utility>
 #include <vector>
 #include <future>
 
 namespace basalt::prefill {
 using namespace detail;
-
-bool Prefill::Run::Chunk::Experts::Group::cpu_download(int64_t rows) {
-    const size_t want = (size_t) rows * N;
-    if (m.cpu_x_n < want) {
-        core::progress_at("reading the prompt (batched): the CPU share's activations, page-locked at layer", l, p0);
-        if (m.cpu_s != nullptr) cudaStreamSynchronize(m.cpu_s);
-        if (m.cpu_x) cudaFreeHost(m.cpu_x);
-        m.cpu_x = nullptr;
-        m.cpu_x_n = 0;
-        // The number of selected rows changes by layer. Grow geometrically, never
-        // pin more than the full input would have required.
-        const size_t cap = std::min((size_t) T * N, 2 * want);
-        if (cudaHostAlloc((void**) &m.cpu_x, cap * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-            err = "prefill: cannot allocate the CPU experts' activations";
-            return false;
-        }
-        m.cpu_x_n = cap;
-    }
-    if ((!m.cpu_s && cudaStreamCreateWithFlags(&m.cpu_s, cudaStreamNonBlocking) != cudaSuccess) ||
-        (!m.cpu_ev_x && cudaEventCreateWithFlags(&m.cpu_ev_x, cudaEventDisableTiming) != cudaSuccess)) {
-        err = "prefill: cannot create the CPU experts' stream or event";
-        return false;
-    }
-    // The router is synchronized. The CPU owns Dm's tail until finish() uploads
-    // the results. Its mapped input IDs remain live through the copy event.
-    const float* src = m.mixed;
-    if (rows < T) {
-        float* packed = m.Dm + (T * K - rows_cpu) * N;
-        basalt::kernels::gather_rows(reinterpret_cast<const uint8_t*>(src), N * sizeof(float),
-                                     m.grp_dev + 2 * m.grp_tk + T * K - rows_cpu, rows,
-                                     reinterpret_cast<uint8_t*>(packed), m.cpu_s);
-        src = packed;
-    }
-    if (cudaMemcpyAsync(m.cpu_x, src, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s) != cudaSuccess ||
-        cudaEventRecord(m.cpu_ev_x, m.cpu_s) != cudaSuccess) {
-        err = "prefill: the CPU experts' activation transfer failed";
-        return false;
-    }
-    core::progress_at("reading the prompt (batched): layer", l, p0);
-    return true;
-}
 
 void Prefill::Run::Chunk::Experts::Group::cpu_select() {
     if (cpu_maybe) {
@@ -95,11 +54,14 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
 bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
     // unweighted rows land in Dm's row order, so the combine weights them like any other row
     if (rows_cpu > 0) {
+        if (!m.cpu_s && cudaStreamCreateWithFlags(&m.cpu_s, cudaStreamNonBlocking) != cudaSuccess) {
+            err = "prefill: cannot create the CPU experts' stream";
+            return false;
+        }
         const size_t want = (size_t) rows_cpu * N;
         if (m.cpu_rows_n < want) {
-            // same as the activations above: the name goes on the page-locked allocation, not on the layer
+            // The routing sync has already retired the previous layer's upload.
             core::progress_at("reading the prompt (batched): the CPU share's rows, page-locked at layer", l, p0);
-            if (m.cs != nullptr) cudaStreamSynchronize(m.cs);
             if (m.cpu_rows) cudaFreeHost(m.cpu_rows);
             m.cpu_rows = nullptr;
             m.cpu_rows_n = 0;
@@ -112,43 +74,58 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             core::progress_at("reading the prompt (batched): layer", l, p0);
         }
         const int64_t r0c = T * K - rows_cpu;
+        m.cpu_inputs.group((size_t) T, src_h + r0c, (size_t) rows_cpu);
+        const size_t inputs = m.cpu_inputs.tokens.size();
         const basalt::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) l];
         namespace kc = basalt::kernels::cpu;
         const bool q2 = kc::q2_native_kernels(cf.gu_type);
-        // Sparse CPU share: pack only its rows, including the occasional repeated
-        // token. Otherwise copy the input once and quantize shared tokens only once.
-        const bool packed = grp_mapped && rows_cpu * 2 <= T;
-        const size_t inputs = (size_t) (packed ? rows_cpu : T);
         if (q2 && m.cpu_actq.size() < inputs) m.cpu_actq.resize(inputs);
         const size_t act_stride = kc::native_act_stride();   // an EXL3 layer's activation is its floats
         if (!q2 && m.cpu_nact.size() < inputs * act_stride) m.cpu_nact.resize(inputs * act_stride);
         // the jobs are built here: the source's blob() is not for two threads at once
-        if (!packed) m.cpu_need.assign(inputs, 0);
         m.cpu_jobs.clear();
+        const bool per_exp = lay.has_per_expert(l);
+        auto per_fmts = std::make_shared<std::vector<kc::NativeFmt>>();
+        if (per_exp) per_fmts->reserve((size_t) m.g->n_expert);
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             if (!on_cpu[(size_t) e]) continue;
             kc::ExpertJobMulti j;
             j.blob = m.src->blob(l, e);
             if (j.blob == nullptr) { err = "prefill: expert source has no blob"; return false; }
+            if (per_exp) {
+                kc::NativeFmt ef;
+                std::string ferr;
+                if (!kc::native_fmt(lay.gu_type(l, e), lay.d_type(l, e), cf.n_embd, cf.n_ff, ef, ferr,
+                                    cf.swiglu_limit, lay.up_type(l, e))) {
+                    err = "prefill: " + ferr;
+                    return false;
+                }
+                per_fmts->push_back(ef);
+                j.fmt = &per_fmts->back();
+            }
             j.nt = m.cnt[(size_t) e];
             for (int r = 0; r < j.nt; ++r) {
                 const int64_t pr = (int64_t) m.off[(size_t) e] + r;
-                const int64_t tk = packed ? pr - r0c : src_h[(size_t) pr];
-                if (!packed) m.cpu_need[(size_t) tk] = 1;
-                if (q2) j.act[r] = &m.cpu_actq[(size_t) tk];
-                else j.nact[r] = m.cpu_nact.data() + (size_t) tk * act_stride;
+                const size_t slot = (size_t) m.cpu_inputs.slot[(size_t) src_h[(size_t) pr]];
+                if (q2) j.act[r] = &m.cpu_actq[slot];
+                else j.nact[r] = m.cpu_nact.data() + slot * act_stride;
                 j.out[r] = m.cpu_rows + (size_t) (pr - r0c) * N;
             }
             m.cpu_jobs.push_back(j);
         }
-        if (!cpu_download(inputs)) return false;
-        cpu_fut = std::async(std::launch::async, [&m = m, &cf, q2, inputs, packed, &owner = owner, act_stride]() -> bool {
+        if (copy_cpu_inputs(m.cpu_rows, m.mixed, (size_t) N, m.cpu_inputs.tokens, m.cpu_s) != cudaSuccess) {
+            cudaStreamSynchronize(m.cpu_s);
+            err = "prefill: cannot submit CPU expert inputs";
+            return false;
+        }
+        cpu_fut = std::async(std::launch::async, [&m = m, &cf, q2, inputs, &owner = owner, act_stride, per_fmts]() -> bool {
             const core::OnDevice od(m.device);
-            if (cudaEventSynchronize(m.cpu_ev_x) != cudaSuccess) return false;
-            for (size_t t = 0; t < inputs; ++t) {
-                if (!packed && !m.cpu_need[t]) continue;
-                if (q2) kc::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);
-                else kc::native_quant_act(cf, m.cpu_x + (size_t) t * N, m.cpu_nact.data() + (size_t) t * act_stride);
+            if (cudaStreamSynchronize(m.cpu_s) != cudaSuccess) return false;
+            // Each input may feed several jobs. Finish all quantization before any job writes back to cpu_rows.
+            for (size_t i = 0; i < inputs; ++i) {
+                const float* x = m.cpu_rows + i * N;
+                if (q2) kc::act_quant_any(x, (int) N, m.cpu_actq[i]);
+                else kc::native_quant_act(cf, x, m.cpu_nact.data() + i * act_stride);
             }
             owner.cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
             return true;

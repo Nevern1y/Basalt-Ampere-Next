@@ -1,0 +1,48 @@
+{
+  "submitter": "kawaii-not-kawaii",
+  "date": "2026-12-30",
+  "commit": "4aaccf2abd",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3080",
+      "vram_gib": 20,
+      "power_w": 220,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 13.5,
+      "sm_mhz": 1650,
+      "mem_mhz": 9251
+    },
+    {
+      "name": "RTX 3080",
+      "vram_gib": 20,
+      "power_w": 220,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 13.5,
+      "sm_mhz": 1650,
+      "mem_mhz": 9251
+    }
+  ],
+  "ram_gib": 39,
+  "cpu": "AMD Ryzen 9 3900X, 6 cores",
+  "ram_gbps": 38.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2808.4,
+  "prefill_64k_tps": 6771.6,
+  "decode_tps": 310.4,
+  "decode_conv_tps": 192.0,
+  "decode_struct_tps": 397.2,
+  "decode_prose_tps": 164.9,
+  "accept_conv_pct": 65.8,
+  "accept_struct_pct": 86.0,
+  "accept_prose_pct": 60.8,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 6.5,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 66661 --kv int8",
+  "notes": "Modded 20GB RTX 3080s (220W, +120MHz/1650MHz cap, KVM PCIe 4.0 x8, no P2P); abliterated NVFP4; ampere.3 pending #148/ampere.5"
+}

@@ -1,34 +1,43 @@
 // src/models/hy4flash/model.cpp - loads a Hy4-flash pack: the dense tensors to the main card, the embedding to host memory,
 // the routed experts to RAM.
+#include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/clock.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "models/hy4flash/f32_read_matrices.hpp"
 #include "models/hy4flash/model.hpp"
 
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/pack_json.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/platform/direct_file.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
+#include "models/hy4flash/session_bufs.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstring>
 #include <iterator>
-#include <numeric>
+#include <set>
 #include <string_view>
 
 namespace basalt::models::hy4flash {
 namespace {
 constexpr uint64_t kGiB = 1ull << 30;
-constexpr uint64_t kPoolModuleRoom = 512ull << 20;   // the KV pool leaves the kernel modules and graphs still to load their room
-constexpr uint64_t kPoolPromptRoom = 1ull << 30;     // ... and a prompt chunk's buffers
 constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeBF16 = 30;   // ggml's BF16
@@ -57,16 +66,19 @@ constexpr float kLayerSlotWeights[41] = {1.380f, 1.420f, 1.410f, 1.310f, 1.195f,
 Hy4Model::Hy4Model() = default;
 
 size_t Hy4Model::expert_stride() const {
-    size_t blob = 0, unit = 16;
-    for (const ExpertLayer& el : pack_.experts) {
-        blob = std::max<size_t>(blob, el.blob_bytes);
-        if (!el.present) continue;
-        for (int t : {el.gu_type, el.d_type}) {
-            const size_t ts = ggml_type_size((ggml_type) t);
-            if (ts > 0) unit = std::lcm(unit, ts);
-        }
+    size_t largest = 0;
+    for (const ExpertLayer& el : pack_.experts) largest = std::max(largest, el.stage_stride());
+    return largest;
+}
+
+bool Hy4Model::all_stq_layers() const {
+    bool any = false;
+    for (const ExpertLayer& e : pack_.experts) {
+        if (!e.present) continue;
+        any = true;
+        if (!layer_is_exl3(e)) return false;
     }
-    return (blob + unit - 1) / unit * unit;
+    return any;
 }
 
 Hy4Model::~Hy4Model() {
@@ -89,11 +101,13 @@ Hy4Model::~Hy4Model() {
             shared_tier_[(size_t) c].h_rows = nullptr;
         }
     }
-    for (auto& [name, t] : dev_)
-        if (t.ptr) {
+    for (auto& [name, t] : dev_) {
+        void* p = t.q8_planes_base ? (t.q8_planes_row0 == 0 ? t.q8_planes_base : nullptr) : t.ptr;
+        if (p) {
             const core::OnDevice dev(t.device >= 0 ? t.device : device_);
-            cudaFree(t.ptr);
+            cudaFree(p);
         }
+    }
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -137,7 +151,20 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.n_ff = g.n_ff_exp;
     for (int l = lo; l < lo + n; ++l) {
         const ExpertLayer& e = pack_.experts[(size_t) l];
-        s.layers.push_back({e.gu_type, e.d_type, e.offset, e.blob_bytes, g.clamp_exp[(size_t) l]});
+        core::ExpertTierSpec::Layer tl;
+        tl.gu_type = e.gu_type;
+        tl.d_type = e.d_type;
+        tl.offset = e.offset;
+        tl.blob_bytes = e.blob_bytes;
+        tl.clamp = g.clamp_exp[(size_t) l];
+        if (e.has_per_expert()) {   // v8: the expert's own type and place inside the layer (expert_tier.hpp)
+            tl.expert_gu_type = e.expert_gu_type;
+            tl.expert_up_type = e.expert_gu_type;
+            tl.expert_d_type = e.expert_d_type;
+            tl.expert_offset = e.expert_off;
+            tl.expert_bytes = e.expert_bytes;
+        }
+        s.layers.push_back(std::move(tl));
     }
     s.path = path_;
     s.fd = fd_;
@@ -154,11 +181,11 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.diag_tier_frozen = flags_.diag_tier_frozen;
     s.route_tail_skip = flags_.route.tail_skip;
     s.route_prior = flags_.route.prior;
-    // When --vram-reserve-mib is omitted, adapter.cpp passes 0 (not the 700 MiB global option default), leaving only
-    // kModuleRoom (512 MiB) free — too tight on a single card for 41-layer graph capture + mmq scratch (#1165).
-    // Honour explicit --vram-reserve-mib as requested, and avoid stacking 1536 MiB on every card of a layer split.
-    s.vram_reserve_mib = ctxp::tier_vram_reserve_mib(flags_.vram_reserve_mib, flags_.vram_reserve_given, cards());
+    s.vram_reserve_mib = vram_reserve().mib;
+    s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)
+    s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
     s.peer_reserve_mib = flags_.peer_reserve_mib;
+    s.peer_reserves_mib = flags_.peer_reserves_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;
     if (cards() == 1) {
@@ -190,8 +217,15 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.share_max_tokens = kMaxChunk;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
-    s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
-    s.host_cache_keep = engram_ ? engram_->ram_bytes() : 0;
+    if (has_stq_layers()) {   // the STQ decode's non-evicting fetch slots for cold RAM misses, and the peer card's
+        s.fetch_scratch = 24;                 // reserved prefill buffers beside its decode tier (the tier caps them at 10% of its free VRAM)
+        s.fetch_spill_hits = gpus_.cards.size() <= 1;   // stage ready pinned RAM hits through non-evicting scratch while spilling
+        // StqPeerPrefill's exact footprint on the peer at its largest chunk (2048 rows, 1536x1536): 99,237,440 B
+        // beside the chunk's token rows and activations (6208 B per prompt row) -- 288.6 MiB at the 32768-row cap,
+        // plus the 64 MiB its open() keeps back for streams and driver overhead: 384 MiB covers the worst chunk.
+        s.peer_prefill_reserve_bytes = 384ull << 20;
+    }
+    if (card == 0) s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
     return s;
 }
 
@@ -199,48 +233,52 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
 
 namespace {
 
-// The session's row constants (session.cpp): the rows of one attention step inside a chunk, and the indexer's raw ring.
+// The session's row constants (session_bufs.hpp): the rows of one attention step inside a chunk, and the indexer's raw ring.
 constexpr int kSplitAttRows = 2048;
 constexpr int kSplitRawRing = kSplitAttRows + 16;
-constexpr int kSplitSwaStep = 256;   // a window layer's ring beside its window (session.cpp kSwaStep)
+constexpr int kSplitSwaStep = 256;   // a window layer's ring beside its window (session_bufs.hpp kSwaStep)
 // what a card holds for the forward's row buffers and state whatever its layers (the prompt path halves its chunk until
 // the buffers fit, so this is the floor a run needs, not what it spends)
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;
 
-/// The layer `name` belongs to ("blk.<l>.*"), -1 for a global tensor.
-int tensor_layer(const std::string& name) {
-    if (name.compare(0, 4, "blk.") != 0) return -1;
-    size_t i = 4;
-    int l = 0;
-    while (i < name.size() && name[i] >= '0' && name[i] <= '9') l = l * 10 + (name[i++] - '0');
-    return i < name.size() && name[i] == '.' && i > 4 ? l : -1;
-}
+/// Makes `dev` the current card while it lives and puts the previous one back on the way out; reads the card wrong, it touches nothing.
+class OnDevice {
+public:
+    explicit OnDevice(int dev) : dev_(dev) {
+        got_ = cudaGetDevice(&prev_) == cudaSuccess;
+        if (got_ && prev_ != dev_) (void) cudaSetDevice(dev_);
+    }
+    OnDevice(const OnDevice&) = delete;
+    OnDevice& operator=(const OnDevice&) = delete;
+    ~OnDevice() { if (got_ && prev_ != dev_) (void) cudaSetDevice(prev_); }
 
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
+private:
+    int prev_ = -1, dev_;
+    bool got_ = false;
+};
+
+}  // namespace
+
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
-    if (name == "output.weight" && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
+    if (name == "output.weight" && t.type == kTypeBF16 && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
     if (name.size() > kRouterSuffix.size() && name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0 &&
         t.type == kTypeF32)
         return t.bytes / 2;
     return t.bytes;
 }
 
-using core::OnDevice;
-
-}  // namespace
-
 model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
     const int64_t want = req_->max_context > 0 ? req_->max_context : kDefaultContext;
-    const int srow = fp8_ ? ctxp::kFp8RowBytes : ctxp::kRowWidth * (f32_ ? 4 : 2);   // a sparse layer's latent row
+    const int srow = kv_row_bytes(kv_row_);   // a sparse layer's latent row
     const uint64_t pools = (uint64_t) want / ctxp::kPoolSize + 1;
     model::SplitSpec s;
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
         if (g.swa[(size_t) l])
-            bytes += (uint64_t) (g.window + kSplitSwaStep) * ctxp::kRowWidth * (f32_ ? 4 : 2);   // the window layer's ring
+            bytes += (uint64_t) (g.window + kSplitSwaStep) * ctxp::kRowWidth * (cache_f32() ? 4 : 2);   // the window layer's ring
         else
             bytes += (uint64_t) want * srow + pools * ctxp::kPoolRowBytes + 2ull * kSplitRawRing * g.idx_dim * 4;   // caches, pool, raw rings
         s.layer.push_back(bytes);
@@ -249,7 +287,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     // buffers' floor on both
     uint64_t head_side = 0;
     for (const auto& [name, t] : pack_.tensors)
-        if (tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
+        if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
             head_side += tensor_dev_bytes(name, t);
     if (req_ && req_->draft) {   // the drafter rides with the head: count it before dfly_plan allocates it
         uint64_t dfly_b = 0;
@@ -257,12 +295,16 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
         if (dfly_weight_bytes(pack_, dfly_b, derr)) head_side += dfly_b;   // a broken meta: dfly_plan refuses it with its words
     }
     s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
+    if (has_stq_layers()) {   // the STQ prompt path's per-card scratch: the FP16 dequant ring, the gate/up intermediate,
+        const uint64_t stq_room = ctxp::stq_split_room_bytes(g.n_latent, g.n_ff_exp);   // the fused path and the staging (session's build_scratch)
+        for (uint64_t& f : s.fixed) f += stq_room;
+    }
     split_room_.clear();
     uint64_t room_total = 0;
     for (const model::GpuCards::Card& card : c.cards) {
         OnDevice here(card.device);
         size_t free_b = 0, total_b = 0;
-        const uint64_t r = basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
         split_room_.push_back(r);
         room_total += r;
     }
@@ -279,8 +321,12 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
         const double base_w =
             use_weights ? std::max(0.1, 2.0 * (double) kLayerSlotWeights[(size_t) (l - g.n_dense)] - 1.0) : 1.0;
         // Weight by real per-expert bytes so mixed-quant packs (e.g. Q6_K + NVFP4) balance VRAM bytes across cards;
-        // for homogeneous packs blob_bytes is constant and cancels out identically in wl / wsum.
-        return base_w * (double) pack_.experts[(size_t) l].blob_bytes;
+        // for homogeneous packs blob_bytes is constant and cancels out identically in wl / wsum. A v8 layer's mean
+        // expert (its exact blobs summed over the experts) takes the place of the uniform blob.
+        const ExpertLayer& el = pack_.experts[(size_t) l];
+        const double exp_bytes =
+            el.has_per_expert() ? (double) (el.total_bytes(g.n_expert) / (uint64_t) el.expert_bytes.size()) : (double) el.blob_bytes;
+        return base_w * exp_bytes;
     };
     for (int l = 0; l < g.n_layers; ++l) {
         base_total += s.layer[(size_t) l];
@@ -291,7 +337,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
         for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
             const double wl = moe_weight(l);
             if (wl <= 0.0) continue;
-            const uint64_t full_e = pack_.experts[(size_t) l].blob_bytes * (uint64_t) g.n_expert;
+            const uint64_t full_e = pack_.experts[(size_t) l].total_bytes(g.n_expert);
             const uint64_t want_e = (uint64_t) (expert_budget * (wl / wsum));
             if (full_e > 0) s.layer[(size_t) l] += std::min(want_e, full_e);
         }
@@ -314,7 +360,7 @@ bool Hy4Model::split_place(const model::SplitCut& cut, const std::vector<int>& d
         for (int l : ix) lo = std::min(lo, l);
         if (lo < cut_l) {
             err = "gpu-mode split: the drafter reads target layer " + std::to_string(lo) + ", which its card does not run; "
-                  "give the second part a --diag-gpu-cut past layer " + std::to_string(lo) + " (or --spec 0)";
+                  "cut the model at layer " + std::to_string(lo) + " or before, with --diag-gpu-cut (or use --spec 0)";
             return false;
         }
     }
@@ -360,6 +406,10 @@ std::string Hy4Model::gpu_report(int card) const {
     return p ? p->peer_report((size_t) card) : std::string();
 }
 
+program::VramReserve Hy4Model::vram_reserve() const {
+    return program::resolve_vram_reserve(flags_.vram_reserve_given, flags_.vram_reserve_mib, models::default_vram_reserve_mib(models::kHy4flashReserve, cards()), 0);
+}
+
 model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                              std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "hy4flash: no model path"};
@@ -381,18 +431,85 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     desc_.n_ff_exp = g.n_ff_exp;
     desc_.n_expert_shared = g.n_shared;
     desc_.context_length = g.context_length;
-    for (const ExpertLayer& e : pack_.experts) {
+    // the grouped kernels take every layer's routed pair (and every per-expert pair in a v8 pack): refuse unsupported at load
+    auto check_pair = [&](int l, int gu_t, int d_t, uint64_t want_bytes, int expert_idx) -> bool {
+        const bool exl3 = is_exl3_type(gu_t);
+        if (!(exl3 ? kernels::exl3_expert_supported(gu_t, d_t, g.n_latent, g.n_ff_exp)
+                   : kernels::native_expert_supported(gu_t, d_t, g.n_latent, g.n_ff_exp))) {
+            err = "layer " + std::to_string(l) +
+                  (expert_idx >= 0 ? (" expert " + std::to_string(expert_idx)) : "") +
+                  ": no grouped expert kernels for gate/up " +
+                  std::string(ggml_type_name((uint32_t) gu_t)) + " (" + std::to_string(gu_t) +
+                  "), down " + std::string(ggml_type_name((uint32_t) d_t)) + " (" + std::to_string(d_t) + ")";
+            return false;
+        }
+        const kernels::NativeExpertLayout L = kernels::native_expert_layout(gu_t, d_t, g.n_latent, g.n_ff_exp);
+        if (want_bytes > 0 && L.bytes != want_bytes) {
+            err = "layer " + std::to_string(l) +
+                  (expert_idx >= 0 ? (" expert " + std::to_string(expert_idx)) : "") +
+                  ": expert blob size " + std::to_string(want_bytes) + " does not match layout " + std::to_string(L.bytes);
+            return false;
+        }
+        return true;
+    };
+    bool has_exl3 = false;
+    for (int l = 0; l < g.n_layers; ++l) {
+        const ExpertLayer& e = pack_.experts[(size_t) l];
+        if (e.present) {
+            if (e.has_per_expert()) {
+                // v8: a layer runs one path. Its experts are all EXL3/STQ (the grouped dispatch and the prompt
+                // dequant take each expert's own rate) or all plain quant types sharing the layer line's pair
+                // (every uniform launch and the MMQ prompt path read the layer-level types).
+                const bool fam0 = is_exl3_type(e.gu_type_of(0));
+                const bool pair0 = kernels::cpu::stq_pair_supported(e.gu_type_of(0));
+                if (is_exl3_type(e.gu_type) != fam0 || is_exl3_type(e.d_type) != fam0 ||
+                    (fam0 && (kernels::cpu::stq_pair_supported(e.gu_type) != pair0 ||
+                              kernels::cpu::stq_pair_supported(e.d_type) != pair0)))
+                    return {model::Status::Error, "hy4flash: layer " + std::to_string(l) +
+                                             " layer-line types do not match its per-expert codebook family"};
+                std::set<int> gu_types, d_types;
+                for (int ex = 0; ex < g.n_expert; ++ex) {
+                    gu_types.insert(e.gu_type_of(ex));
+                    d_types.insert(e.d_type_of(ex));
+                    if (!check_pair(l, e.gu_type_of(ex), e.d_type_of(ex), e.blob_size(ex), ex))
+                        return {model::Status::Error, "hy4flash: " + err};
+                    if (is_exl3_type(e.gu_type_of(ex)) != fam0)
+                        return {model::Status::Error, "hy4flash: layer " + std::to_string(l) +
+                                                 " mixes EXL3/STQ and plain experts (one layer runs one family)"};
+                    if (fam0 && kernels::cpu::stq_pair_supported(e.gu_type_of(ex)) != pair0)
+                        return {model::Status::Error, "hy4flash: layer " + std::to_string(l) +
+                                                 " mixes EXL3-mul1 and STQ-PAIR1 experts (one layer runs one codebook)"};
+                    if (!fam0 && (e.gu_type_of(ex) != e.gu_type || e.d_type_of(ex) != e.d_type))
+                        return {model::Status::Error, "hy4flash: layer " + std::to_string(l) + " expert " + std::to_string(ex) +
+                                                 "'s types differ from the layer line, which the prompt path reads"};
+                    if (!fam0 && e.blob_size(ex) != e.blob_bytes)
+                        // the MMQ prompt products step expert to expert at the layer's stride: a plain layer's experts must
+                        // all fill the layer's slot exactly
+                        return {model::Status::Error, "hy4flash: layer " + std::to_string(l) + " expert " + std::to_string(ex) +
+                                                  "'s blob is smaller than the layer's slot, which the prompt path strides by"};
+                }
+                // the v8 grouped dispatch keeps one bucket per distinct rate in fixed-size arrays (session's
+                // kStqMaxBuckets == kExl3MaxRateBuckets): covers all 11 EXL3 and 36 W16/sub-24/W18 PAIR1 rates
+                if (fam0 && (gu_types.size() > (size_t) kernels::cpu::kExl3MaxRateBuckets ||
+                             d_types.size() > (size_t) kernels::cpu::kExl3MaxRateBuckets))
+                    return {model::Status::Error, "hy4flash: layer " + std::to_string(l) +
+                                                  " mixes more expert rates than the grouped kernel runs"};
+            } else if (!check_pair(l, e.gu_type, e.d_type, e.blob_bytes, -1)) {
+                return {model::Status::Error, "hy4flash: " + err};
+            }
+            has_exl3 = has_exl3 || layer_is_exl3(e);
+        }
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
+    stq_pack_ = has_exl3;
     diag_dump_ = req.diag_dump;
     if (!diag_dump_.empty()) basalt::log::info("basalt hy4flash", "--diag-dump: each layer's streams to %s", diag_dump_.c_str());
 
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return {model::Status::Error, "hy4flash: cannot open " + path};
     const int file = reads.file_fd(fd_);
-    fp8_ = req.kv == "fp8";
-    f32_ = req.kv == "f32";
+    kv_row_ = kv_row_format(req.kv);
     diag_rows_ = req.diag_rows;
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
     req_ = &req;
@@ -431,13 +548,35 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // the output head: the pack's BF16 rows rounded to Q8_0 as they load, read by the target and the drafts alike
-        const bool head_q8 = name == "output.weight";
-        if (head_q8) {
-            if (t.type != kTypeBF16 || t.shape.size() != 2 || t.shape[0] % 32 != 0)
-                return {model::Status::Error, "hy4flash: output.weight is not BF16 rows of whole Q8_0 blocks"};
-            d.type = kTypeQ8_0;
-            d.bytes = t.shape[0] * t.shape[1] / 32 * 34;
+        // A pack may store a matrix F() reads as f32 in a block format (f32_read_matrices.hpp lists them): F() would
+        // hand the kernel the raw blob, shorter than the f32 it is read as. Dequantize it on its way to the device; a
+        // type with no conversion fails closed here instead of over-reading.
+        const auto fr = f32_read::decide(name, t.type);
+        if (fr.unsupported)
+            return {model::Status::Error, "hy4flash: " + name + " is stored as type " + std::to_string(t.type) + ", which the f32 path cannot read"};
+        if (fr.conv != core::Conv::Copy) {
+            uint64_t values = 1;
+            for (uint64_t dim : t.shape) values *= dim;
+            d.bytes = core::conv_out_bytes(fr.conv, t.bytes);
+            if (values == 0 || t.bytes % core::conv_unit(fr.conv) != 0 || d.bytes != values * 4)
+                return {model::Status::Error, "hy4flash: " + name + " is not whole blocks of its type for its shape"};
+            d.type = kTypeF32;
+        }
+        // Only BF16 heads need conversion. The target and DFly2.1 share native quantized rows.
+        const bool head_q8 = name == "output.weight" && t.type == kTypeBF16;
+        if (name == "output.weight") {
+            if (t.shape.size() != 2 || t.shape[0] != (uint64_t) g.n_embd || t.shape[1] != (uint64_t) g.n_vocab)
+                return {model::Status::Error, "hy4flash: output.weight does not match the vocabulary and embedding"};
+            if (head_q8) {
+                if (g.n_embd % 32 || t.bytes != t.shape[0] * t.shape[1] * 2)
+                    return {model::Status::Error, "hy4flash: invalid BF16 output.weight rows"};
+                d.type = kTypeQ8_0;
+                d.bytes = tensor_dev_bytes(name, t);
+            } else if (!kernels::native_mmvq_supported(t.type) || t.type < 0 || t.type >= GGML_TYPE_COUNT ||
+                       ggml_blck_size((ggml_type) t.type) <= 0 || g.n_embd % ggml_blck_size((ggml_type) t.type) ||
+                       t.bytes != kernels::native_mmvq_weight_bytes(t.type, g.n_embd, g.n_vocab)) {
+                return {model::Status::Error, "hy4flash: unsupported output.weight type or row size"};
+            }
         }
         // The router's weights are BF16 in the checkpoint and F32 in the pack (low 16 bits are zero): load as BF16
         // (exact bit-for-bit logits, 123 MiB VRAM saved -> ~32 more expert slots on GPU 0, half router traffic).
@@ -448,7 +587,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             d.bytes = t.bytes / 2;
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
-        const int tl = tensor_layer(name);
+        const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         OnDevice here(d.device);
         // the prompt products (MMQ) read the last row of a matrix whose rows are not a multiple of 256 values on to the next
@@ -467,6 +606,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         it.device = d.device;
         if (head_q8) it.conv = core::Conv::Bf16ToQ8_0;
         if (router_bf16) it.conv = core::Conv::Bf16High;
+        if (fr.conv != core::Conv::Copy) it.conv = fr.conv;
         reads.add(it);
         dense += d.bytes;
         dev_.emplace(name, std::move(d));
@@ -478,13 +618,29 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (dfly_) {
         const DevTensor* out_w = tensor("output.weight");
         if (!out_w || !out_w->ptr) return {model::Status::Error, "hy4flash: pack has no output.weight tensor"};
-        dfly_->head_q8 = out_w->ptr;   // the drafts read the target's own Q8_0 head
+        if (!dfly_->dims.lc_rank && out_w->type != kTypeQ8_0)
+            return {model::Status::Error, "hy4flash: DFly2 requires a Q8_0 output.weight"};
+        dfly_->head_q8 = out_w->ptr;
+        dfly_->head_type = out_w->type;
     }
     // [vision] the image encoder staged before the context and the tier are sized: it holds no VRAM afterwards
     if (req.vision) {
         if (!vis_.stage(pack_.vision, g.n_embd, err)) return {model::Status::Error, "hy4flash: vision: " + err};
         basalt::log::info("basalt hy4flash", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows the "
                           "expert tier's slots while it is read", (double) vis_.weights_bytes() / 1048576.0);
+    }
+    // the Engram table before the context and the tier are sized: under --ple-io ram its RAM is taken and held here,
+    // and its bytes are a part of the start's one pass
+    if (pack_.engram.present) {
+        engram_ = std::make_unique<ngram::PleReader>();
+        const EngramInfo& e = pack_.engram;
+        if (req.ple_io == "ram") {
+            if (!engram_ram_.open(path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, reads, err) ||
+                !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
+                return {model::Status::Error, "hy4flash: " + err};
+        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+            return {model::Status::Error, "hy4flash: " + err};
+        }
     }
     // the context: refused when its caches would take more than half of what the weights leave; with a split, per card, and
     // the run takes what both cards agree on (--diag-gpu-same puts both parts on one card, which sizes as a single card does)
@@ -498,8 +654,8 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                     if (card_of(l) == c && !g.swa[(size_t) l]) ++sparse;
                 OnDevice here(card_device(c));
                 size_t free_b = 0, total_b = 0;
-                basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
-                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, fp8_);
+                basalt::core::gpu_mem_info(&free_b, &total_b);
+                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_);
                 if (!p.error.empty())
                     return {model::Status::Error, "hy4flash: card " + std::to_string(c) + ": " + p.error};
                 least = least == 0 ? p.context : std::min(least, p.context);
@@ -507,28 +663,16 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             ctx_ = least;
         } else {
             size_t free_b = 0, total_b = 0;
-            basalt::core::gpu_spendable_mem_info(&free_b, &total_b);
+            basalt::core::gpu_mem_info(&free_b, &total_b);
             int sparse = 0;
             for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
-            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, fp8_);
+            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_);
             if (!p.error.empty()) return {model::Status::Error, "hy4flash: " + p.error};
             ctx_ = p.context;
         }
     }
     basalt::log::info("basalt hy4flash", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(), (double) dense / (double) kGiB);
 
-    if (pack_.engram.present) {
-        engram_ = std::make_unique<ngram::PleReader>();
-        const EngramInfo& e = pack_.engram;
-        // Map now so tier_spec() reserves its RAM; lock/touch in attach() after the expert tier's reads finish so
-        // buffered expert reads cannot evict unlocked Engram pages from the OS page cache.
-        if (req.ple_io == "ram") {
-            if (!engram_->open_ram(path, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false))
-                return {model::Status::Error, "hy4flash: " + err};
-        } else if (!engram_->open(path, e.file_offset, e.rows, platform::kDefaultTableReadDepth, 1 << 20, err, e.row_bytes)) {
-            return {model::Status::Error, "hy4flash: " + err};
-        }
-    }
     // the sessions first, then the expert tier, sized from what they leave and opened by the first session; its reads are
     // queued in the start's plan
     flags_ = req;
@@ -547,37 +691,50 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     const auto card_free = [&](int c, uint64_t& free_b) {
         OnDevice here(card_device(c));
         size_t f = 0, t = 0;
-        if (basalt::core::gpu_spendable_mem_info(&f, &t) != cudaSuccess) {
+        if (basalt::core::gpu_mem_info(&f, &t) != cudaSuccess) {
             r = {model::Status::Error, "hy4flash: cannot query the free device memory"};
             return false;
         }
         free_b = f;
         return true;
     };
+    if (r.ok()) program::log_vram_reserve("basalt hy4flash", vram_reserve());
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) ctxp::tier_vram_reserve_mib(req.vram_reserve_mib, req.vram_reserve_given, cards()) << 20) +
-                              kPoolModuleRoom + kPoolPromptRoom;
+        const uint64_t keep = ((uint64_t) vram_reserve().mib << 20) + kPoolKeep;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
+    // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
+    // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
+    for (int c = 0; r.ok() && c < cards() && req.kv_floor != 0; ++c) {
+        OnDevice here(card_device(c));
+        std::string e;
+        if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, kv_floor_shape(c), kv_pool_[(size_t) c].pool.budget(), e, true))
+            r = {model::Status::Error, e};
+    }
+    const auto check_floors = [&] {
+        std::vector<core::KvFloorCheck> floors;
+        for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
+        if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
+    };
+    // one slot: no slot's buffers come out of the budgets later, so the floors are checked before the tier opens
+    if (r.ok() && req.sessions <= 1) check_floors();
     if (r.ok()) r = sessions.front()->prepare();
     // the slots beside the first, once the tier is placed: the start's placement is the one-slot placement, and what they
     // take now comes out of the pools' budget
-    std::array<uint64_t, 2> before{};
-    for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
     for (int i = 1; r.ok() && i < std::max(req.sessions, 1); ++i) {
         std::unique_ptr<model::ModelSession> s = make_session(*this, err);
         if (!s) r = {model::Status::Error, "hy4flash: " + err};
         else sessions.push_back(std::move(s));
     }
     for (int c = 0; r.ok() && c < cards() && sessions.size() > 1; ++c) {
-        uint64_t after = 0;
-        if (!card_free(c, after)) break;
         core::KvPool& p = kv_pool_[(size_t) c].pool;
-        const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
+        const uint64_t took = (uint64_t) (sessions.size() - 1) * slot_buffer_bytes(c);
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
+    if (r.ok() && sessions.size() > 1) check_floors();
+    batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
     return r;
 }
@@ -585,6 +742,107 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
 model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const core::OnDevice on(device_);
     std::string err;
+    {   // Repack eligible 2D Q8_0 dense projections in-place to wgemm::q8_planes (0 extra persistent VRAM) for
+        // native_q8_planes_mmvq in decode and prefill::q8 INT8 tensor-core GEMM in prompt chunks.
+        auto ends_with = [](const std::string& s, std::string_view suf) {
+            return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+        };
+        auto eligible = [&](const std::string& name, const DevTensor& d) -> bool {
+            if (d.q8_planes || d.type != kTypeQ8_0 || !d.ptr || d.shape.size() != 2) return false;
+            if (name == "output.weight" || ends_with(name, "attn_k_b.weight") || ends_with(name, "attn_v_b.weight"))
+                return false;
+            const uint64_t n_in = d.shape[0], n_out = d.shape[1];
+            return n_in >= 256 && (n_in % 256) == 0 && n_out >= 2 && (n_out % 2) == 0 &&
+                   d.bytes == n_out * (n_in / 32) * 34;
+        };
+        for (int c = 0; c < cards(); ++c) {
+            const int dev_id = card_device(c);
+            uint64_t max_b = 0;
+            for (const auto& [name, d] : dev_)
+                if (d.device == dev_id && eligible(name, d)) max_b = std::max(max_b, d.bytes);
+            if (max_b == 0) continue;
+            OnDevice here(dev_id);
+            void* tmp = nullptr;
+            if (cudaMalloc(&tmp, (size_t) max_b) != cudaSuccess) {
+                cudaGetLastError();
+                return {model::Status::Error, "hy4flash: out of device memory converting Q8_0 projections to planes"};
+            }
+            auto pack_pair = [&](const std::string& na, const std::string& nb) -> model::Result {
+                auto ia = dev_.find(na), ib = dev_.find(nb);
+                if (ia == dev_.end() || ib == dev_.end()) return {};
+                DevTensor& a = ia->second;
+                DevTensor& b = ib->second;
+                if (a.device != dev_id || b.device != dev_id || !eligible(na, a) || !eligible(nb, b) ||
+                    a.shape[0] != b.shape[0])
+                    return {};
+                const int64_t n_in = (int64_t) a.shape[0], n_a = (int64_t) a.shape[1], n_b = (int64_t) b.shape[1];
+                const int64_t total = n_a + n_b;
+                const size_t codes_a = (size_t) n_a * (size_t) n_in, codes_b = (size_t) n_b * (size_t) n_in;
+                const size_t sc_a = (size_t) n_a * (size_t) (n_in / 32) * 2, sc_b = (size_t) n_b * (size_t) (n_in / 32) * 2;
+                void* packed = nullptr;
+                if (cudaMalloc(&packed, (size_t) (a.bytes + b.bytes)) != cudaSuccess) {
+                    cudaGetLastError();
+                    return {};   // fall back to standalone in-place conversion on tight VRAM
+                }
+                auto* dst = static_cast<uint8_t*>(packed);
+                auto* src = static_cast<const uint8_t*>(tmp);
+                kernels::wgemm::q8_planes(a.ptr, n_a, n_in, tmp, nullptr);
+                bool ok = basalt::core::device_copy(dst, src, codes_a, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                          basalt::core::device_copy(dst + codes_a + codes_b, src + codes_a, sc_a, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                if (ok) {
+                    kernels::wgemm::q8_planes(b.ptr, n_b, n_in, tmp, nullptr);
+                    ok = basalt::core::device_copy(dst + codes_a, src, codes_b, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                         basalt::core::device_copy(dst + codes_a + codes_b + sc_a, src + codes_b, sc_b, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                }
+                if (!ok) {
+                    cudaFree(packed);
+                    return {model::Status::Error, "hy4flash: device copy failed packing " + na + " + " + nb};
+                }
+                cudaDeviceSynchronize();
+                cudaFree(a.ptr);
+                cudaFree(b.ptr);
+                a.ptr = dst;
+                a.q8_planes = true;
+                a.q8_planes_base = packed;
+                a.q8_planes_scales = reinterpret_cast<const uint16_t*>(dst + codes_a + codes_b);
+                a.q8_planes_row0 = 0;
+                a.q8_planes_total = (int) total;
+                b.ptr = dst + codes_a;
+                b.q8_planes = true;
+                b.q8_planes_base = packed;
+                b.q8_planes_scales = reinterpret_cast<const uint16_t*>(dst + codes_a + codes_b + sc_a);
+                b.q8_planes_row0 = (int) n_a;
+                b.q8_planes_total = (int) total;
+                return {};
+            };
+            for (int l = 0; l < pack_.geo.n_layers; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                if (auto r = pack_pair(p + "attn_q_a.weight", p + "attn_kv_a_mqa.weight"); !r.ok()) {
+                    cudaFree(tmp);
+                    return r;
+                }
+                const auto [ga, ub] = l < pack_.geo.n_dense
+                    ? std::pair<std::string, std::string>{p + "ffn_gate.weight", p + "ffn_up.weight"}
+                    : std::pair<std::string, std::string>{p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"};
+                if (auto r = pack_pair(ga, ub); !r.ok()) {
+                    cudaFree(tmp);
+                    return r;
+                }
+            }
+            for (auto& [name, d] : dev_) {
+                if (d.device != dev_id || !eligible(name, d)) continue;
+                const int64_t n_in = (int64_t) d.shape[0], n_out = (int64_t) d.shape[1];
+                kernels::wgemm::q8_planes(d.ptr, n_out, n_in, tmp, nullptr);
+                if (basalt::core::device_copy(d.ptr, tmp, (size_t) d.bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    cudaFree(tmp);
+                    return {model::Status::Error, "hy4flash: device copy failed converting " + name + " to planes"};
+                }
+                d.q8_planes = true;
+            }
+            cudaDeviceSynchronize();
+            cudaFree(tmp);
+        }
+    }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         OnDevice here(card_device((int) c));
@@ -593,14 +851,6 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
     if (dfly_) {   // the drafts' head screen, made from the head the reads placed
         OnDevice here(card_device(head_card()));
         if (!dfly_->pack_screen(nullptr, err)) return {model::Status::Error, "hy4flash: " + err};
-    }
-    if (engram_ && engram_->ram_bytes() > 0) {
-        const auto t0 = std::chrono::steady_clock::now();
-        engram_->lock_ram();
-        basalt::log::info("basalt hy4flash", "Engram table %.2f GiB %s (--ple-io ram) in %.1f s",
-                          (double) engram_->ram_bytes() / (double) kGiB,
-                          engram_->locked() ? "locked in RAM" : "loaded (not locked)",
-                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     return {};
 }

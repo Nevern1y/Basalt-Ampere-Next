@@ -1,20 +1,18 @@
-// DFlash: unchanged NVFP4 projections and BF16 convolutions, exact FP32 norms and base kernels.
-// Sparse selector rows may be read directly from a mapped table on a single card.
+// src/models/museglimmer/drafter_load.cpp - the drafter's weights to the main card (drafter.hpp): its NVFP4 projections as
+// the release stores them (or opt-in STQ_PAIR1 projections packed into one slab), the convolutions' kernel projections and
+// selector hidden projection BF16 or STQ_PAIR1, the selector codebooks BF16 as stored, and the norms' and base kernels'
+// BF16 values as fp32 (exact).
 #include "models/museglimmer/drafter.hpp"
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <cstring>
 
 namespace basalt::models::museglimmer {
-namespace {
-constexpr int kTypeQ4_0 = 2;
-constexpr int kTypeBF16 = 30;
-}  // namespace
-
 float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) n * 2) {
@@ -22,7 +20,7 @@ float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::st
         return nullptr;
     }
     std::vector<uint16_t> raw((size_t) n);
-    if (!platform::pread_all(fd_of(*t), raw.data(), t->bytes, t->offset)) {
+    if (!platform::pread_all(pack_.file.find("dflash") ? pack_.file.file()->fd() : fd_, raw.data(), t->bytes, t->offset)) {
         err = "cannot read " + name;
         return nullptr;
     }
@@ -31,7 +29,7 @@ float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::st
         const uint32_t u = (uint32_t) raw[(size_t) i] << 16;
         std::memcpy(&f[(size_t) i], &u, 4);
     }
-    float* p = (float*) fixed_buf((uint64_t) n * 4);
+    float* p = (float*) device_buf((uint64_t) n * 4);
     if (!p || core::device_copy(p, f.data(), f.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "out of device memory loading " + name;
         return nullptr;
@@ -47,50 +45,67 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]" : " is missing");
         return nullptr;
     }
-    void* host = nullptr;
-    const auto* p = static_cast<const uint16_t*>(load_table(*t, reads, file, host, err));
-    if (p && host) host_selector_bytes_ += t->bytes;
-    return p;
-}
-
-const void* MuseGlimmerModel::selector_table(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
-                                             bool& is_q4, std::string& err) {
-    const TensorRef* t = pack_.find(name);
-    if (!t || t->shape.size() != 2 || (int64_t) t->shape[0] != cols || (int64_t) t->shape[1] != rows) {
-        err = name + (t ? " has invalid selector shape" : " is missing");
+    void* p = device_buf(t->bytes);
+    if (!p) {
+        err = "out of device memory loading " + name;
         return nullptr;
     }
-    if (t->type == kTypeBF16 && t->bytes == (uint64_t) rows * cols * 2) {
-        is_q4 = false;
-    } else if (t->type == kTypeQ4_0 && (cols % 32) == 0 && t->bytes == (uint64_t) rows * (uint64_t) (cols / 32) * 18ull) {
-        is_q4 = true;
-    } else {
-        err = name + " must be BF16 or Q4_0 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]";
-        return nullptr;
-    }
-    void* host = nullptr;
-    const void* p = load_table(*t, reads, file, host, err);
-    if (p && host) host_selector_bytes_ += t->bytes;
-    return p;
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.dev = p;
+    it.device = device_;
+    reads.add(it);
+    weight_bytes_ += t->bytes;
+    return static_cast<const uint16_t*>(p);
 }
 
-bool MuseGlimmerModel::load_conv(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
-                                 const uint16_t*& bf16, const uint8_t*& s4, std::string& err) {
-    bf16 = nullptr;
-    s4 = nullptr;
-    const TensorRef* t = pack_.find(name);
-    if (!t || t->shape.size() != 2 || (int64_t) t->shape[0] != cols || (int64_t) t->shape[1] != rows) {
-        err = name + (t ? " has invalid convolution projection shape" : " is missing");
+bool MuseGlimmerModel::stq_tensor_into_dev(const std::string& tensor_name, int64_t rows, int64_t K, core::LoadPlan& reads,
+                                           int file, void* dev_dst, uint64_t dst_cap, StqMat& stq, std::string& err) {
+    const TensorRef* t = pack_.find(tensor_name);
+    int rate_n = 0;
+    if (!t || !stq_pair_type(t->type, rate_n) || t->section != "stq" || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
+        t->bytes != stq_pair_blob_bytes(rows, K, rate_n) || t->bytes > dst_cap) {
+        err = tensor_name + ": malformed STQ_PAIR1 tensor";
         return false;
     }
-    if (atx::is_s4g64(t->type)) {
-        if (t->bytes != atx::s4g64_bytes(rows, cols)) {
-            err = name + ": invalid S4G64 byte count";
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.dev = dev_dst;
+    it.device = load_dev_;
+    reads.add(it);
+    stq.blob = static_cast<const uint8_t*>(dev_dst);
+    stq.rows = rows;
+    stq.K = K;
+    stq.rate_n = rate_n;
+    stq.window = basalt::kernels::cpu::stq_pair_window(t->type);
+    stq.bytes = t->bytes;
+    weight_bytes_ += t->bytes;
+    return true;
+}
+
+bool MuseGlimmerModel::bf16_or_stq(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
+                                   uint8_t* slab_base, const DraftSlab* slab, const uint16_t*& bf16, StqMat& stq,
+                                   std::string& err) {
+    const TensorRef* t = pack_.find(name);
+    int rate_n = 0;
+    if (t && stq_pair_type(t->type, rate_n)) {
+        if (slab && slab_base) {
+            auto it = slab->offsets.find(name);
+            if (it != slab->offsets.end() && it->second <= slab->slab_bytes)
+                return stq_tensor_into_dev(name, rows, cols, reads, file, slab_base + it->second,
+                                           slab->slab_bytes - it->second, stq, err);
+        }
+        void* p = device_buf(t->bytes);
+        if (!p) {
+            err = "out of device memory loading " + name;
             return false;
         }
-        void* host = nullptr;
-        s4 = static_cast<const uint8_t*>(load_table(*t, reads, file, host, err));
-        return s4 != nullptr;
+        return stq_tensor_into_dev(name, rows, cols, reads, file, p, t->bytes, stq, err);
     }
     bf16 = bf16_as_stored(name, rows, cols, reads, file, err);
     return bf16 != nullptr;
@@ -102,47 +117,94 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     auto w = std::make_unique<DraftWeights>();
     w->g = d;
     const uint64_t before = weight_bytes_;
+    DraftSlab slab;
+    uint8_t* slab_base = nullptr;
+    const bool has_slab = make_draft_slab(pack_, slab);
+    if (has_slab) {
+        slab_base = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
+        if (!slab_base) {
+            err = "out of device memory loading drafter STQ slab";
+            return false;
+        }
+    }
+    const auto load_proj = [&](const std::string& name, int64_t rows, int64_t K, Mat& nv, StqMat& stq) -> bool {
+        const std::string tname = name + ".weight";
+        const TensorRef* t = pack_.find(tname);
+        int rate_n = 0;
+        if (t && stq_pair_type(t->type, rate_n)) {
+            w->has_stq = true;
+            if (has_slab) {
+                auto it = slab.offsets.find(tname);
+                if (it != slab.offsets.end() && it->second <= slab.slab_bytes)
+                    return stq_tensor_into_dev(tname, rows, K, reads, file, slab_base + it->second,
+                                               slab.slab_bytes - it->second, stq, err);
+            }
+            return proj_mat(name, rows, K, reads, file, nv, stq, err);
+        }
+        if (!g.exl3 && !d.atx) w->has_nvfp4 = true;
+        return mat(name, rows, K, reads, file, nv, err);
+    };
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;
     for (int j = 0; j < kTaps; ++j)
-        if (!mat("dflash.fc." + std::to_string(j), E, E, reads, file, w->fc[j], err)) return false;
-    bool pred_q4 = false, succ_q4 = false;
+        if (!load_proj("dflash.fc." + std::to_string(j), E, E, w->fc[j], w->stq_fc[j])) return false;
+    const auto selector = [&](const char* name) -> const void* {
+        const auto* t = pack_.find(name);
+        if (!t || t->shape.size() != 2 || (int64_t) t->shape[0] != d.rank || (int64_t) t->shape[1] != g.n_vocab ||
+            t->type != (d.atx ? 2 : kTypeBF16) || t->bytes != (uint64_t) g.n_vocab * d.rank * (d.atx ? 18 : 64) / 32) {
+            err = std::string("invalid selector table: ") + name;
+            return nullptr;
+        }
+        return matrix_data(*t, reads, file, mapped_.contains(name), err);
+    };
+    w->q4_selector = d.atx;
     if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
-        !(w->sel_h = bf16_as_stored("dflash.selector.hidden.weight", d.rank, E, reads, file, err)) ||
-        !(w->pred = selector_table("dflash.selector.pred", g.n_vocab, d.rank, reads, file, pred_q4, err)) ||
-        !(w->succ = selector_table("dflash.selector.succ", g.n_vocab, d.rank, reads, file, succ_q4, err)))
+        !bf16_or_stq("dflash.selector.hidden.weight", d.rank, E, reads, file, slab_base, has_slab ? &slab : nullptr,
+                     w->sel_h, w->stq_sel_h, err) ||
+        !(w->pred = selector("dflash.selector.pred")) ||
+        !(w->succ = selector("dflash.selector.succ")))
         return false;
-    if (pred_q4 != succ_q4) {
-        err = "dflash.selector.pred and dflash.selector.succ must have the same storage format";
-        return false;
-    }
-    w->q4_selector = pred_q4;
+    if (w->stq_sel_h.blob) w->has_stq = true;
     w->layers.assign((size_t) d.layers, DraftLayer{});
     for (int l = 0; l < d.layers; ++l) {
         DraftLayer& L = w->layers[(size_t) l];
         const std::string b = "dflash.blk." + std::to_string(l) + ".";
-        if (!mat(b + "attn_q", qd, E, reads, file, L.q, err) || !mat(b + "attn_k", kd, E, reads, file, L.k, err) ||
-            !mat(b + "attn_v", kd, E, reads, file, L.v, err) || !mat(b + "attn_output", E, qd, reads, file, L.o, err) ||
-            !proj_mat(b + "ffn_gate", d.n_ff, E, reads, file, L.gate, L.stq_gate, err) ||
-            !proj_mat(b + "ffn_up", d.n_ff, E, reads, file, L.up, L.stq_up, err) ||
-            !proj_mat(b + "ffn_down", E, d.n_ff, reads, file, L.down, L.stq_down, err))
+        if (!load_proj(b + "attn_q", qd, E, L.q, L.stq_q) || !load_proj(b + "attn_k", kd, E, L.k, L.stq_k) ||
+            !load_proj(b + "attn_v", kd, E, L.v, L.stq_v) || !load_proj(b + "attn_output", E, qd, L.o, L.stq_o) ||
+            !load_proj(b + "ffn_gate", d.n_ff, E, L.gate, L.stq_gate) ||
+            !load_proj(b + "ffn_up", d.n_ff, E, L.up, L.stq_up) ||
+            !load_proj(b + "ffn_down", E, d.n_ff, L.down, L.stq_down))
             return false;
-        const bool g_stq = L.stq_gate.present(), u_stq = L.stq_up.present(), d_stq = L.stq_down.present();
-        if (g_stq != u_stq || g_stq != d_stq) {
-            err = b + "ffn: mixed STQ_PAIR1 and non-STQ within one drafter layer's MLP is not supported";
+        if ((L.stq_gate.blob != nullptr) != (L.stq_up.blob != nullptr)) {
+            err = b + "ffn: mixed STQ_PAIR1 and NVFP4 between gate and up is not supported";
             return false;
         }
-        w->has_stq |= g_stq;
-        if (!load_conv(b + "attn_conv.weight", dyn, E, reads, file, L.conv_a, L.conv_a_s4, err) ||
-            !load_conv(b + "ffn_conv.weight", dyn, E, reads, file, L.conv_f, L.conv_f_s4, err) ||
+        const auto conv = [&](const std::string& name, Mat& exl, const uint16_t*& bf16, StqMat& stq, const uint8_t*& s4) {
+            const std::string key = b + name + ".weight";
+            const auto* t = pack_.find(key);
+            if (d.atx) {
+                s4 = matrix_data(*t, reads, file, false, err);
+                return s4 != nullptr;
+            }
+            if (g.exl3 && t && exl3_type(t->type)) return mat(b + name, dyn, E, reads, file, exl, err);
+            return bf16_or_stq(key, dyn, E, reads, file, slab_base, has_slab ? &slab : nullptr, bf16, stq, err);
+        };
+        if (!conv("attn_conv", L.conv_a_exl3, L.conv_a, L.stq_conv_a, L.conv_a_s4) ||
+            !conv("ffn_conv", L.conv_f_exl3, L.conv_f, L.stq_conv_f, L.conv_f_s4) ||
             !(L.attn_norm = f32_of_bf16(b + "attn_norm.weight", E, err)) || !(L.ffn_norm = f32_of_bf16(b + "post_attention_norm.weight", E, err)) ||
             !(L.q_norm = f32_of_bf16(b + "attn_q_norm.weight", d.hd, err)) || !(L.k_norm = f32_of_bf16(b + "attn_k_norm.weight", d.hd, err)) ||
             !(L.base_a = f32_of_bf16(b + "attn_conv.base", 4 * E, err)) || !(L.base_f = f32_of_bf16(b + "ffn_conv.base", 4 * E, err)))
             return false;
+        if (L.stq_conv_a.blob || L.stq_conv_f.blob) w->has_stq = true;
     }
     w->bytes = weight_bytes_ - before;
-    basalt::log::info("basalt museglimmer", "drafter: DFlash 2%s, %d layers, blocks of %d, %.2f GiB on the card, %.2f MiB mapped selector%s",
-                      d.atx ? " ATX" : "", d.layers, d.block, (double) w->bytes / (double) (1ull << 30),
-                      (double) host_selector_bytes_ / (double) (1ull << 20), w->q4_selector ? " (Q4_0)" : "");
+    if (w->has_stq) {
+        basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card (%s)",
+                          d.layers, d.block, (double) w->bytes / (double) (1ull << 30),
+                          w->has_nvfp4 ? "STQ_PAIR1 + NVFP4" : "STQ_PAIR1");
+    } else {
+        basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card as the release stores it",
+                          d.layers, d.block, (double) w->bytes / (double) (1ull << 30));
+    }
     draft_ = std::move(w);
     return true;
 }

@@ -105,7 +105,7 @@ class MuseGlimmerVisionConvertTest(unittest.TestCase):
 
     def tensor(self, name):
         t = self.meta["tensors"][name]
-        path, off, _ = self.m.section_location("gguf")
+        path, off, _ = self.m.at("gguf")
         with open(path, "rb") as f:
             f.seek(off + t["offset"])
             return np.frombuffer(f.read(t["bytes"]), np.uint8), t
@@ -159,7 +159,7 @@ class MuseGlimmerVisionConvertTest(unittest.TestCase):
         bad = self.d / "bad.basalt"
         bad.write_bytes(self.pack.read_bytes())
         t = self.meta["tensors"]["v.blk.0.attn_out.weight"]
-        _, off, _ = ModelFile(str(bad)).section_location("gguf")
+        _, off, _ = ModelFile(str(bad)).at("gguf")
         with open(bad, "r+b") as f:
             f.seek(off + t["offset"] + 132 * 5 + 1)   # a scale byte of the sixth block
             v = f.read(1)[0]

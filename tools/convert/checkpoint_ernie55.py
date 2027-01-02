@@ -32,8 +32,8 @@ import time
 import numpy as np
 
 import checkpoint as C
-import fp8_fp4_codecs as codecs
 import model_sections as S
+from checkpoint_experts import mxfp4_experts_job
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -328,10 +328,10 @@ class Experts:
                     for role, rows, cols in (("w1", self.ff, self.latent),
                                              ("w3", self.ff, self.latent),
                                              ("w2", self.latent, self.ff)):
-                        wp, woff, _, _, wn = ck.t[p + f"{role}.weight"]
-                        sp, soff, _, _, sn = ck.t[p + f"{role}.weight_scale_inv"]
-                        spec.append((str(wp), woff, wn, str(sp), soff, sn, rows, cols))
-                    batch.append((l, e, spec))
+                        wp, woff, _, _, _ = ck.t[p + f"{role}.weight"]
+                        sp, soff, _, _, _ = ck.t[p + f"{role}.weight_scale_inv"]
+                        spec.append((str(wp), woff, str(sp), soff, rows, cols))
+                    batch.append((f"layer {l} expert {e}", spec))
                 yield ("experts", batch)
 
     def chunks(self, pool, depth: int = 8):
@@ -561,16 +561,7 @@ class Plan:
 def _job(args):
     kind = args[0]
     if kind == "experts":
-        batch = args[1]
-        out = []
-        for l, e, spec in batch:
-            for wp, woff, wn, sp, soff, sn, rows, cols in spec:
-                codes = np.frombuffer(_pread_bytes(wp, woff, wn), dtype=np.uint8).reshape(rows, cols // 2)
-                scales = np.frombuffer(_pread_bytes(sp, soff, sn), dtype=np.uint8).reshape(rows, cols // 32)
-                if (scales == 255).any():
-                    return f"layer {l} expert {e}: UE8M0 scale byte 255 (NaN)"
-                out.append(codecs.mxfp4_rows(codes, scales).tobytes())
-        return b"".join(out)
+        return mxfp4_experts_job(args[1])
     if kind == "fp8_q8":
         _, wp, woff, rows, cols, sp, soff, sdt, ssh, sn, block, r0, n = args
         codes = np.frombuffer(_pread_bytes(wp, woff + r0 * cols, n * cols), dtype=np.uint8).reshape(n, cols)

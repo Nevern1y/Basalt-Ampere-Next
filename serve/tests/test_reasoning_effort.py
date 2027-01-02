@@ -3,17 +3,29 @@ effort vocabulary rendered by both models' templates. No engine, no pack."""
 from __future__ import annotations
 
 import http.client
+import importlib
 import json
+import pkgutil
 import unittest
 from pathlib import Path
 
 from serve.engine.mock import MockEngine
-from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
+from serve.frontend import EFFORT_TIERS, ChatTemplate, anthropic_to_messages, effort_kwargs, openai_to_messages
 from serve.handler import serve
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
+from serve.models.ernie55 import Ernie55
+from serve.models.mistral5 import Mistral5
+from serve.models.gemma4 import Gemma4
+from serve.models.glm5next import Glm5Next
+from serve.models.hy4flash import Hy4Flash
+from serve.models.inkling2 import Inkling2
+from serve.models.museglimmer import MuseGlimmer
 from serve.models.qwen import Qwen
+from serve.models.qwen4 import Qwen4
+from serve.models import Dialect
 from serve.router import Router
 from serve.service import Service
+from serve.tests.test_hy4flash_dialect import hy41_template
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -89,14 +101,172 @@ class Caps(unittest.TestCase):
                     return r.status, json.loads(r.read())
                 finally:
                     c.close()
-            self.assertEqual(props("/props?model=qwen")[1]["chat_template_caps"], Qwen.caps)
-            self.assertEqual(props("/props?model=ds")[1]["chat_template_caps"], DeepSeek41.caps)
-            self.assertEqual(props("/props")[1]["chat_template_caps"], Qwen.caps)
+            self.assertEqual(props("/props?model=qwen")[1]["chat_template_caps"],
+                             {**Qwen.caps, "reasoning_effort_levels": ["low", "medium", "xhigh"],
+                              "reasoning_effort_rejected": ["minimal", "max"]})
+            self.assertEqual(props("/props?model=ds")[1]["chat_template_caps"],
+                             {**DeepSeek41.caps, "reasoning_effort_levels": ["low", "high", "max"],
+                              "reasoning_effort_rejected": ["minimal", "xhigh"]})
+            self.assertEqual(props("/props")[1]["chat_template_caps"],
+                             {**Qwen.caps, "reasoning_effort_levels": ["low", "medium", "xhigh"],
+                              "reasoning_effort_rejected": ["minimal", "max"]})
             self.assertEqual(props("/props?model=nope")[0], 404)
         finally:
             router.stop()
             httpd.shutdown()
             httpd.server_close()
+
+
+FIXTURES = ROOT / "serve/tests/fixtures"
+
+
+def fixture(name):
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+def tier_service(dialect, source="", effort=None):
+    """A service whose template is the dialect's own (the release's, where it ships as a jinja file)."""
+    tok = ByteTokenizer()
+    svc = Service(MockEngine(tok, "ok", max_context=4096), tok, dialect.template(source), model_name="m", dialect=dialect)
+    svc.reasoning_effort = effort
+    return svc
+
+
+def dialect_services(effort=None):
+    return [(name, tier_service(dialect, source, effort)) for name, dialect, source in (
+        ("qwen", Qwen(), TEMPLATE.read_text(encoding="utf-8")), ("qwen4", Qwen4(), ""), ("deepseek41", DeepSeek41(), ""),
+        ("ernie55", Ernie55(), ""), ("mistral5", Mistral5(), ""),
+        ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
+        ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")), ("hy41flash", Hy4Flash(), hy41_template()),
+        ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
+        ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")),
+        ("museglimmer", MuseGlimmer(), fixture("museglimmer_chat_template.jinja")))]
+
+
+def concrete_dialects():
+    """Every Dialect subclass defined in a serve/models module (the base class itself lives in the package and is
+    skipped; no module defines an abstract intermediate, so each subclass is a model's dialect)."""
+    for info in pkgutil.iter_modules(importlib.import_module("serve.models").__path__):
+        importlib.import_module(f"serve.models.{info.name}")
+    found, todo = set(), [Dialect]
+    while todo:
+        for sub in todo.pop().__subclasses__():
+            todo.append(sub)
+            if sub.__module__.startswith("serve.models."):
+                found.add(sub)
+    return found
+
+
+def rendered(svc, spelling):
+    """The prompt a request naming `spelling` renders (None: no effort named), by the request's own path."""
+    kwargs = svc.thinking_kwargs(effort_kwargs(spelling) if spelling else {})
+    return svc.render_text([{"role": "user", "content": "hi"}], None, kwargs)[0]
+
+
+class EffortTiers(unittest.TestCase):
+    """/v1/models `reasoning.supported_efforts` and `default_effort`, read from what each model's template does with
+    a request's effort (Service.effort_tiers), not listed per dialect."""
+
+    def test_every_dialect_is_in_dialect_services(self):
+        covered = {type(svc.dialect) for _, svc in dialect_services()}
+        for dialect in sorted(concrete_dialects() - covered, key=lambda c: c.__name__):
+            self.fail(f"{dialect.__module__}.{dialect.__name__} is not in dialect_services(): add its chat template "
+                      f"there so the effort tier checks cover it")
+
+    def test_every_listed_tier_is_a_distinct_level_and_none_is_last(self):
+        for name, svc in dialect_services():
+            if not svc.dialect.caps["supports_reasoning_effort"]:
+                continue
+            tiers = svc.supported_efforts()
+            if name not in ("mistral5", "museglimmer"):                   # always thinks: no `none` level
+                self.assertEqual(tiers[-1], "none", name)
+            levels = [t for t in tiers if t != "none"]
+            self.assertEqual(len({rendered(svc, t) for t in levels}), len(levels), name)
+            self.assertEqual([t for t in EFFORT_TIERS if t in tiers], levels, name)    # highest first
+
+    def test_every_client_tier_lands_in_a_listed_level_or_is_thinking_off(self):
+        for name, svc in dialect_services():
+            if not svc.dialect.caps["supports_reasoning_effort"]:
+                continue
+            levels = {rendered(svc, t) for t in [e for e in svc.supported_efforts() if e != "none"]}
+            for tier in EFFORT_TIERS:
+                if svc.thinking_kwargs(effort_kwargs(tier)).get("enable_thinking") is False:
+                    continue
+                self.assertIn(rendered(svc, tier), levels, f"{name} {tier}")
+
+    def test_each_tier_is_spelled_as_the_dialects_native_level(self):
+        for name, svc in dialect_services():
+            if not svc.dialect.caps["supports_reasoning_effort"]:
+                continue
+            for tier in [e for e in svc.supported_efforts() if e != "none"]:
+                eff = effort_kwargs(tier)["reasoning_effort"]
+                native = svc.dialect.effort_level(eff)
+                if isinstance(native, str) and native in EFFORT_TIERS:
+                    self.assertEqual(tier, native, f"{name} {tier}")
+
+    def test_the_default_is_a_listed_tier_and_renders_as_a_request_naming_no_effort(self):
+        for name, svc in dialect_services():
+            default = svc.default_effort()
+            if not svc.dialect.caps["supports_reasoning_effort"]:
+                self.assertIsNone(default, name)
+                continue
+            self.assertIn(default, svc.supported_efforts(), name)
+            if default != "none":
+                self.assertEqual(rendered(svc, default), rendered(svc, None), name)
+
+    def test_minimal_is_a_tier_only_where_the_template_has_the_level(self):
+        for name, svc in dialect_services():
+            self.assertEqual("minimal" in svc.supported_efforts(), svc.dialect.minimal_effort, name)
+
+    def test_gemma4_takes_no_levels_only_the_switch(self):
+        svc = tier_service(Gemma4(), fixture("gemma4_chat_template.jinja"))
+        self.assertEqual(svc.supported_efforts(), ["none"])
+        self.assertIsNone(svc.default_effort())
+        self.assertEqual(svc.model_entry()["reasoning"], {"supported_efforts": ["none"], "default_effort": None})
+        self.assertEqual(svc.effort_caps(), {"reasoning_effort_levels": [], "reasoning_effort_rejected": []})
+
+    def test_derived_values_by_dialect(self):
+        qwen4 = tier_service(Qwen4())
+        self.assertEqual(qwen4.supported_efforts(), ["xhigh", "high", "low", "none"])   # medium runs as its high
+        self.assertEqual(qwen4.default_effort(), "high")
+        glimmer = tier_service(MuseGlimmer(), fixture("museglimmer_chat_template.jinja"))
+        self.assertEqual(glimmer.supported_efforts(), ["xhigh", "high", "medium", "low", "none"])
+        self.assertEqual(glimmer.default_effort(), "xhigh")
+        ernie = tier_service(Ernie55())
+        self.assertEqual(ernie.supported_efforts(), ["high", "medium", "low", "none"])
+        deepseek = tier_service(DeepSeek41())
+        self.assertEqual(deepseek.supported_efforts(), ["max", "high", "low", "none"])  # its medium renders as high
+        self.assertEqual(deepseek.default_effort(), "high")
+        inkling = tier_service(Inkling2(), fixture("inkling2_chat_template.jinja"))
+        self.assertEqual(inkling.supported_efforts(), ["max", "high", "medium", "low", "minimal", "none"])   # xhigh is max
+
+    def test_mistral5_cannot_turn_thinking_off_so_none_is_not_listed(self):
+        svc = tier_service(Mistral5())
+        self.assertEqual(svc.supported_efforts(), ["max", "high", "low"])
+        self.assertEqual(svc.default_effort(), "high")
+
+    def test_the_servers_reasoning_effort_is_the_default(self):
+        for name, svc in dialect_services("low"):
+            if svc.dialect.caps["supports_reasoning_effort"]:
+                self.assertEqual(svc.default_effort(), "high" if name in ("hy4flash", "hy41flash") else "low", name)   # Hy4's low is high
+        for name, svc in dialect_services("none"):
+            if svc.dialect.caps["supports_reasoning_effort"]:
+                if name == "mistral5":                                 # always thinks: `none` asks for `low`
+                    self.assertEqual(svc.default_effort(), "low")
+                    continue
+                self.assertEqual(svc.default_effort(), "none", name)
+                self.assertIn("none", svc.supported_efforts(), name)
+
+    def test_the_reasoning_row_follows_the_server_setting(self):
+        svc = tier_service(Qwen4())
+        self.assertEqual(svc.model_entry()["reasoning"],
+                         {"supported_efforts": ["xhigh", "high", "low", "none"], "default_effort": "high"})
+        svc.reasoning_effort = "low"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "low")
+
+    def test_an_aliased_tier_is_still_accepted_at_request_time(self):
+        self.assertEqual(Qwen4().effort_level("medium"), "high")
+        self.assertEqual(Qwen4().effort_level("max"), "xhigh")
 
 
 class Budget(unittest.TestCase):
@@ -127,8 +297,7 @@ class Budget(unittest.TestCase):
 
     def test_answer_room_auto_table(self):
         svc = qwen_service()
-        self.assertEqual(svc.answer_room, 0)
-        svc.answer_room = "auto"
+        self.assertEqual(svc.answer_room, "auto")
         w = svc.wrap_up_cost()          # the wrap-up written at the limit is the thinking's
         # (cap, configured budget, thinking limit): the formula from 1,024 up as ever, half the cap below it; a cap too
         # small to hold the wrap-up past the answer's reserve keeps the whole rest for thinking (it closes plainly)
@@ -221,7 +390,7 @@ class Budget(unittest.TestCase):
 
 
 class Vocabulary(unittest.TestCase):
-    ACCEPTED = ("low", "medium", "high", "xhigh", "max", "maximum", "none", "off", "minimal", "disabled")
+    ACCEPTED = ("low", "medium", "high", "xhigh", "max", "maximum", "extreme", "none", "off", "minimal", "disabled")
 
     def render(self, svc, effort):
         msgs, tools, kw = openai_to_messages({"messages": HISTORY[:1], "reasoning_effort": effort})
@@ -242,7 +411,7 @@ class Vocabulary(unittest.TestCase):
 
     def test_qwen_levels(self):
         svc = qwen_service()
-        for effort, word in (("low", "low"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh")):
+        for effort, word in (("low", "low"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh"), ("extreme", "xhigh")):
             self.assertIn(f"Reasoning effort is set to {word}", self.render(svc, effort), effort)
         self.assertNotIn("Reasoning effort is set to", self.render(svc, "medium"))     # medium is the model's own
 
@@ -309,6 +478,50 @@ class HarnessReplay(unittest.TestCase):
                 self.assertIn("THOUGHT-ONE", self.prompt(svc, harness_body("xhigh", svc.dialect.caps, preserve=True)))
                 self.assertNotIn("THOUGHT-ONE", self.prompt(svc, harness_body("xhigh", svc.dialect.caps, preserve=False)))
                 self.assertEqual(svc.dialect.caps["supports_preserve_reasoning"], True)
+
+
+class Qwen4NativeHighEffort(unittest.TestCase):
+    """A Qwen4 template accepting xhigh/high/low/off (no medium) preserves native high and maps medium -> high."""
+
+    TEMPLATE = (
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}"
+        "{%- endif -%}"
+        "{%- if enable_thinking is defined and enable_thinking is sameas false -%}"
+        "{%- set effort = 'off' -%}"
+        "{%- else -%}"
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        "{%- endif -%}"
+        "{{- '<|im_start|>system\\nReasoning effort is set to ' ~ effort ~ '.<|im_end|>\\n' -}}"
+        "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+    )
+
+    def _service(self):
+        tok = ByteTokenizer()
+        dialect = Qwen()
+        tmpl = dialect.template(self.TEMPLATE)
+        return Service(MockEngine(tok, "</think>ok", max_context=4096), tok, tmpl, model_name="qwen4", dialect=dialect)
+
+    def test_native_high_and_xhigh_stay_distinct(self):
+        svc = self._service()
+        for req_effort, expected in (("high", "high"), ("xhigh", "xhigh"), ("max", "xhigh"),
+                                     ("medium", "high"), ("low", "low"), ("off", "off")):
+            with self.subTest(effort=req_effort):
+                msgs, tools, kw = openai_to_messages({"model": "qwen4", "messages": HISTORY, "reasoning_effort": req_effort})
+                prompt = svc.render_prompt(msgs, tools, kw)
+                self.assertIn(f"Reasoning effort is set to {expected}.", prompt)
+
+    def test_anthropic_mid_budget_maps_to_high_without_error(self):
+        svc = self._service()
+        msgs, tools, kw = anthropic_to_messages({
+            "model": "qwen4",
+            "max_tokens": 8192,
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        prompt = svc.render_prompt(msgs, tools, kw)
+        self.assertIn("Reasoning effort is set to high.", prompt)
 
 
 if __name__ == "__main__":

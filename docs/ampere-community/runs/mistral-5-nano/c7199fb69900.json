@@ -1,0 +1,38 @@
+{
+  "submitter": "inDane",
+  "date": "2026-12-30",
+  "commit": "f87b2c9bad",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "A100-PCIE-40GB",
+      "vram_gib": 40,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 19.4,
+      "sm_mhz": 1410,
+      "mem_mhz": 1215
+    }
+  ],
+  "ram_gib": 486,
+  "cpu": "AMD EPYC 75F3, 64 cores",
+  "ram_gbps": 73.8,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5427.8,
+  "prefill_64k_tps": 5383.4,
+  "decode_tps": 447.2,
+  "decode_conv_tps": 204.7,
+  "decode_struct_tps": 742.2,
+  "decode_prose_tps": 196.1,
+  "accept_conv_pct": 46.4,
+  "accept_struct_pct": 96.5,
+  "accept_prose_pct": 46.8,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 13.9,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

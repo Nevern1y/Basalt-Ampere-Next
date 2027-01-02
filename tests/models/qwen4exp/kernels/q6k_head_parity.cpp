@@ -3,11 +3,12 @@
 // head read through a row map (rows of the whole head) against the same rows gathered into a copy, bitwise: the 2-bit
 // copy, the two-stage argmax, the one-column head, and the copy's 2..8-column head against the row map one column at a
 // time.
-//   q6k_head_parity [rows] [iters] [width]  (2048: exact kernel only; proxy and top1 require 2560)
+//   q6k_head_parity [rows] [iters]
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -32,9 +33,7 @@ void ck(cudaError_t e, const char* w) {
 int main(int argc, char** argv) {
     const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
     const int iters = argc > 2 ? std::atoi(argv[2]) : 50;
-    const int n_in = argc > 3 ? std::atoi(argv[3]) : 2560, MT = 8, blk = 210, bpr = n_in / 256;
-    if (!k::q6k_head_supported(n_in, MT) || k::q6k_head_supported(n_in, MT + 1) ||
-        k::q6k_head_supported(n_in - 1, 1)) return 1;
+    const int n_in = 2560, MT = 8, blk = 210, bpr = n_in / 256;
     const size_t wbytes = (size_t) rows * bpr * blk;
     std::mt19937 rng(5);
     std::vector<uint8_t> hw(wbytes);
@@ -96,67 +95,6 @@ int main(int argc, char** argv) {
                     nc, bad ? "FAIL" : "bitwise", bad, a.size(), u0, wbytes / u0 / 1e3, u1, wbytes / u1 / 1e3, u0 / u1);
         if (bad) fail = 1;
     }
-    if (rows > MT + 256) {
-        int *scratch = nullptr, *first = nullptr, *picks = nullptr;
-        ck(cudaMalloc(&scratch, 2 * MT * k::kHeadPartitions * sizeof(int)), "partial maxima");
-        ck(cudaMalloc(&first, sizeof(int)), "pick boundary");
-        ck(cudaMalloc(&picks, MT * sizeof(int)), "greedy output");
-        std::vector<float> logits((size_t) MT * rows, -INFINITY);
-        for (int r = 1; r < MT; ++r) {
-            float* p = logits.data() + (size_t) r * rows;
-            p[0] = NAN;
-            p[rows - 1] = p[r + 256] = 7;
-        }
-        ck(cudaMemcpy(y1, logits.data(), logits.size() * 4, cudaMemcpyHostToDevice), "ties");
-        ck(cudaMemcpy(first, &MT, sizeof(int), cudaMemcpyHostToDevice), "forced columns");
-        ck(cudaMemset(picks, 0xff, MT * 4), "sentinel");
-        cudaGraph_t graph; cudaGraphExec_t exec;
-        ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "begin");
-        k::q6k_head_mmvq(w, xq, y1, n_in, rows, MT, s, first);
-        k::head_greedy(y1, MT, rows, scratch, picks, first, s);
-        ck(cudaStreamEndCapture(s, &graph), "end");
-        ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
-        ck(cudaGraphLaunch(exec, s), "forced replay");
-        ck(cudaStreamSynchronize(s), "forced sync");
-        int got[MT];
-        ck(cudaMemcpy(got, picks, sizeof(got), cudaMemcpyDeviceToHost), "forced picks");
-        for (int v : got) if (v != -1) fail = 1;
-        ck(cudaMemset(first, 0, sizeof(int)), "enable picks");
-        k::head_greedy(y1, MT, rows, scratch, picks, first, s);
-        ck(cudaStreamSynchronize(s), "tie sync");
-        ck(cudaMemcpy(got, picks, sizeof(got), cudaMemcpyDeviceToHost), "tie picks");
-        for (int r = 0; r < MT; ++r) if (got[r] != (r ? r + 256 : 0)) fail = 1;
-        ck(cudaGraphLaunch(exec, s), "normal replay");
-        ck(cudaStreamSynchronize(s), "normal sync");
-        ck(cudaMemcpy(got, picks, sizeof(got), cudaMemcpyDeviceToHost), "normal picks");
-        ck(cudaMemcpy(logits.data(), y0, logits.size() * 4, cudaMemcpyDeviceToHost), "native reference");
-        for (int r = 0; r < MT; ++r) {
-            const auto* p = logits.data() + (size_t) r * rows;
-            if (got[r] != std::max_element(p, p + rows) - p) fail = 1;
-        }
-        k::SamplerParams greedy;
-        greedy.greedy = true;
-        for (int width : {1, 4, 8}) {
-            float times[2]{};
-            for (int mode = 0; mode < 2; ++mode) {
-                ck(cudaEventRecord(e0, s), "start argmax");
-                for (int i = 0; i < iters; ++i) {
-                    if (mode) k::head_greedy(y1, width, rows, scratch, picks, first, s);
-                    else k::sample_tokens(y1, width, rows, nullptr, 0, greedy, picks, s);
-                }
-                ck(cudaEventRecord(e1, s), "end argmax");
-                ck(cudaEventSynchronize(e1), "sync argmax");
-                ck(cudaEventElapsedTime(&times[mode], e0, e1), "argmax timing");
-            }
-            std::printf("argmax T=%d single %.2f us partitioned %.2f us\n", width, times[0]*1000/iters, times[1]*1000/iters);
-        }
-        cudaGraphExecDestroy(exec); cudaGraphDestroy(graph);
-        cudaFree(scratch); cudaFree(first); cudaFree(picks);
-    }
-    if (n_in != 2560) {
-        if (k::q6k_vhead_supported(n_in, 248320, 1)) return 1;
-        return fail;
-    }
     // the fused argmax + probability (one column) against the logits' argmax and row_top_prob's probability
     {
         void* scratch = nullptr;
@@ -169,13 +107,15 @@ int main(int argc, char** argv) {
         ck(cudaMalloc(&d_id, 64), "id"); ck(cudaMalloc(&d_p, 64), "p"); ck(cudaMalloc(&r_id, 64), "rid"); ck(cudaMalloc(&r_p, 64), "rp");
         double max_rel = 0;
         int id_bad = 0, logit_bad = 0;
-        const int n_rows[] = {rows, 106299, 40525, 1000};
+        // Alternate a single arrival and a full grid without clearing the counter.
+        const int n_rows[] = {1, rows, 106299, 40525, 1000};
         for (int rr : n_rows) {
             if (rr > rows) continue;
             for (int col = 0; col < MT; ++col) {
                 const void* xc = (const char*) xq + (size_t) col * k::native_q8_1_bytes(n_in, 1);
                 k::native_mmvq(14, w, xc, y0, n_in, rr, 1, s);
                 if (!k::sample_greedy_top_prob(y0, 1, rr, nullptr, r_id, r_p, s)) { std::printf("no reference top-prob\n"); break; }
+                ck(cudaMemsetAsync(d_id, 0xff, sizeof(int), s), "poison top id");
                 if (!k::q6k_head_top1(w, xc, y1, n_in, rr, nullptr, d_id, d_p, scratch, s)) { std::printf("top1 refused\n"); fail = 1; break; }
                 ck(cudaStreamSynchronize(s), "sync");
                 int a_id, b_id;

@@ -6,14 +6,15 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -94,12 +95,21 @@ int run() {
             require(slot >= 0 && cache.fill_slot_blocking(slot, src.blob(l, e), err, (int64_t) blob), "cache fill " + err);
         }
     // planned, the copy holds no pinned or locked page: it takes its RAM as the pass reads into it, and is pinned after
-    // (a complement allocated through host VMM is page-locked by construction; the range-backed path is the one that
-    // must stay unpinned until the reads have landed)
     LoadPlan reads;
-    require(src.plan_cache_complement(reads, cache, err, true, {}, -1, 0), err);
-    require(src.complement_allocation_pinned() ||
-                (src.pinned_bytes() == 0 && src.locked_bytes() == 0 && !registered(src.blob(0, held))),
+    // Back one prompt-loan slot in RAM as well. Its separate file read must count even though the GPU copy is filled.
+    const uint64_t bound = src.pinned_complement_bound(cache, cache.slots() - 1, 0, 0);
+    const uint64_t no_loan = src.pinned_complement_bound(cache, -1, 0, 0);
+    require(bound - no_loan >= blob, "the bound includes the registered prompt copy");
+    require(src.pinned_complement_bound(cache, -1, 1, 0) == no_loan + 8 * (bound - no_loan),
+            "swap places use the same page stride and eight-place minimum as the cache");
+    require(src.plan_cache_complement(reads, cache, err, true, {}, cache.slots() - 1, 0), err);
+    require(bound == src.resident_bytes() && basalt::core::ram_padded(bound) >= src.pin_pending(),
+            "the pre-deal bound covers the registered arena before any peer takes experts");
+    require(src.resident_lent_slots() == 1, "one prompt-loan slot is backed in RAM");
+    require(reads.counted() == (uint64_t) (layers * (experts - held) + 1) * blob,
+            "the bar counts every expert the complement reads, including the prompt-loan copy");
+    require(src.pinned_bytes() == 0 && src.locked_bytes() == 0 &&
+                (src.complement_allocation_pinned() || !registered(src.blob(0, held))),
             "pinned before its reads");
     require(src.complement_allocation_pinned() || src.pin_pending() > 0, "the registration after the reads is pending");
     Loader loader;
@@ -157,7 +167,18 @@ int run() {
         const bool unpinned = src.unpin_complement(err);
         require(unpinned, "unpin: " + err);
         require(src.complement_unpinned(), "unpinned");
-        for (const auto& [l, e] : probe) require(!registered(src.blob(l, e)), "the copy is no longer registered");
+        for (const auto& [l, e] : probe) {
+            require(!registered(src.blob(l, e)) && !src.pinned(l, e) && src.device_alias(l, e) == nullptr,
+                    "the copy is no longer registered");
+            require(!src.repin_wait(src.blob(l, e), blob), "unstarted registration must not look ready");
+        }
+        require(src.pinned_bytes() == 0 && !src.pcie_layer(0), "the unpinned copy must not advertise PCIe access");
+        if (cycle == 0) {
+            src.repin_start(2);
+            require(src.unpin_complement(err), "unpin while registration is pending: " + err);
+            for (const auto& [l, e] : probe)
+                require(!registered(src.blob(l, e)), "the interrupted registration is released");
+        }
         src.repin_start(2);
         for (const auto& [l, e] : probe)
             require(src.repin_wait(src.blob(l, e), blob) && registered(src.blob(l, e)), "a range waited for is registered");

@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/kernels/native_gr_norm.hpp"
 #include "basalt/models/qwen4exp/kernels/native_gr_postops.hpp"
 
@@ -22,8 +23,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <stdexcept>
 #include "basalt/log.hpp"
+#include "basalt/throw.hpp"
 
 namespace basalt::kernels {
 
@@ -76,6 +77,20 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
                      ws.bytes, gr_workspace_bytes(s));
         std::exit(1);
     }
+    if (hc_fp8_mix_has(w_down)) {   // the 2048-wide shape's FP8 rows (its only form)
+        HcFusedArgs h;
+        h.T = 1;
+        h.n_embd = (int) s.n_embd;
+        h.R = R;
+        h.R_out = const_cast<float*>(R);
+        h.w_norm = w_norm; h.w_down = w_down; h.w_up = w_up; h.w_inject = w_inject;
+        h.eps = eps; h.inject_out = inject; h.mixed = mixed;
+        if (!hc_fp8_mix_read(h, stream)) {
+            basalt::log::error("basalt", "gr_read: the FP8 read refused its arguments");
+            std::exit(1);
+        }
+        return;
+    }
     {   // matrices with 8-bit copies: the read on the copies
         FusedGrArgs fa;
         fa.R = R; fa.apply = false; fa.w_norm = w_norm; fa.w_down = w_down; fa.w_up = w_up; fa.w_inject = w_inject;
@@ -92,7 +107,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
     const int hc_dim = (int) (s.hc * s.n_embd);
 
     if ((hc_dim & 1) != 0 || (hc_lr & 1) != 0)
-        throw std::invalid_argument("gr_read MMVF requires even hc*n_embd and hc_lr");
+        basalt::throw_invalid("gr_read MMVF requires even hc*n_embd and hc_lr");
     native_gr_rms_norm_weighted(R, w_norm, ws.xn, n_embd, hc, eps, stream);
     bf16_gemv_fp32_mmvf(ws.xn, w_down, ws.lo, hc_dim, hc_lr, stream);
     native_gr_down_silu(ws.lo, hc_lr, hc, stream);
@@ -115,6 +130,21 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
             std::exit(1);
         }
     }
+}
+
+namespace {
+__global__ void write_rows_kernel(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj, int n, int hc) {
+    const size_t t = blockIdx.x, c = blockIdx.y;
+    const float w = 2.0f * (1.0f / (1.0f + expf(-(inj[t * hc + c] / (float) hc))));
+    float* r = R + (t * hc + c) * n;
+    for (int d = threadIdx.x; d < n; d += blockDim.x) r[d] = fmaf(bo[t * n + d], w, r[d]);
+}
+}  // namespace
+
+void gr_write_rows(float* R, const float* block_out, const float* inject, int rows, const GrShapes& s, void* stream) {
+    if (rows < 1) return;
+    write_rows_kernel<<<dim3((unsigned) rows, (unsigned) s.hc), 256, 0, (cudaStream_t) stream>>>(R, block_out, inject, (int) s.n_embd, (int) s.hc);
+    if (cudaPeekAtLastError() != cudaSuccess) basalt::throw_runtime("gr_write_rows: launch failed");
 }
 
 void gr_write(const float* R, const float* block_out, const float* inject, const GrShapes& s, float* R_out,

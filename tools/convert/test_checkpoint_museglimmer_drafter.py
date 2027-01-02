@@ -105,7 +105,7 @@ class MuseGlimmerDrafterConvertTest(unittest.TestCase):
 
     def tensor(self, name):
         t = self.meta["tensors"][name]
-        path, off, _ = self.m.section_location("gguf")
+        path, off, _ = self.m.at("gguf")
         with open(path, "rb") as f:
             f.seek(off + t["offset"])
             return np.frombuffer(f.read(t["bytes"]), np.uint8), t

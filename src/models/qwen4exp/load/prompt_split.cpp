@@ -1,11 +1,13 @@
 #include "basalt/core/prompt_stage.hpp"
+#include <future>
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../serve/admission.hpp"   // kSplitMinChunk
 #include "context.hpp"
 
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -24,6 +26,7 @@ int split_plan(Context& context) {
     // card of gpu, each earlier card the block before it.  Probed before the RAM copy, so the probes' buffers come and go
     // while the RAM is still free.
     std::vector<std::unique_ptr<PromptStage>> pstages;
+    std::string off_arch;   // an older tier card's reason, held while `off` points into it
     if (split_want) {
         const char* off = o.peer_exclusive ? "the tier's experts have no RAM copy (--peer-exclusive)"
                         : !o.resident_cpu_experts ? "no RAM copy of the experts" : nullptr;
@@ -32,12 +35,25 @@ int split_plan(Context& context) {
             auto st = std::make_unique<PromptStage>();
             st->dev = o.peer_devices[j];
             st->tier_at = j;
+            // the prompt path's kernels are compiled for this build's own architecture only (kv_stream.cu and the
+            // rest of the prefill stack are not in the peer sources of cmake/core_libs.cmake): -DPEER_ADA=ON and
+            // -DPEER_AMPERE=ON widen the expert kernels, not these. An older tier card takes the experts and no
+            // prompt layers, or its first chunk dies on "no kernel image is available for execution on the device".
+            int ccx = 0, ccy = 0;
+            if (cudaDeviceGetAttribute(&ccx, cudaDevAttrComputeCapabilityMajor, st->dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&ccy, cudaDevAttrComputeCapabilityMinor, st->dev) == cudaSuccess &&
+                !basalt::core::cuda_cc_is_ours(ccx, ccy)) {
+                off_arch = "CUDA" + std::to_string(st->dev) + " is sm_" + std::to_string(ccx) + std::to_string(ccy) +
+                           ", and the prompt path runs on " + basalt::core::cuda_cc_name() + " only";
+                off = off_arch.c_str();
+                break;
+            }
             const basalt::core::OnDevice on(st->dev);
             st->link_gbps = link_gbps(o.reproducible);
-            if (!basalt::kernels::cvec_replicate(err)) {   // this stage applies the vector on its card
-                basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's control vector: %s)", st->dev, err.c_str());
+            if (off == nullptr && context.adapters != nullptr && !context.adapters->upload(err)) {
+                basalt::log::warn("basalt generate", "prompt split: off (%s)", err.c_str());
                 err.clear();
-                off = "the control vector's tables on a tier card";
+                off = "the adapters' factors on a tier card";
             }
             if (off == nullptr) pstages.push_back(std::move(st));
         }
@@ -55,8 +71,11 @@ int split_plan(Context& context) {
         uint64_t pool_sh = 0, nat_sh = 0;
         bool ok = basalt::core::WeightTable::pool_bytes_by_layer(pack_files, g.n_layers, pool_l, pool_sh, err, &skip_base) &&
                   basalt::core::NativeDense::plan_bytes_by_layer(o.native_shards, true, g.n_layers, nat_l, nat_sh, err);
+        std::vector<uint64_t> i8_l;
+        uint64_t i8_sh = 0;   // (CUDA0's alone)
+        context.dense_i8->bytes_by_layer(g.n_layers, i8_l, i8_sh);
         uint64_t widest = pool_sh + nat_sh;
-        for (int64_t l = 2; ok && l < g.n_layers; ++l) widest += pool_l[(size_t) l] + nat_l[(size_t) l];
+        for (int64_t l = 2; ok && l < g.n_layers; ++l) widest += pool_l[(size_t) l] + nat_l[(size_t) l] + i8_l[(size_t) l];
         const int64_t chunk = o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
         const int64_t rows = basalt::prefill::split_hand_rows(chunk, o.prompt_split_finite_draft_rows());
         for (size_t j = 0; ok && j < pstages.size(); ++j) {
@@ -154,11 +173,12 @@ int prompt_split(Context& context) {
         const int64_t n_tok = b0 - a0;
         // two chunks or more, the draft layer's window within the last two the main card hands on (their final rows
         // come back for it in the hand-off buffers)
-        const auto [chunk, head] = serve_loans::one_card_chunks(n_tok, read_cap(), true, o.prefill_auto_fit);
+        const auto head_policy = o.prefill_auto_fit ? serve_loans::PromptHead::LongOnly : serve_loans::PromptHead::None;
+        const auto [chunk, head] = serve_loans::one_card_chunks(n_tok, read_cap(), head_policy);
         if (n_tok <= std::max(chunk, head)) return sp0;   // one chunk: read on the main card
         // the stages read chunks of at most what their lent slots hold
         const auto [schunk, shead] = split_chunk_cap > 0 && split_chunk_cap < chunk
-                                         ? serve_loans::one_card_chunks(n_tok, split_chunk_cap, true, o.prefill_auto_fit)
+                                         ? serve_loans::one_card_chunks(n_tok, split_chunk_cap, head_policy)
                                          : std::make_pair(chunk, head);
         char why[160];
         // the routed-only chunks of a CUDA0 read have the tier card compute its experts' rows: those stay on CUDA0
@@ -168,8 +188,9 @@ int prompt_split(Context& context) {
             sp0.why = why;
             return sp0;
         }
-        if (schunk < 4096) {
-            std::snprintf(why, sizeof why, "chunks of %lld tokens, below the 4096 minimum", (long long) schunk);
+        if (schunk < serve_loans::kSplitMinChunk) {
+            std::snprintf(why, sizeof why, "chunks of %lld tokens, below the %lld minimum", (long long) schunk,
+                          (long long) serve_loans::kSplitMinChunk);
             sp0.why = why;
             return sp0;
         }
@@ -256,7 +277,7 @@ int prompt_split(Context& context) {
             uint64_t images = 0;
             for (size_t j = 0; ok && j < pstages.size(); ++j) {
                 PromptStage& st = *pstages[j];
-                // its layers' weights: the arena and the native projections
+                // its layers' weights: the arena, the int8 projections and the native projections
                 uint64_t native = 0;
                 st.skip = skip_base;
                 add_foreign(st.lo, st.hi, st.skip);
@@ -265,7 +286,9 @@ int prompt_split(Context& context) {
                      basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, native, err);
                 basalt::core::NativeDense::set_layer_range(-1, -1);
                 st.arena_bytes = (st.pool + 255) / 256 * 256;
-                st.image_bytes = st.arena_bytes + basalt::core::NativeDense::slab_bytes(native);
+                st.i8_bytes = context.dense_i8->bytes(st.lo, st.hi, false);
+                st.image_bytes = st.arena_bytes + st.i8_bytes + basalt::core::NativeDense::slab_bytes(native) +
+                                 (basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0);
                 images += st.image_bytes;
             }
             if (!ok) {
@@ -308,11 +331,23 @@ int prompt_split(Context& context) {
         bool ok = k > 0 && k < pc.slots() / 2 &&
                   basalt::core::host_alloc((void**) &st.image, st.image_bytes, cudaHostAllocPortable) == cudaSuccess &&
                   st.wt.load(pack_files, w_at, st.pool, err, &st.skip, true, &images[j]);
+        // its int8 projections after the arena (the prompt reads them; no decode, so no native int8-row form); a pack
+        // without dense_i8 holds its projections as GGUF blocks, which the native slab below places
+        if (ok && !context.dense_i8->empty())
+            ok = context.dense_i8->place(*context.model_file, st.wt, w_at + st.arena_bytes, st.lo, st.hi, false, st.dev,
+                                         nullptr, images[j], err);
         if (ok) {
+            const uint64_t at = st.arena_bytes + st.i8_bytes;
             basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
-            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + st.arena_bytes, st.image_bytes - st.arena_bytes,
-                               &images[j]);
+            // its layers' FP8 hyper-connection matrices last, at the first 256-byte boundary after the native slab
+            const uint64_t fp8 = basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0;
+            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + at, st.image_bytes - at - fp8,
+                               &images[j], basalt::core::NativeDense::LoadRole::Optional);
             basalt::core::NativeDense::set_layer_range(-1, -1);
+            if (ok && fp8 > 0) {
+                uint8_t* const fp8_at = (uint8_t*) (((uintptr_t) (w_at + st.image_bytes - fp8) + 255) & ~(uintptr_t) 255);
+                ok = basalt::core::hc_fp8_place(st.wt, st.lo, st.hi, fp8_at, images[j], err, st.image + (fp8_at - w_at), &stage_after);
+            }
         }
         if (ok) {
             images[j].to_host(w_at, st.image_bytes, st.image);
@@ -345,11 +380,32 @@ int prompt_split(Context& context) {
     }
     if (split_stages == 0) peers.peer_drop_stages();   // the start line shows no prompt layers
     // ---- the start's one pass: every byte the phases queued lands, then what needs them landed runs
-    if (!basalt::core::place_start(*context.loader, *context.reads, err)) return fatal_start_error("reading the model: " + err);
+    std::string draft_err;
+    std::future<bool> draft;
+    if (context.prepare_dmtp) {
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) return fatal_start_error("cannot identify the DMTP device");
+        draft = std::async([&, device] {
+            if (cudaSetDevice(device) != cudaSuccess) { draft_err = "cannot select the DMTP device"; return false; }
+            return context.prepare_dmtp(draft_err);
+        });
+    }
+    const bool placed = basalt::core::place_start(*context.loader, *context.reads, err);
+    const bool prepared = !draft.valid() || draft.get();
+    context.prepare_dmtp = {};
+    if (!placed) return fatal_start_error("reading the model: " + err);
+    if (!prepared) return fatal_start_error(draft_err);
+    // a pool attacher's shared n-gram table was mapped at open but its owner's bytes are awaited only
+    // now, after this replica's own pass: nothing above read them, and nothing below may yet
+    if (context.ple_table && !context.ple_table->await_ready(err)) return fatal_start_error(err);
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();
     drive.d.peer = peer.valid() ? &peer : nullptr;
+    if (peer.valid() && context.adapters != nullptr && context.adapters->experts() && !peer.open_adapters(err)) {
+        basalt::log::error("basalt generate", "%s", err.c_str());
+        return 1;
+    }
 
     context.read_cap = read_cap;
     context.kSplitRefCells = &kSplitRefCells;

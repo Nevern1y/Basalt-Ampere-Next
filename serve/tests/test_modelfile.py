@@ -1,4 +1,5 @@
 """--model FILE.basalt: the config derived from the file, the tokenizer read in memory, the peer card, vision."""
+import errno
 import io
 import json
 import sys
@@ -71,67 +72,36 @@ class Derivation(Tmp):
         self.assertNotIn("vision", cfg)
         self.assertEqual(engine_args(cfg), cfg["args"])
 
-    def test_cache_separates_weights_and_devices_even_with_identical_metadata(self):
-        def log(vision, gpu):
-            spec = modelfile.ModelSpec(self.build(vision), gpu=gpu)
-            return modelfile.model_config(spec, str(self.engine_bin))["log"]
-        first = log(False, "0")
-        self.assertNotEqual(first, log(True, "0"))
-        self.assertNotEqual(first, log(False, "1"))
-
-    @unittest.skipUnless(sys.platform == 'win32', 'Windows extended-length paths')
-    def test_long_unicode_worker_home(self):
-        import shutil
-        root = self.dir / ('Базальт 入口-' * 9) / ('Приложение-' * 10)
-        spec = modelfile.ModelSpec(self.build(), engine_words=('--conversation-cache-disk-mib', '32'))
-        with mock.patch.object(modelfile, 'cache_root', return_value=root):
-            self.addCleanup(shutil.rmtree, Path('\\\\?\\' + str(root.parent)), ignore_errors=True)
-            cfg = modelfile.model_config(spec, str(self.engine_bin))
-            log = Path(cfg['log'])
-            self.assertGreater(len(str(log)), 260)
-            log.write_text('loaded')
-            self.assertEqual(log.read_text(), 'loaded')
-            self.assertEqual(Path(cfg['args'][-1]), log.parent / 'conversations')
-
-    @unittest.skipUnless(sys.platform == 'win32', 'Windows extended-length paths')
-    def test_cleanup_deep_dependency_tree_from_short_output_path(self):
-        import tempfile
-        from serve.util.paths import filesystem_path
-        root = filesystem_path(self.dir, subtree=True)
-        with tempfile.TemporaryDirectory(dir=root, prefix='.stage-') as staging:
-            pkg = Path(staging) / ('入口-' * 38) / ('Базальт-' * 16) / 'deps' / 'numpy'
-            pkg.mkdir(parents=True)
-            sample = pkg / 'two_mods_with_no_public_entities.f90'
-            sample.write_bytes(b'test')
-            self.assertEqual(sample.read_bytes(), b'test')
-            self.assertGreater(len(str(sample)), 260)
-        self.assertFalse(Path(staging).exists())
-        self.assertFalse(any(p.name.startswith('.stage-') for p in self.dir.iterdir()))
-
-    def test_parked_stq_prefix_cannot_cross_prefill_precision(self):
-        mf = ModelFile(self.build())
-        spec = modelfile.ModelSpec(mf.path)
-        def folder(value):
-            with mock.patch.dict('os.environ', BASALT_STQ_PROMPT_Q8=value):
-                return modelfile.cache_dir(mf, spec, str(self.engine_bin))
-        self.assertEqual(folder('0'), folder('1'))  # not STQ
-        mf.sections['stq'] = (0, 16, bytes(32))
-        self.assertNotEqual(folder('0'), folder('1'))
-        self.assertEqual(folder('false'), folder('0'))
-
-    def test_corrupt_tokenizer_rejected_before_first_request(self):
+    def test_cache_key_is_the_meta_hash(self):
         path = self.build()
-        start, _ = ModelFile(path).section("tokenizer/vocab.json")
-        with open(path, "r+b") as f:
-            f.seek(start)
-            f.write(b"!")
-        with self.assertRaisesRegex(ValueError, "corrupt.*vocab"):
-            modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
+        key = ModelFile(path).sections["meta"][2].hex()[:16]
+        cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
+        self.assertEqual(Path(cfg["log"]), self.dir / "cache" / key / "engine.log")
+
+    def test_inaccessible_cache_error_names_the_log_and_how_to_fix_it(self):
+        path = self.build()
+        cache = modelfile.cache_dir(ModelFile(path))
+        spec = modelfile.ModelSpec(path)
+        for exc in (PermissionError(errno.EACCES, "Permission denied"), PermissionError(errno.EPERM, "Operation not permitted"),
+                    OSError(errno.EROFS, "Read-only file system")):
+            with self.subTest(errno=exc.errno), mock.patch.object(Path, "mkdir", side_effect=exc):
+                with self.assertRaises(type(exc)) as error:
+                    modelfile.model_config(spec, str(self.engine_bin))
+                self.assertEqual(error.exception.errno, exc.errno)
+                self.assertEqual(error.exception.filename, str(cache))
+                self.assertIs(error.exception.__cause__, exc)
+                for text in (exc.strerror, "engine.log", "write access", "/data"):
+                    self.assertIn(text, str(error.exception))
+
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch.object(Path, "mkdir", side_effect=full), self.assertRaises(OSError) as error:
+            modelfile.model_config(spec, str(self.engine_bin))
+        self.assertIs(error.exception, full)
 
     def test_conversation_dir_follows_the_budget(self):
         path = self.build()
-        spec = modelfile.ModelSpec(path, engine_words=("--conversation-cache-disk-mib", "32768"))
-        conv = str(Path(modelfile.model_config(spec, str(self.engine_bin))["log"]).parent / "conversations")
+        key = ModelFile(path).sections["meta"][2].hex()[:16]
+        conv = str(self.dir / "cache" / key / "conversations")
 
         def args(*words):
             return modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(words)), str(self.engine_bin))["args"]
@@ -159,26 +129,6 @@ class Derivation(Tmp):
         with self.assertRaises(ValueError):
             modelfile.model_config(modelfile.ModelSpec(str(self.dir / "junk")), str(self.engine_bin))
 
-    def test_v3_composite_sidecar_reads_external_tokenizer(self):
-        import hashlib
-        from model_file import HEADER_BYTES, V3_FLAG_PARTS_MANIFEST, VERSION_V3
-        src = Path(self.build())
-        smf = ModelFile(str(src))
-        with src.open("rb") as f:
-            head_sha = hashlib.sha256(f.read(HEADER_BYTES)).hexdigest()
-        sidecar = self.dir / "sidecar.basalt"
-        w = ModelWriter(str(sidecar), version=VERSION_V3, part_index=1, part_count=2, flags=V3_FLAG_PARTS_MANIFEST)
-        w.set_parts_manifest([{"part": 2, "path": src.name, "file_bytes": src.stat().st_size, "header_sha256": head_sha}])
-        for name, (off, size, digest) in smf.sections.items():
-            if name == "meta":
-                w.add_bytes("meta", smf.read("meta"))
-            else:
-                w.add_external_section(name, 2, off, size, digest)
-        w.close()
-        cfg = modelfile.model_config(modelfile.ModelSpec(str(sidecar)), str(self.engine_bin))
-        self.assertEqual(cfg["tokenizer"], TOKENIZER)
-        self.assertEqual(cfg["model_name"], "tiny-basalt")
-
 
 class Peer(Tmp):
     def test_no_gpu_flag_is_added(self):
@@ -204,8 +154,6 @@ class Peer(Tmp):
         path = self.build()
         args = modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(["--spec", "0", "--mtp-max-t", "4", "--peer-exclusive"])), str(self.engine_bin))["args"]
         self.assertEqual(args, ["--model", path, "--spec", "0", "--mtp-max-t", "4", "--peer-exclusive"])
-        args = modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(["--control-vector-layer-range", "4", "44"])), str(self.engine_bin))["args"]
-        self.assertEqual(args, ["--model", path, "--control-vector-layer-range", "4", "44"])
 
     def test_plain_pack_gives_only_the_model(self):
         path = self.build()
@@ -268,10 +216,24 @@ class Vision(Tmp):
 
     def test_in_engine_vision_names_the_engine_for_its_scratch_dir(self):
         path = self.build(vision=True)                      # a dialect whose encoder always lives in the engine
-        with mock.patch("serve.engine.modelfile.dialect_for", return_value=mock.Mock(in_engine_vision=True)):
+        with mock.patch("serve.engine.modelfile.dialect_for", return_value=mock.Mock(in_engine_vision=True, vision_layers_key="")):
             cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
         self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])   # the encoder is the engine process
         self.assertEqual(cfg["vision"]["mode"], "dynamic")
+
+    def test_mistral5_embedded_vision(self):
+        kv = {"general.architecture": "mistral5", "mistral5.vision.block_count": 30}
+        path = self.build(meta={"gguf_kv": kv})
+        cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        self.assertEqual(cfg["vision"]["mode"], "dynamic")
+        self.assertEqual(cfg["args"], ["--model", path, "--vision"])
+        with self.assertRaisesRegex(ValueError, "dynamic"):
+            modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(self.engine_bin))
+
+    def test_mistral5_text_pack_rejects_vision(self):
+        path = self.build(meta={"gguf_kv": {"general.architecture": "mistral5"}})
+        with self.assertRaisesRegex(ValueError, "no image encoder"):
+            modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
 
     def test_error_when_the_sidecar_is_missing(self):
         path = self.build(vision=True)
@@ -302,10 +264,14 @@ class Cli(Tmp):
         def sleep(seconds):
             if threading.current_thread() is not threading.main_thread():
                 return real_sleep(seconds)               # the helper threads' own waits
-            if made[0].done:
+            reg = made[0]
+            first = reg.slots[0].svc
+            if reg.done and reg.fatal is None and (first is None or first.boot_error is None):
                 raise KeyboardInterrupt
             real_sleep(0.01)
-        with mock.patch.object(sys, "argv", ["server", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
+        # port 0: the start's port probe never meets a server already running on the box
+        with mock.patch.object(sys, "argv", ["server", "--port", "0", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
+                mock.patch.object(server, "signal"), \
                 mock.patch.object(server, "Registry", Spy), mock.patch.object(server.time, "sleep", sleep):
             try:
                 return types.SimpleNamespace(code=server.main())

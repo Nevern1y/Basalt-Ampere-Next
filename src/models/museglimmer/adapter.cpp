@@ -1,20 +1,18 @@
 // Muse Glimmer adapter: registers the architecture, validates and describes the file from its `museglimmer.*` metadata, and
 // loads the pack into a MuseGlimmerModel.
+#include "basalt/models/vram_reserve.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/program/options.hpp"
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split.hpp"
 #include "pretok_cased.hpp"
-
-#include <charconv>
-#include <string_view>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -32,6 +30,7 @@ public:
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<MuseGlimmerModel>(); }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { museglimmer::plan_memory(ask, out); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "museglimmer"}; }
     // A call is a message to the tool: <|start|>assistant to=NAME<|message|>, then
     // <atem:function_calls>\n<atem:invoke name="NAME">\n<atem:parameter name="KEY">VALUE</atem:parameter>\n...
@@ -49,11 +48,17 @@ public:
         f.param_mid_value = "\">";
         f.param_close = "</atem:parameter>\n";
         f.text_end = "</atem:parameter>";
+        f.text_never = {"</atemp", "</atemi", "</atemf"};   // </atemparameter> and the like: the closing tag without its colon
         f.trigger = "<atem:function_calls>";
+        f.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
         // several calls are messages of one reply: <|eom|>, then the next to the tool (the last ends on <|eot|>)
         f.call_head = " to=";
         f.call_join = "<|eom|><|start|>assistant to=";
         f.call_join_end = "<|message|>";
+        f.call_start = "<atem";   // a tag that breaks off here (<atem<|message|>, <ateminvoke) never reaches the trigger
+        f.call_note = " constrain=";
+        f.think_to = "self";
+        f.text_recipients = {"user", "commentary"};
         return f;
     }
     // The reply's messages: " to=self<|message|>" the thinking, " to=user<|message|>" the answer, to=NAME a call.
@@ -64,117 +69,95 @@ public:
     }
     PreTokenizer pretokenizer() const override { return {"museglimmer", pretok_museglimmer, true}; }
     // gpu-mode split over up to 8 cards (split.hpp); no peer: a dense model has no experts to lend
-    program::GpuModes gpu_modes() const override { return {0, kSplitCards, 0}; }
+    // the split fills the main card first: a later card is often the slower one
+    program::GpuModes gpu_modes() const override { return {0, kSplitCards, 0, false, true}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
-    int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool ? kMaxSlots : 1; }
-    // --kv chooses the attention profile. --spec, --suffix-draft, --draft-log control proposal windows.
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        if (a == "--kv") {
-            o.kv = args.next("--kv");
-        } else if (a == "--drafter") {
-            const std::string_view mode = args.next("--drafter");
-            if (mode != "lookup" && mode != "dflash2") {
-                basalt::log::error("basalt museglimmer", "--drafter: lookup or dflash2");
-                code = 2;
-            } else {
-                o.lookup_only = mode == "lookup";
-                o.require_dflash = !o.lookup_only;
-            }
-        } else if (a == "--dense-prefill") {
-            o.dense_prefill = args.next("--dense-prefill");
-            if (o.dense_prefill != "int8" && o.dense_prefill != "fp16") {
-                basalt::log::error("basalt museglimmer", "--dense-prefill: fp16 or int8");
-                code = 2;
-            }
-        } else if (a == "--atx-activations") {
-            o.atx_activations = args.next("--atx-activations");
-            if (o.atx_activations != "fp16" && o.atx_activations != "int8") {
-                basalt::log::error("basalt museglimmer", "--atx-activations: fp16 or int8");
-                code = 2;
-            }
-        } else if (a == "--spec" || a == "--suffix-draft" || a == "--kv-resident") {
-            const std::string_view raw = args.next(a.c_str());
-            int n = 0;
-            const auto end = raw.data() + raw.size();
-            const auto parsed = std::from_chars(raw.data(), end, n);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || n < 0) {
-                basalt::log::error("basalt museglimmer", "%s needs a non-negative integer", a.c_str());
-                code = 2;
-            } else if (a == "--kv-resident") {
-                o.kv_resident = n;
-            } else if (a == "--spec") {
-                o.spec = n;
-                o.spec_given = true;
-            } else {
-                o.suffix_draft = n;
-                o.suffix_draft_given = true;
-            }
-        } else if (a == "--profile") {
-            core::diagnostics().profile = true;
-        } else if (a == "--draft-log") {
-            core::diagnostics().draft_log = args.next("--draft-log");
-        } else {
-            return false;
-        }
-        return true;
+    bool pooled_slots(const program::CommonOptions&) const override { return true; }
+    // --kv: the attention caches
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"zha", true}, {"compressed", true}, {"hybrid-kvarn7v6", true}, {"hybrid-kvarn4", true}, {"hybrid-kvarn4-lsa", true}}; }
+    bool kv_resident_host() const override { return true; }
+    bool kv_resident_auto() const override { return true; }
+    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode);
+    // an explicit lookup flag (--ngram-draft N, or --suffix-draft N above 0) drops the drafter and runs lookup-only
+    // windows when the pack carries one, and --spec N opens the window on a pack without a drafter when either is on
+    static bool lookup_only(const program::CommonOptions& o) {
+        return o.ngram_draft > 0 || (o.suffix_draft_given && o.suffix_draft > 0);
     }
-    int planned_spec(const program::CommonOptions& o) const override { return o.spec >= 2 ? o.spec : 0; }
+    bool loads_drafter(const program::CommonOptions& o) const override { return !lookup_only(o); }
+    int planned_spec(const program::CommonOptions& o) const override {
+        if (o.spec_given)
+            return o.spec >= 2 && (draft_block(o.model) || o.suffix_draft > 0 || o.ngram_draft > 0) ? o.spec : 0;
+        if (o.kv == "zha") return 0;
+        return draft_block(o.model, true);
+    }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (o.kv.empty()) o.kv = "fp16";
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
         if (o.kv == "compressed") o.kv = "hybrid-kvarn7v6";
+        if (!models::dense_reserve_valid(o.vram_reserve_given, o.vram_reserve_mib)) {
+            basalt::log::error("basalt museglimmer", "%s", models::kDenseReserveError);
+            return 2;
+        }
         const bool tiered = o.kv == "hybrid-kvarn4-lsa";
-        const bool hybrid = o.kv == "hybrid-kvarn4" || o.kv == "hybrid-kvarn7v6" || o.kv == "hybrid-kvarn3-qjl" || tiered;
-        if (hybrid) o.single_gpu_pack = true;
-        if ((tiered && o.max_running > 1) || (o.kv_resident && (!tiered || o.kv_resident < 4096 || o.kv_resident % 128 ||
-                o.kv_resident > (o.max_context ? o.max_context : kDefaultContext)))) {
-            basalt::log::error("basalt museglimmer", "--kv-resident requires hybrid-kvarn4-lsa, one slot and 4096..context in groups of 128");
+        if (o.kv.starts_with("hybrid-")) {
+            if (o.kv_host_vmm || (tiered && (o.max_running > 1 || (o.kv_resident &&
+                (o.kv_resident < 4096 || o.kv_resident % 128 || o.kv_resident > (o.max_context ? o.max_context : kDefaultContext)))))) {
+                basalt::log::error("basalt museglimmer", "hybrid KV uses a device journal; Adaptive LSA needs one slot and an optional 4096..context quota in groups of 128");
+                return 2;
+            }
+            if (tiered && !o.max_running && o.batch > 1) o.batch = 1;
+            o.lossy.push_back({"--kv=" + o.kv, "compressed attention can change logits and generated tokens"});
+        }
+        if (!o.ablate_file.empty()) {
+            uint64_t bytes = 0;
+            if (!platform::file_size(o.ablate_file, bytes) || bytes == 0) {
+                basalt::log::error("basalt museglimmer", "--ablate %s: cannot read the ablation file", o.ablate_file.c_str());
+                return 2;
+            }
+        }
+        if (o.kv == "zha") {
+            if ((o.spec_given && o.spec != 0) || o.max_running > 1) {
+                basalt::log::error("basalt museglimmer", "--kv zha requires --spec 0 and --max-running 1");
+                return 2;
+            }
+            o.lossy.push_back({"--kv=zha", "--kv zha approximates distant attention using chunk summaries"});
+            o.suffix_draft = 0;
+            o.ngram_draft = 0;
+            o.spec = 0;
+            return std::nullopt;
+        }
+        // direct generation has no lookup producer: the lookup flags run only with --serve (or a dry-run plan)
+        if (!o.serve && !o.gpu_plan && lookup_only(o)) {
+            basalt::log::error("basalt museglimmer", "--ngram-draft and an explicit --suffix-draft need --serve: "
+                                                      "direct generation has no lookup producer");
             return 2;
         }
-        if (tiered && !o.max_running && o.batch > 1) o.batch = 1;
-        if (hybrid || o.kv == "rotated" || o.kv == "rotated-lsa" || o.kv == "fp16-lsa") {
-            o.lossy.push_back({"--kv=" + o.kv, "experimental " + o.kv + " attention; logits and tokens may change"});
-        } else if (o.kv != "fp16" && o.kv != "fp8" && o.kv != "int8" && o.kv != "nvfp4") {
-            basalt::log::error("basalt museglimmer", "--kv %s: fp16 (default), fp8, int8, nvfp4, rotated, rotated-lsa, fp16-lsa, hybrid-kvarn4, hybrid-kvarn7v6, hybrid-kvarn4-lsa or hybrid-kvarn3-qjl", o.kv.c_str());
+        // A cut inside a chunk's first window can switch those rows from prompt to decode arithmetic.
+        if (o.prompt_cache_every % kCheckpointGrid != 0) {
+            basalt::log::error("basalt museglimmer", "--prompt-cache-every must be a multiple of %d tokens", kCheckpointGrid);
             return 2;
         }
-        if (!o.dense_prefill.empty() && o.atx_activations == "int8") {
-            basalt::log::error("basalt museglimmer", "--dense-prefill requires A16 decode; remove --atx-activations int8");
+        if (o.kv_resident > 0 && !tiered) {
+            basalt::log::error("basalt museglimmer", "--kv-resident %lld: museglimmer supports 0, host, or auto",
+                               (long long) o.kv_resident);
             return 2;
         }
-        if (o.dense_prefill == "int8")
-            o.lossy.push_back({"--dense-prefill=int8", "prompt gate/up only: INT8 may change the prefix and generated tokens"});
-        if (o.atx_activations == "int8")
-            o.lossy.push_back({"--atx-activations=int8", "quantizes rotated activations except global Q/gate/K/V; logits and tokens may change"});
-        core::ModelFile file;
-        std::string err;
-        const auto* kv = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
-        const auto* size = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
-        const auto* native = kv ? kv->get("museglimmer.native_gguf") : nullptr;
-        const int block = size ? std::min(kRows, (int) size->num()) : 0;
-        if (o.require_dflash && (!block || !o.spec_oracle.empty() || (o.spec_given && o.spec < 2))) {
-            basalt::log::error("basalt museglimmer", "--drafter dflash2 requires a neural companion and --spec >= 2");
+        bool exl3 = false;
+        const int block = draft_block(o.model, !o.spec_given, &exl3);
+        if (exl3 && o.gpu_mode == "split") {
+            basalt::log::error("basalt museglimmer", "Dense EXL3 requires a single card");
             return 2;
         }
-        if (o.lookup_only && (!o.suffix_draft || (o.spec_given && o.spec < 2))) {
-            basalt::log::error("basalt museglimmer", "--drafter lookup needs suffix lookup and a verification window of at least 2");
+        if (o.spec_given && (o.spec < 0 || o.spec > kRows)) {
+            basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kRows);
             return 2;
         }
-        const bool lookup_only = o.lookup_only || (!block && o.suffix_draft_given && o.suffix_draft > 0);
-        const int limit = lookup_only || (native && native->b) ? kRows : kTreeNodes;
-        if (o.spec_given && (o.spec < 0 || o.spec > limit)) {
-            basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d for this target", o.spec, limit);
-            return 2;
-        }
-        if (!o.spec_given) {
-            const auto* tensors = kv ? file.meta().get("tensors") : nullptr;
-            const auto* fc = tensors ? tensors->get("dflash.fc.0.weight") : nullptr;
-            const auto* type = fc ? fc->get("type_id") : nullptr;
-            // An ATX drafter competes with the target for resident pages. Never enable it implicitly.
-            o.spec = lookup_only ? kRows : !o.require_dflash && type && type->num() == atx::ait2 ? 0 : block;
-        }
-        if (o.spec >= 2 && !block && !lookup_only && o.spec_oracle.empty()) {
-            basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);
+        if (!o.spec_given) o.spec = block;
+        // a pack with no drafter verifies lookup rows when --suffix-draft or --ngram-draft is on; without either the
+        // window turns off
+        if (o.spec >= 2 && block == 0 && o.suffix_draft <= 0 && o.ngram_draft <= 0) {
+            basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter and --suffix-draft and --ngram-draft are 0",
+                              o.spec);
             o.spec = 0;
         }
         return std::nullopt;
@@ -188,6 +171,18 @@ public:
 
 private:
     static constexpr int kMaxSlots = 64;
+    // the drafter's block (its widest window) when the pack holds one, else 0
+    static int draft_block(const std::string& path, bool automatic = false, bool* exl3 = nullptr) {
+        core::ModelFile file;
+        std::string err;
+        const core::Json* kv = !path.empty() && file.open(path, err, true) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
+        const auto* native = kv ? kv->get("museglimmer.native_gguf") : nullptr;
+        const auto* exl = kv ? kv->get("museglimmer.native_exl3") : nullptr;
+        if (exl3) *exl3 = exl && exl->b;
+        if (automatic && native && native->b && !(exl && exl->b) && !file.find("dflash")) return 0;
+        const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
+        return n ? std::min(kRows, (int) n->num()) : 0;
+    }
 };
 
 }  // namespace

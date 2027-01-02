@@ -111,7 +111,7 @@ def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: 
     if [it[0] for it in plan.items] != list(meta["tensors"]):
         bad("the tensor table's names or order differ from the release's plan")
     kv = M.model_kv(ck, g, meta["name"], plan.dg, vck)
-    gpath, goff, _ = m.section_location("gguf")
+    gpath, goff, _ = m.at("gguf")
     gmap = np.memmap(gpath, dtype=np.uint8, mode="r")
     with tempfile.TemporaryDirectory() as tmp:
         tokenizer.extract_metadata(kv, pathlib.Path(tmp))   # as the converter does: it adds the tokenizer's keys to kv

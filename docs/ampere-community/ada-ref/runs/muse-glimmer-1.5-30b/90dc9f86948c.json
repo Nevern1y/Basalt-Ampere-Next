@@ -1,0 +1,38 @@
+{
+  "submitter": "dunkman",
+  "date": "2026-12-30",
+  "commit": "b418586e5a",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 4090",
+      "vram_gib": 24,
+      "power_w": 450,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.9,
+      "sm_mhz": 2760,
+      "mem_mhz": 10251
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 7 9850X3D, 8 cores",
+  "ram_gbps": 58.5,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5737.2,
+  "prefill_64k_tps": 4926.5,
+  "decode_tps": 365.7,
+  "decode_conv_tps": 158.7,
+  "decode_struct_tps": 909.8,
+  "decode_prose_tps": 119.7,
+  "accept_conv_pct": 21.2,
+  "accept_struct_pct": 95.8,
+  "accept_prose_pct": 13.7,
+  "draft_len_conv": 14.9,
+  "draft_len_struct": 32.1,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8"
+}

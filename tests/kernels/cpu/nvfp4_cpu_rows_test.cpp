@@ -173,6 +173,40 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited 
     return bad;
 }
 
+// All scale bytes, including bit 7, and all signed activation bytes. The encoder emits [-127,127];
+// a raw -128 cannot be negated in int8, so check the AVX2 result against the decoded weight.
+int check_avx2_scale_bytes() {
+    constexpr int n = 64, rows = 256, T = 8;
+    alignas(32) uint8_t weights[rows][36] = {};
+    float w[rows][n];
+    const auto* traits = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    for (int r = 0; r < rows; ++r) {
+        std::fill_n(weights[r], 4, (uint8_t)r);
+        std::fill_n(weights[r] + 4, 32, (uint8_t)0xf7);
+        traits->to_float(weights[r], w[r], n);
+    }
+    alignas(32) uint8_t packed[T][68] = {};
+    const void* act[T];
+    float got[T][rows] = {};
+    float* out[T];
+    for (int t = 0; t < T; ++t) {
+        packed[t][1] = packed[t][35] = 0x3c;  // fp16 scales of 1
+        act[t] = packed[t];
+        out[t] = got[t];
+    }
+    int bad = 0;
+    for (int a = -128; a < 128; ++a) {
+        for (int t = 0; t < T; ++t)
+            packed[t][2 + (t / 4) * 34 + (t % 4) * 8] = (uint8_t)a;
+        run_mode(Mode::Avx2Base, false, weights[0], 36, 0, n, act, T, out, 0, rows);
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < rows; ++r)
+                if (got[t][r] != .1f * (a * w[r][t * 8])) ++bad;
+    }
+    std::printf("NVFP4 AVX2 scale and activation bytes: %d mismatches\n", bad);
+    return bad;
+}
+
 // Zero inputs and quantizer-produced activation extremes (-127..+127) against extreme NVFP4 nibbles (0x7 = +6, 0xF = -6).
 int check_extremes(Mode mode) {
     constexpr int n = 128, rows = 9, T = 8;
@@ -293,7 +327,7 @@ int main() {
     if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Dpbusd);
     if (cpu::cpu_avxvnni_int8_ok()) modes.push_back(Mode::Avx2Vnni);
     if (cpu::cpu_avx512_ok()) modes.push_back(Mode::Avx512);
-    int bad = 0;
+    int bad = check_avx2_scale_bytes();
     for (Mode m : modes) {
         bad += check(64, 7, true, false, m);
         bad += check(64, 7, false, false, m);
@@ -304,6 +338,13 @@ int main() {
         bad += check(5120, 24, true, false, m, true);   // the DeepSeek geometry with its SwiGLU limit
         bad += check(2560, 72, true, false, m, false, true);   // the Inkling geometry with its softcapped SwiGLU
         bad += check(2304, 40, false, false, m);
+        if (m == Mode::Avx512) {
+            bad += check(1536, 1536, true, false, m, true);
+            bad += check(1536, 1536, false, false, m);
+        }
+        // Qwen4-35B-A3B's gate/up is 512 rows of 2048 values; its down rows take 512 values.
+        bad += check(2048, 512, true, false, m);
+        bad += check(512, 130, false, false, m);
         bad += check_extremes(m);
     }
     bad += check_native_softcap(GGML_TYPE_Q8_0);

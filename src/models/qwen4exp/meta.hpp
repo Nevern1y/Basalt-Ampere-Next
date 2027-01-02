@@ -74,6 +74,11 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
             refused += std::string(refused.empty() ? "" : "; ") + f.key + " = " + std::to_string(*f.into) +
                        ", the kernels are built for " + std::to_string(f.builtin);
     }
+    if (const MetaValue* nn = g.get("qwen4exp.nextn_predict_layers")) {
+        const int64_t nextn = (int64_t) nn->u;
+        if (nextn > 0 && out.n_layers > nextn && (out.n_layers - nextn) % out.qsa_interval == 0)
+            out.n_layers -= nextn;
+    }
     // a dense model: no expert_count (llama.cpp writes none), its feed-forward width in feed_forward_length
     if (!g.get("qwen4exp.expert_count")) out.n_expert = 0;
     if (out.n_expert == 0) {
@@ -170,10 +175,6 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     d.n_expert_used = geometry.dense() ? 0 : geometry.n_expert_used;
     d.n_ff_exp = geometry.n_ff;
     d.n_vocab = 248320;
-    if (const TensorInfo* emb = g.find("token_embd.weight"); emb && emb->shape.size() == 2 && emb->shape[1] > 0)
-        d.n_vocab = (int64_t) emb->shape[1];
-    else if (const MetaValue* tok = g.get("tokenizer.ggml.tokens"); tok && tok->count > 0)
-        d.n_vocab = (int64_t) tok->count;
     return d;
 }
 

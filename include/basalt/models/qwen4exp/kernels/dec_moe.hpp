@@ -20,10 +20,8 @@
 
 namespace basalt::kernels {
 
-/// What the staged copies of missed experts reach beside the CPU pool's own reads of the same DRAM (GB/s), against the idle link's
-/// ~29: both planners of a window's bus share (the device tail's staged share, the host planner's bus_by_rows) take it as the link's rate.
-constexpr double kStagedLinkGBps = 18.0;
-constexpr int kDmCap = 128;          ///< entries per window: kVerifyDmMaxT tokens x top-10 fit
+constexpr int kDmCap = 256;          ///< entries per window (one entry per thread of a 256-thread block)
+constexpr int kDmMixMaxT = 24;       ///< rows of a solo window the peer's GDN mixer split holds (the recurrence block keeps a register row a token)
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
 
 /// One ring (layer) as the route kernel publishes it to mapped memory.
@@ -40,18 +38,9 @@ struct DmPlan {
     int32_t start[kDmCap + 1];
     int32_t dst[kDmCap];
     int32_t tok[kDmCap];
-    int32_t kind[kDmCap];            ///< 0 CUDA0's VRAM tier, 1 the staged share, 2 + the peers, -1 the CPU pool
+    int32_t kind[kDmCap];            ///< 0 CUDA0's VRAM tier, 2 + the peers, -1 the CPU pool
     unsigned long long ptr[kDmCap];
-    /// the staged share (kind 1): CPU misses CUDA0 copies from host RAM into staging and computes; its own lists
-    int32_t scounts[2];              ///< [0] groups, [1] entries
-    int32_t sstart[kDmCap + 1];
-    int32_t sdst[kDmCap];
-    int32_t stok[kDmCap];
-    unsigned long long sptr[kDmCap]; ///< each group's blob in staging
 };
-
-/// Staged groups a layer takes at most (the staging slots).
-constexpr int kDmStageMax = 16;
 
 struct DmRouteArgs {
     const int32_t* ids = nullptr;    ///< device: n_tok * k routed experts
@@ -67,7 +56,12 @@ struct DmRouteArgs {
     DmRing* ring_m = nullptr;        ///< mapped: this ring's header
     float* x_m = nullptr;            ///< mapped: this ring's FFN input (written when the CPU has entries)
     void* xq_m = nullptr;            ///< mapped: this ring's q8_1 rows (written when the peer has entries, or `rows`)
-    bool rows = false;               ///< publish the q8_1 rows in every ring (the peer's warm-up predicts from them)
+    bool rows = false;               ///< publish the rows in every ring (the peer's warm-up predicts from them)
+    /// the peers' rows are f16 (the tensor-core experts' activations, DmPeerArgs::xh_m) instead of q8_1: the ring's rows go
+    /// to xh_m as the pairs xt::xh_pos names, rounded to nearest from the FFN input `x`
+    void* xh_m = nullptr;            ///< mapped: this ring's f16 rows
+    bool xh = false;
+    bool peer_f32 = false;           ///< publish the ring's float FFN input rows (the peers' EXL3/STQ entries)
     uint32_t* host_seq_m = nullptr;  ///< mapped doorbells: the ring is stored once everything above has landed
     uint32_t* peer_seq_m = nullptr;
     uint32_t ring = 0;
@@ -94,26 +88,10 @@ struct DmRouteArgs {
     /// for the layer's next window
     unsigned int* pub_ctr = nullptr;
     unsigned int pub_target = 0;
-    /// the staged share (a card without peers): this layer's [n_expert] host-RAM blob address (device alias) or 0,
-    /// and per count of the layer's distinct CPU misses the staged ones (kDmCap + 1 entries, device); null: none
-    const unsigned long long* stage_src = nullptr;
-    const int32_t* stage_k = nullptr;
 };
 /// Blocks dec_moe_route launches for `n_tok` rows (the arrival counter advances by this much).
 int dec_moe_route_blocks(int n_tok, int n_embd);
 void dec_moe_route(const DmRouteArgs& a, void* stream);
-/// On compute capability 8.9, modes 1 and 2 without a peer or shared gate take two leaner kernels once enabled: the same
-/// plan, rows, ring and doorbells, except that the ring's q8_1 rows (`rows`) may land after its doorbell.  A staged share
-/// takes them only with `staged` (--exp solo_stage=1), else the one kernel.  `--exp dm_route_ada=0` keeps the one kernel.
-void dec_moe_route_ada_enable(bool on, bool staged = false);
-/// Whether dec_moe_route takes those kernels for these arguments on the current device.
-bool dec_moe_route_ada(const DmRouteArgs& a);
-/// The staged share of one layer: the same split the ring's kinds make (a.stage_src, a.stage_k, a.res0, a.ids),
-/// the staged blobs copied from host RAM into `staging` (slot q at q * stride, whole 128-byte lines, the blob at its
-/// source's offset within its first line), and their groups into a.plan's staged lists.
-void dec_moe_stage(const DmRouteArgs& a, uint8_t* staging, int64_t stride, int64_t blob_bytes, int blocks, void* stream);
-/// Bytes a staging slot needs for blobs of `blob_bytes`: whole 128-byte lines from an address 16-byte aligned.
-inline int64_t dec_moe_stage_stride(int64_t blob_bytes) { return (blob_bytes + 127 + 127) / 128 * 128; }
 
 /// DEC_GLUE & 1: CUDA0's grouped gate/up, SwiGLU and down launches (native_expert_grouped's DEC_GU2=2
 /// chain, the same bits) with the route's VRAM plan built inside the gate/up launch: every block groups the entries
@@ -158,9 +136,15 @@ struct DmPeerArgs {
     const DmRing* rings_m = nullptr;             ///< mapped: ring s at rings_m[s]
     const uint8_t* xq_m = nullptr;               ///< mapped: ring s's q8_1 rows at xq_m + s * xq_stride
     size_t xq_stride = 0;
+    const uint8_t* xh_m = nullptr;               ///< mapped (the tile kernel): ring s's f16 rows at xh_m + s * xh_stride
+    size_t xh_stride = 0;
+    const uint8_t* xf_m = nullptr;               ///< mapped (EXL3/STQ experts): ring s's float rows at xf_m + s * xf_stride
+    size_t xf_stride = 0;
     const volatile uint32_t* seq_m = nullptr;    ///< mapped: low 16 bits the last ring CUDA0 published, bits 16-23 its
-                                                 ///< tokens, bit 28 set when it has peer entries, bit 29 when its q8_1
-                                                 ///< rows were published anyway (the warm-up's input); UINT32_MAX: stop
+                                                 ///< tokens, bit 27 the peer's EXL3/STQ float rows were published (the
+                                                 ///< header alone crosses to the peer), bit 28 set when it has peer entries,
+                                                 ///< bit 29 when its q8_1 rows were published anyway (the warm-up's
+                                                 ///< input); UINT32_MAX: stop
     uint32_t* done_m = nullptr;                  ///< mapped: the last ring whose rows have landed
     float* rows_m = nullptr;                     ///< mapped: entry i's row at rows_m + i * n_embd
     const unsigned long long* ptr = nullptr;     ///< peer device: [n_layers * n_expert] blob address or 0
@@ -170,6 +154,7 @@ struct DmPeerArgs {
     unsigned int* arrive = nullptr;              ///< peer device: 16 words zeroed before the launch (arrivals, barrier,
                                                  ///< abort, the warm-up's words)
     unsigned long long* stamps_m = nullptr;      ///< tests: block 0's phase times per ring (8 each), then the mixer item's per ring, or null
+    unsigned long long* stage_stamps_m = nullptr;   ///< tests: block 0's EXL3 stage times per ring (16 each), or null
     int gu2 = 0;                                 ///< the grid formats' gate/up two rows a warp (DEC_GU2 sets it)
     uint32_t* diag_m = nullptr;                  ///< mapped, kDmDiagWords zeroed words: the abort record, or null
     /// The next ring's L2 warm-up: peer device, [n_layers][n_expert][n_embd] the router rows in int8 and one scale per
@@ -208,20 +193,24 @@ constexpr unsigned long long kDmWaitLimitNs = 200ull * 1000 * 1000;
 constexpr int kDmDiagWords = 16;
 /// The abort record in words (empty when diag[0] is 0).
 std::string dec_moe_peer_diag(const uint32_t* diag);
-size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff);
-/// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.  q2: the
-/// kernel for a model with Q2_0 gate/up layers.
-int dec_moe_peer_blocks(bool q2 = false);
+size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff, bool exl = false);
+/// Bytes of a ring's f16 rows (kVerifyDmMaxRows rows of n_embd).
+size_t dec_moe_xh_bytes(int n_embd);
+/// Whether the peer window's tensor-core kernel (DmPeerArgs::xh_m) runs on the current device.
+bool dec_moe_peer_tile_ok();
+/// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.
+int dec_moe_peer_blocks(bool tile = false, bool mix = false, bool exl = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
-/// `peer`: the peer card's kernel too, which is built for one expert width; without it CUDA0's grouped kernels take
-/// any width they support.
+/// `peer`: the peer card's kernel too (experts up to 640 wide, in 32-value steps); without it CUDA0's grouped kernels
+/// take any width they support.
 bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1, bool peer = true);
 /// Whether a layer joins the tail: the persistent kernels cover its formats, or its activation is the float rows
-/// (`gu_act == kNativeActF32`, the EXL3 layers), which the grouped kernels read and need no peer kernel, so only
-/// without a peer. The route kernel needs whole 256-value rows.
+/// (`gu_act == kNativeActF32`, the EXL3/STQ layers), which the grouped kernels read on CUDA0 and the peer's EXL3
+/// product reads on the peer card (mixed-rate layers stay on the host-planned tail beside a peer).  The route kernel
+/// needs whole 256-value rows.
 bool dec_moe_layer_ok(const basalt::kernels::cpu::NativeFmt& f, bool has_peer);
 /// Launches the peer window (cooperative) on `stream` of the current device; false on a launch error.
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2 = false);
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool tile = false, bool exl = false);
 /// Entries one dec_moe_table_put launch carries in its arguments.
 constexpr int kDmTablePutMax = 320;
 /// Changes to a device table of blob addresses: tab[idx[i]] = val[i] for i < n.
@@ -259,22 +248,6 @@ std::string dec_moe_stats_text(const unsigned long long* w, double windows);
 void dec_moe_wait(const DmPlan* plan, const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m,
                   uint32_t ring, void* stream, unsigned long long* stats = nullptr, int layer = 0, bool trigger = false,
                   bool skip_peer = false);
-
-/// CUDA0's VRAM share of the plan in one launch (gate/up, SwiGLU, down; native_expert_grouped's rows bit for bit):
-/// entry e's row into row plan->dst[e] of `out`.  `sync`: kDmCap + 1 zeroed device words, left zeroed.
-size_t dec_moe_vram_scratch_bytes(int n_ff);
-/// kind 0: one launch (co-resident blocks, group counters); 1: the same with the weight rows through bulk copies into
-/// shared memory; 2 / 3: gate/up with 1 / 2 rows a warp and each lane's weight parts loaded first, then
-/// native_expert_grouped's SwiGLU and down launches over `cap` possible groups (the window's entries).
-void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* xq, void* scratch, float* out,
-                  unsigned int* sync, void* stream, int kind = 0, int cap = kDmCap);
-
-/// The tests: the persistent kernel's per-group math against native_expert_grouped on one device, without rings.
-/// Entries [start[g], start[g+1]) of group g read q8_1 row tok[e] and write row dst[e] of `out` (device).  `gu2`:
-/// the gate/up rows two a warp, as the peer window runs them.
-void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* start,
-                            int n_groups, const int32_t* tok, const int32_t* dst, const void* xq, void* scratch,
-                            float* out, void* stream, bool gu2 = false);
 
 /// The layer's FFN output: entry i's row from its tier (CUDA0's `parts`, the peer's or the CPU pool's mapped rows,
 /// entry i at row i of each), summed with the router weights in native_moe_combine_multi's order, plus `shared`.

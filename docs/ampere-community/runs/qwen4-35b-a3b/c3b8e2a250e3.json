@@ -1,0 +1,38 @@
+{
+  "submitter": "SpencerGraffunder",
+  "date": "2026-12-28",
+  "commit": "f81bbd5e3f",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3080",
+      "vram_gib": 20,
+      "power_w": 320,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 8.2,
+      "sm_mhz": 1950,
+      "mem_mhz": 9251
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "Intel Xeon W-3223, 8 cores",
+  "ram_gbps": 79.6,
+  "os": "Linux",
+  "quant": "STQ_P1_N64",
+  "kv": "int8",
+  "prefill_16k_tps": 5003.9,
+  "prefill_64k_tps": 6358.4,
+  "decode_tps": 347.6,
+  "decode_conv_tps": 212.8,
+  "decode_struct_tps": 451.0,
+  "decode_prose_tps": 190.3,
+  "accept_conv_pct": 64.3,
+  "accept_struct_pct": 93.3,
+  "accept_prose_pct": 61.8,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

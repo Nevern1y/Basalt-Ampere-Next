@@ -4,7 +4,8 @@
 // terms) on the FP4 block-scaled tensor cores grouped by expert and read in place (prefill/moe_fp4.hpp) with the GELU
 // gate between the two products, the attention flash style over the caches (attn_prompt); the rest are the decode
 // forward's kernels over all the rows. A full layer whose keys are its values has its keys rotated once a chunk into an fp16
-// buffer the attention reads in place. A chunk leaves the caches as decode windows of the same tokens would: a window
+// buffer the attention reads in place (a dense model's E4M3 caches: a run of positions at a time, in the chunk's spent
+// buffers). A chunk leaves the caches as decode windows of the same tokens would: a window
 // layer's ring holds the window and a chunk, so the chunk's keys go straight to their cells. A picture's rows take the place
 // of the token embeddings and are read as one chunk whose window layers attend both ways among its rows.
 #pragma once
@@ -21,18 +22,6 @@ namespace basalt::models::gemma4 {
 
 class Gemma4Model;
 struct Geometry;
-struct LayerWeights;
-
-// Row-local products use a bounded activation workspace. A routed layer
-// still owns an entire chunk for the separate expert path.
-struct PromptMlp {
-    static constexpr int tile = 512;
-    float *gate, *up;
-    void* act;
-    float* scales;  // NVFP4 only
-    void run(const LayerWeights& w, const float* x, int rows, int width, int hidden, int64_t padded,
-             float eps, bool nvfp4, int capacity, float* out, cudaStream_t stream) const;
-};
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
@@ -57,7 +46,7 @@ public:
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight.
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
-    /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
+    /// The stream a chunk read beside decode windows runs on (the lowest priority: decode windows take the card first).
     cudaStream_t beside_stream() const { return beside_; }
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads
     /// tokens but the rows as they are and the window layers' attention both ways among them.
@@ -71,7 +60,8 @@ private:
     struct Carve;
     void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
     // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done
-    void issue(int l);
+    void issue(int l, cudaStream_t st);
+    void check_staging(cudaError_t status, const char* operation, cudaStream_t st);
 
     const Gemma4Model* m_ = nullptr;
     void* base_ = nullptr;
@@ -79,8 +69,8 @@ private:
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr, *xn_ = nullptr;   // [C][E]
-    float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr;
-    float *g_ = nullptr, *u_ = nullptr;  // [MLP tile][n_ff_pad], over the dead attention planes for dense layers
+    float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr, *att_ = nullptr;
+    float *g_ = nullptr, *u_ = nullptr;                                       // [C][n_ff_pad]
     void* act_ = nullptr;                                                     // FP8 activations
     void* a4m_ = nullptr;                                                     // an NVFP4 MLP's FP4 activations
     float* gsm_ = nullptr;                                                    // and their token scales [C]
@@ -95,13 +85,11 @@ private:
     int32_t* mx_blk_ = nullptr;
     float* h_ = nullptr;                                                      // the experts' H [C k][n_ff_exp]
     float* ex_ = nullptr;                                                     // the experts' outputs [C k][E]
-    // the NVFP4 prompt experts below compute capability 12.0: the chunk's q8_1 activations, one block of pairs' plan
-    // (group blobs, their entry starts, the count) and the grouped kernels' scratch
-    void* xq_ = nullptr;                    // [C][n_embd/32] q8_1 blocks
-    unsigned long long* ex_ptr_ = nullptr;  // [cap pairs] each group's blob
-    int32_t *ex_start_ = nullptr, *ex_ng_ = nullptr, *ex_dst_ = nullptr, *ex_tok_ = nullptr;
-    void* ex_scr_ = nullptr;                // native_expert_scratch_bytes(cap pairs, n_ff_exp)
     void *k16_ = nullptr, *v16_ = nullptr;   // a full layer's keys (and an E4M3 cache's values) as fp16, [context][n_kv][hd]
+    // with no such buffers (E4M3 caches): the chunk's buffers a full layer's attention finds spent, which
+    // hold those keys and values a run of positions at a time (AttnPrompt::planes)
+    void* planes_ = nullptr;
+    size_t plane_bytes_ = 0;
     unsigned long long* tabs_ = nullptr;    // [layer][n_expert] each expert's blob for the products: its card slot or its staging
     // the staging of the experts off the card (begin .. end): two buffers of the most a layer has, a copy stream, and per
     // layer its RAM experts (staging index, host blob, bytes)
@@ -114,10 +102,13 @@ private:
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;                        // experts a buffer holds
     bool began_ = false;                     // begin ran (end gives the copies beside the homes back)
+    bool lent_ = false;                      // begin lent expert-tier segments for staging
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {};
     cudaEvent_t pace_[2] = {};           // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
+    cudaStream_t moe_ = nullptr;
+    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
 };
 
 }  // namespace basalt::models::gemma4

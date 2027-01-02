@@ -1,0 +1,38 @@
+{
+  "submitter": "TheLab",
+  "date": "2026-12-30",
+  "commit": "f87b2c9bad",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3080 Ti",
+      "vram_gib": 12,
+      "power_w": 350,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 25.8,
+      "sm_mhz": 1980,
+      "mem_mhz": 9251
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 9 3900X, 12 cores",
+  "ram_gbps": 47.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 9259.8,
+  "prefill_64k_tps": 9572.6,
+  "decode_tps": 341.4,
+  "decode_conv_tps": 181.2,
+  "decode_struct_tps": 456.8,
+  "decode_prose_tps": 180.4,
+  "accept_conv_pct": 59.8,
+  "accept_struct_pct": 93.2,
+  "accept_prose_pct": 51.4,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

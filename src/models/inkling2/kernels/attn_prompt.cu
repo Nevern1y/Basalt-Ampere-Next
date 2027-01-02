@@ -9,8 +9,10 @@
 // tensor cores with fp32 accumulation, and the sink joins the denominator at the end. A key at or after the chunk's first
 // position comes from the chunk's own buffer (a full layer's cache, a sliding-window layer's stage), an earlier one from
 // the cache (a window ring or the full cache).
+#include "basalt/kernels/e4m3.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
+#include "basalt/throw.hpp"
 #include "attn_mma.cuh"
 
 #include <cuda_fp16.h>
@@ -18,14 +20,9 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::inkling2 {
 namespace {
-
-__device__ __forceinline__ int64_t i64_max(int64_t a, int64_t b) { return a > b ? a : b; }
-__device__ __forceinline__ int64_t i64_min(int64_t a, int64_t b) { return a < b ? a : b; }
 
 constexpr int kPos = 64;                  // positions a block
 constexpr int kWarpsPerHead = kPos / 16;  // 16 positions a warp
@@ -84,7 +81,7 @@ union Smem<KvKind::F16> {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("inkling2 %s: %s", what, cudaGetErrorString(e));
 }
 
 using attn_mma::ldsm_x2;
@@ -110,8 +107,8 @@ __device__ __forceinline__ float quad_sum(float v) {
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint16_t u) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) u, __NV_E4M3);
-    return (uint32_t) h.x | ((uint32_t) h.y << 16);
+    const __half2 h = kernels::e4m3x2_f16x2(u);
+    return *reinterpret_cast<const uint32_t*>(&h);
 }
 
 __device__ __forceinline__ int64_t wrap_key(int64_t key, int64_t cap, bool pow2) {
@@ -236,7 +233,7 @@ __device__ __forceinline__ void unpack_raw_tile(const RawKvTile<K>& rt, KvTile& 
         __half* dst = isv ? &sm.v[j][col] : &sm.k[j][col];
         if constexpr (K == KvKind::Nvfp4) {
             const uint2 u = *reinterpret_cast<const uint2*>(rptr + col / 2);
-            const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) rptr[kHeadDim / 2 + col / 16], __NV_E4M3);
+            const __half2 sh = kernels::e4m3x2_f16x2(rptr[kHeadDim / 2 + col / 16]);
             const unsigned sc_u = __byte_perm(*reinterpret_cast<const unsigned*>(&sh), *reinterpret_cast<const unsigned*>(&sh), 0x1010u);
             const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
             const __half2 sc = *reinterpret_cast<const __half2*>(&sc_u);
@@ -291,7 +288,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     const int g = lane >> 2, tq = lane & 3;
     const int n_pos_blk = (int) gridDim.x;
     const int cta = (int) blockIdx.y * n_pos_blk + (int) blockIdx.x;
-    const int64_t kv_span = a.window > 0 ? i64_min(a.pos0 + rows, (int64_t) a.window + rows) : (a.pos0 + rows);
+    const int64_t kv_span = a.window > 0 ? min(a.pos0 + rows, (int64_t) a.window + rows) : (a.pos0 + rows);
     const int kv_grp = (kv_span <= 16384) ? kKvHeads : (kv_span <= 49152 ? 2 : 1);
     const int super = cta / (n_pos_blk * kv_grp);
     const int rem_cta = cta - super * (n_pos_blk * kv_grp);
@@ -305,7 +302,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     const int ia = i0 + jw + g, ib = ia + 8;
     const bool va = ia < rows, vb = ib < rows;
     const int64_t hi = a.pos0 + min(rows, i0 + kPos) - 1;
-    const int64_t lo = a.window > 0 ? i64_max(0, q0 - a.window + 1) : 0;
+    const int64_t lo = a.window > 0 ? max((int64_t) 0, q0 - a.window + 1) : 0;
 
     uint32_t qf[kHeadDim / 16][4];
     {
@@ -334,7 +331,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
 
     int64_t k_first = (lo / kKeys) * kKeys;
     if (a.window == 0) {
-        const int64_t k_fast_end = i64_min(a.pos0 - kKeys, q0 - kExtent - (kKeys - 1));
+        const int64_t k_fast_end = min(a.pos0 - kKeys, q0 - kExtent - (kKeys - 1));
         const int n_fast = (k_fast_end >= k_first) ? (int) ((k_fast_end - k_first) / kKeys + 1) : 0;
         if (n_fast >= kFarStages) {
             if constexpr (K == KvKind::F16) {
